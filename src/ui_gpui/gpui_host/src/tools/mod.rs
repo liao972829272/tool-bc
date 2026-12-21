@@ -209,7 +209,9 @@ pub(super) fn open(
     accent: String,
     cx: &mut App,
 ) {
-    if scratch { return paper::open(wins, initial, dark, accent, cx); }
+    if scratch {
+        return paper::open(wins, initial, dark, accent, cx);
+    }
     let existing = wins.borrow().tools.clone();
     if let Some((handle, view)) = existing {
         if handle
@@ -355,7 +357,10 @@ impl ToolView {
         if let Some(text) = initial {
             if scratch {
                 if self.book.sheets.len() < 50 {
-                    if self.book.sheets.len() == 1 && self.book.sheets[0].is_empty() && !text.is_empty() {
+                    if self.book.sheets.len() == 1
+                        && self.book.sheets[0].is_empty()
+                        && !text.is_empty()
+                    {
                         self.book.names.clear();
                         self.book.sheets.clear();
                     }
@@ -414,7 +419,9 @@ impl ToolView {
         }
         let tool = self.tool;
         let mut lines = vec![];
-        let total = files.iter().try_fold(0u64, |sum, path| sum.checked_add(path.metadata().ok()?.len()));
+        let total = files.iter().try_fold(0u64, |sum, path| {
+            sum.checked_add(path.metadata().ok()?.len())
+        });
         if files.len() > 32 || total.is_none_or(|n| n > 32 << 20) {
             self.output = "一次最多 32 个文件，总计不超过 32 MiB".into();
             cx.notify();
@@ -462,11 +469,7 @@ impl ToolView {
             .text_size(px(13.))
             .cursor_pointer()
             .bg(if active { p.accent } else { p.surface_elevated })
-            .text_color(if active {
-                p.on_accent
-            } else {
-                p.text_primary
-            })
+            .text_color(if active { p.on_accent } else { p.text_primary })
             .hover(move |s| {
                 s.bg(if active {
                     p.accent_hover
@@ -503,7 +506,14 @@ impl Render for ToolView {
         let bar = h_flex()
             .gap(px(8.))
             .flex_wrap()
-            .child(btn!("paper", "计算稿纸", false, |_, _, _| crate::host_router::push_host_command(crate::host_router::HostUiCommand::ShowTools {scratch:true,initial:None})))
+            .child(btn!("paper", "计算稿纸", false, |_, _, _| {
+                crate::host_router::push_host_command(
+                    crate::host_router::HostUiCommand::ShowTools {
+                        scratch: true,
+                        initial: None,
+                    },
+                )
+            }))
             .child(btn!("codec", "小工具", !scratch, |v, w, c| v
                 .switch(false, None, w, c)))
             .child(btn!("history", "历史", self.history, |v, _, _| {
@@ -671,11 +681,16 @@ impl Render for ToolView {
                 }
             }
             if self.menu {
-                side = side.child(btn!("reset-menu", "恢复默认菜单", false, |v, _, _| {
-                    v.book.order = (0..TOOLS.len()).collect();
-                    v.book.hidden.clear();
-                    v.save()
-                }));
+                side = side.child(btn!(
+                    "reset-menu",
+                    "恢复默认菜单",
+                    false,
+                    |v, _, _| {
+                        v.book.order = (0..TOOLS.len()).collect();
+                        v.book.hidden.clear();
+                        v.save()
+                    }
+                ));
             }
             side = side.child(btn!(
                 "record",
