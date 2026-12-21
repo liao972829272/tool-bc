@@ -97,7 +97,7 @@ jobs:
           if ($LASTEXITCODE) { throw "Static gates failed" }
           cargo test --locked --release -p tools3000_settings_model
           if ($LASTEXITCODE) { throw "Settings tests failed" }
-          cargo test --locked --release -p tools3000_gpui_host tools:: -- --nocapture
+          cargo test --locked --release -p tools3000_gpui_host -- tools:: tray_shortcuts_default host_tests:: --nocapture
           if ($LASTEXITCODE) { throw "GPUI tests failed" }
           rustfmt --edition 2021 src/ui_gpui/gpui_host/src/tools/mod.rs
       - uses: actions/upload-artifact@v4

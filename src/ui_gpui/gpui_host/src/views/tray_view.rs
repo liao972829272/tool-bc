@@ -228,6 +228,8 @@ struct TrayShortcuts {
 impl Default for TrayShortcuts {
     fn default() -> Self {
         Self {
+            scratchpad: None,
+            codec: None,
             todo: String::new(),
             screenshot: String::new(),
             delayed_capture: String::new(),
@@ -4310,6 +4312,7 @@ mod tests {
     #[test]
     fn tray_shortcuts_default_and_hotkey_patch_cover_delayed_capture_and_pin_undo() {
         let dft = TrayShortcuts::default();
+        assert!(dft.scratchpad.is_none() && dft.codec.is_none());
         assert_eq!(dft.pin_undo_close, "Shift+F3");
         assert_eq!(dft.translator, "Alt+Shift+T");
         assert_eq!(dft.screen_annotator, "Ctrl+Alt+D");
