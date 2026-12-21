@@ -227,6 +227,8 @@ struct OpenWindows {
     search: Option<(AnyWindowHandle, Entity<SearchAppView>)>,
     tools: Option<(AnyWindowHandle, Entity<tools::ToolView>)>,
     opening_tools: bool,
+    paper: Option<(AnyWindowHandle, Entity<tools::paper::Paper>)>,
+    opening_paper: bool,
     todo: Option<(AnyWindowHandle, Entity<TodoAppView>)>,
     reminder: Option<(AnyWindowHandle, Entity<TodoReminderView>)>,
     tray: Option<(AnyWindowHandle, Entity<TrayMenuView>)>,
@@ -353,6 +355,7 @@ impl OpenWindows {
             }
             any_closed = true;
         }
+        if self.paper.as_ref().is_some_and(|(h, _)| h.window_id() == closed_id) { self.paper = None; }
         if self.tools.as_ref().is_some_and(|(h, _)| h.window_id() == closed_id) {
             self.tools = None;
             any_closed = true;
@@ -406,6 +409,7 @@ impl OpenWindows {
     fn has_any_window_or_opening(&self) -> bool {
         self.settings.is_some()
             || self.search.is_some()
+            || self.paper.is_some() || self.opening_paper
             || self.tools.is_some() || self.opening_tools
             || self.todo.is_some()
             || self.reminder.is_some()
@@ -2059,6 +2063,9 @@ fn main() {
                                     }
                                     let settings_slot = w.borrow().settings.clone();
                                     let search_slot = w.borrow().search.clone();
+                                    if let Some((h, v)) = w.borrow().paper.clone() {
+                                        let _ = h.update(cx, |_, _, cx| v.update(cx, |view, cx| { view.dark = dk; cx.notify(); }));
+                                    }
                                     if let Some((h, v)) = w.borrow().tools.clone() {
                                         let _ = h.update(cx, |_, _, cx| v.update(cx, |view, cx| {
                                             view.dark = dk;

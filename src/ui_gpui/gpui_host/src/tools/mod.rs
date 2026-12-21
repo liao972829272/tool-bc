@@ -1,4 +1,5 @@
 mod engine;
+pub(crate) mod paper;
 use crate::{
     theme_bridge::{apply_gpui_theme, GpuiPalette},
     views::search_view::eval_quick_calculator,
@@ -154,7 +155,7 @@ fn store_path() -> PathBuf {
         .join("Tools3000")
         .join("workbench.json")
 }
-fn result(line: &str) -> Option<String> {
+fn calculation(line: &str) -> Option<crate::views::search_view::CalcResult> {
     let s = line.split('#').next()?.trim().trim_matches('=').trim();
     if s.is_empty() || s.len() > 158 {
         return None;
@@ -179,7 +180,10 @@ fn result(line: &str) -> Option<String> {
         }
         expr.push(ch);
     }
-    eval_quick_calculator(&expr).map(|r| r.display_value)
+    eval_quick_calculator(&expr)
+}
+fn result(line: &str) -> Option<String> {
+    calculation(line).map(|r| r.display_value)
 }
 fn calculate(s: &str) -> String {
     s.lines()
@@ -205,6 +209,7 @@ pub(super) fn open(
     accent: String,
     cx: &mut App,
 ) {
+    if scratch { return paper::open(wins, initial, dark, accent, cx); }
     let existing = wins.borrow().tools.clone();
     if let Some((handle, view)) = existing {
         if handle
@@ -498,8 +503,7 @@ impl Render for ToolView {
         let bar = h_flex()
             .gap(px(8.))
             .flex_wrap()
-            .child(btn!("paper", "计算稿纸", scratch, |v, w, c| v
-                .switch(true, None, w, c)))
+            .child(btn!("paper", "计算稿纸", false, |_, _, _| crate::host_router::push_host_command(crate::host_router::HostUiCommand::ShowTools {scratch:true,initial:None})))
             .child(btn!("codec", "小工具", !scratch, |v, w, c| v
                 .switch(false, None, w, c)))
             .child(btn!("history", "历史", self.history, |v, _, _| {
