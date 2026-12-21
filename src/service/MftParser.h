@@ -75,6 +75,9 @@ struct SearchExcludeOptions {
     std::vector<std::wstring> patterns;
     bool excludeHidden = false;
     bool excludeSystem = false;
+    bool excludeFolders = false;
+    bool excludeFiles = false;
+    bool excludeShortcuts = false;
 };
 
 struct ContentCandidate {
@@ -146,9 +149,25 @@ public:
         m_StopHydration.store(false, std::memory_order_release);
     }
 
-    // USN Journal Monitoring
+    // USN Journal Monitoring & Safe Eject Handle Control (Issue #260)
     void StartListening();
     void StopListening();
+    /// 在 <50ms 内中断本卷 I/O 与监听并彻底关闭持久卷句柄，放行 Windows 安全弹出（绝不 join 线程，可在 SCM 回调中调用）
+    bool releaseVolumeHandleForRemoval() noexcept;
+    /// 安全弹出被其他进程取消 (DBT_DEVICEQUERYREMOVEFAILED) 后，异步重开卷句柄并恢复 USN 监听
+    bool reopenVolumeHandleAndResume();
+    HANDLE getVolumeHandle() const noexcept;
+    bool isVolumeRemoved() const noexcept {
+        return m_VolumeRemoved.load(std::memory_order_acquire);
+    }
+    /// 卷级独立就绪判定：仅当本卷已完成初始扫描/快照载入且未被移除时，方允许查询安全读取
+    bool isReadyForQuery() const noexcept {
+        return m_InitialScanDone.load(std::memory_order_acquire) &&
+               !m_VolumeRemoved.load(std::memory_order_acquire);
+    }
+    uint64_t getScanStartTickMs() const noexcept {
+        return m_ScanStartTickMs.load(std::memory_order_acquire);
+    }
 
     // 冷态 USN 增量延迟合并缓冲（避免服务闲置修剪后，后台高频写盘瞬间将 180MB 主索引页全部 Fault 回工作集）
     static constexpr size_t kDefaultPendingUsnFlushLimit = 4096u;
@@ -183,6 +202,13 @@ public:
                                      const SearchExcludeOptions& excludeOpts = {},
                                      const CancellationCheck& isCancelled = {},
                                      const SearchParseOptions& parseOpts = {});
+    /// 复用调用方已预解析的 `SearchExpression` 执行单卷查询，避免多卷遍历触发 (V+1) 倍重复解析与路径探测
+    std::vector<SearchResult> Search(const std::wstring& query,
+                                     const SearchExpression& preParsedExpr,
+                                     int limit = 100,
+                                     const SearchExcludeOptions& excludeOpts = {},
+                                     const CancellationCheck& isCancelled = {},
+                                     const SearchParseOptions& parseOpts = {});
 
     // 全规模自适应零拷贝分块直通索引（每 4096 槽位仅 8B，0 排序 0 缓冲，支持任意文件规模无上限）
     static constexpr size_t kDirectChunkSlots = 4096;
@@ -209,7 +235,8 @@ public:
                               const SearchExcludeOptions& excludeOpts,
                               const CancellationCheck& isCancelled,
                               const SearchParseOptions& parseOpts,
-                              std::vector<ViewportSlotHit>& outHits);
+                              std::vector<ViewportSlotHit>& outHits,
+                              const SearchExpression* preParsedExpr = nullptr);
 
     // 当前卷逻辑槽位总数（供 4 字节全局槽位紧凑编码使用）
     size_t getSlotCount() const {
@@ -275,6 +302,29 @@ public:
                               uint64_t lastUsn,
                               uint32_t volumeSerial);
 
+    /// 重放 EASYDL01 轻量增量侧车记录至只读基线之上的 Delta 层，并推进该卷 USN 游标
+    bool applyDeltaSidecar(const std::vector<uint64_t>& deletedFrns,
+                           const std::vector<FileRecordInit>& upserts,
+                           const std::vector<bool>& hydratedFlags,
+                           uint64_t newLastUsn,
+                           uint32_t expectedVolumeSerial,
+                           uint64_t expectedJournalId);
+
+    /// NTFS USN Journal 实时边界快照（供看门狗冷路径评估距环回安全边距，绝不在热路径调用）
+    struct UsnJournalBounds {
+        uint64_t journalId = 0;
+        uint64_t lowestValidUsn = 0;
+        uint64_t nextUsn = 0;
+        uint64_t maxSizeBytes = 0;
+        bool valid = false;
+    };
+    UsnJournalBounds queryUsnJournalBounds() const;
+
+    /// 单调递增的去重有效索引变更计数（用于区分真实文件变动与纯日志/游标噪音）
+    uint64_t getMeaningfulMutationCount() const noexcept {
+        return m_MeaningfulUsnMutationCount.load(std::memory_order_acquire);
+    }
+
     /// 保存 EASYDB03 后无中断热切入新只读基线并释放旧堆内存：
     /// 若保存窗口期间发生并发 USN 变更且持有卷句柄，自动通知调用方补跑一次轻量 USN 追赶，保证零丢事件。
     bool trySwapMappedBaselineAfterSave(tools3000::service::MappedVolumeBaseline baseline,
@@ -291,8 +341,14 @@ public:
     bool consumeRescannedDuringCatchUp() noexcept {
         return m_RescannedDuringCatchUp.exchange(false, std::memory_order_acq_rel);
     }
+    uint64_t consumeLastCatchUpUsnSpanBytes() noexcept {
+        return m_LastCatchUpUsnSpanBytes.exchange(0, std::memory_order_acq_rel);
+    }
     bool isInitialScanDone() const noexcept {
         return m_InitialScanDone.load(std::memory_order_acquire);
+    }
+    bool lastEnumerateFailed() const noexcept {
+        return m_LastEnumerateFailed.load(std::memory_order_acquire);
     }
 
     enum class ScanPhase : uint8_t {
@@ -339,18 +395,25 @@ public:
     void setRealTimeValidation(bool enable) noexcept { m_ValidateExistence.store(enable, std::memory_order_release); }
     bool isRealTimeValidationEnabled() const noexcept {
         return m_ValidateExistence.load(std::memory_order_acquire) ||
-               (m_IsListening.load(std::memory_order_acquire) && m_hVolume != INVALID_HANDLE_VALUE);
+               (m_IsListening.load(std::memory_order_acquire) &&
+                m_RawVolumeHandleForCancel.load(std::memory_order_acquire) != INVALID_HANDLE_VALUE);
     }
 
 private:
     char m_DriveLetter = 0;
     UINT m_DriveType = DRIVE_UNKNOWN;
+    mutable std::shared_mutex m_VolumeHandleMutex;
     HANDLE m_hVolume = INVALID_HANDLE_VALUE;
+    std::atomic<HANDLE> m_RawVolumeHandleForCancel{INVALID_HANDLE_VALUE};
+    std::atomic<HANDLE> m_ActiveDirHandleForCancel{INVALID_HANDLE_VALUE};
+    std::atomic<bool> m_VolumeRemoved{false};
+    std::atomic<uint64_t> m_ScanStartTickMs{0};
     mutable std::mutex m_UsnMutex;
     USN_JOURNAL_DATA_V0 m_UsnJournalData{};
     std::atomic<uint64_t> m_CurrentUsn{0};
     std::atomic<bool> m_ValidateExistence{false};
     std::atomic<bool> m_InitialScanDone{false};
+    std::atomic<bool> m_LastEnumerateFailed{false};
 
     // Listener & Low-priority Background Hydration Threads
     std::atomic<bool> m_IsListening{false};
@@ -373,9 +436,13 @@ private:
     uint64_t m_CachedGeneration = 0;
     bool m_CachedExcludeHidden = false;
     bool m_CachedExcludeSystem = false;
+    bool m_CachedExcludeFolders = false;
+    bool m_CachedExcludeFiles = false;
+    bool m_CachedExcludeShortcuts = false;
     std::vector<std::wstring> m_CachedExcludePatterns;
     SearchParseOptions m_CachedParseOptions{};
 
+    bool reopenVolumeHandleForScan();
     bool QueryUsnJournal();
     void EnumerateFilesViaDirectoryWalk(char driveLetter);
     void clearPendingUsnQueue();
@@ -406,9 +473,11 @@ private:
     bool m_HasPhysicalDiskNumber{false};
     uint32_t m_PhysicalDiskNumber{0};
     std::atomic<bool> m_RescannedDuringCatchUp{false};
+    std::atomic<uint64_t> m_LastCatchUpUsnSpanBytes{0};
     uint32_t m_VolumeSerial{0};
     std::wstring m_VolumeLabel;
     std::atomic<uint8_t> m_ScanPhase{static_cast<uint8_t>(ScanPhase::Idle)};
     std::atomic<uint64_t> m_ScannedRecords{0};
     std::atomic<uint64_t> m_EstimatedRecords{0};
+    std::atomic<uint64_t> m_MeaningfulUsnMutationCount{0};
 };

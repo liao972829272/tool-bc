@@ -460,7 +460,9 @@ void* windowFromPointSkippingGestureOverlay(int x, int y) noexcept {
 }
 
 bool gestureActionNeedsInputThread(ActionType type) noexcept {
-    return type == ActionType::SendKeys || type == ActionType::BuiltinCommand;
+    return type == ActionType::SendKeys ||
+           type == ActionType::SendText ||
+           type == ActionType::BuiltinCommand;
 }
 
 static std::atomic<uint8_t> s_lastInjectedModifiers{0};
@@ -772,6 +774,34 @@ void sendKeyStrokeWorkerImpl(const KeyStroke& ks, void* targetWindowPtr) {
     }
 }
 
+bool sendUnicodeTextWorkerImpl(const std::string& textUtf8, bool shiftEnter, void* targetWindowPtr) {
+    if (textUtf8.empty()) {
+        return false;
+    }
+
+    HWND targetHwnd = asLiveWindow(static_cast<HWND>(targetWindowPtr));
+    if (isGesturePassThroughWindow(targetHwnd)) {
+        targetHwnd = nullptr;
+    }
+    HWND fgBefore = GetForegroundWindow();
+    if (!targetHwnd) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        targetHwnd = static_cast<HWND>(resolveGestureKeyTarget(
+            fgBefore, windowFromPointSkippingGestureOverlay(pt.x, pt.y), nullptr));
+    }
+    if (targetHwnd && targetHwnd != fgBefore) {
+        if (!activateTargetWindow(targetHwnd, /*allowWait=*/true)) {
+            LOG_WARN("SendText failed to activate target window: target={}", describeWindow(targetHwnd));
+            return false;
+        }
+    }
+
+    waitForPhysicalModifiersReleaseBounded(0, 120);
+    ensureAllModifiersReleased(false);
+    return tools3000::core::WinUtils::typeUnicodeText(textUtf8, shiftEnter);
+}
+
 }  // namespace
 
 bool KeyStroke::isGlobalAction() const noexcept {
@@ -883,6 +913,10 @@ bool tryParseActionTypeString(std::string_view raw, ActionType& outType) {
         outType = ActionType::ShellCommand;
         return true;
     }
+    if (token == "sendtext" || token == "send_text" || token == "typetext" || token == "type_text" || token == "text") {
+        outType = ActionType::SendText;
+        return true;
+    }
     return false;
 }
 
@@ -906,6 +940,8 @@ bool gestureActionIsValid(const GestureAction& action) noexcept {
         case ActionType::ShellCommand:
             // shellCommand 留空时允许直接打开目标终端
             return true;
+        case ActionType::SendText:
+            return !action.text.empty();
         default:
             return false;
     }
@@ -929,6 +965,8 @@ std::string gestureActionDefaultName(ActionType type) {
             return localizeGestureActionText("运行程序", "執行程式", "Run Program");
         case ActionType::ShellCommand:
             return localizeGestureActionText("运行命令", "執行命令", "Run Command");
+        case ActionType::SendText:
+            return localizeGestureActionText("键入文本", "輸入文字", "Type Text");
         default:
             return {};
     }
@@ -944,16 +982,84 @@ std::string gestureActionDefaultDescription(ActionType type) {
     return {};
 }
 
+namespace {
+
+/// 内置预置手势名称双语映射表（用于跨语种实时本地化存储在 config.json 中的预设名称，绝不改写用户自定义名）
+std::string localizeKnownPresetGestureName(const std::string& rawName) {
+    struct PresetNamePair {
+        const char* zh;
+        const char* en;
+    };
+    static constexpr std::array<PresetNamePair, 35> kPresetNames = {{
+        {"后退", "Back"},
+        {"前进", "Forward"},
+        {"上一个虚拟桌面", "Previous Virtual Desktop"},
+        {"下一个虚拟桌面", "Next Virtual Desktop"},
+        {"调高系统音量", "Volume Up"},
+        {"调低系统音量", "Volume Down"},
+        {"复制", "Copy"},
+        {"粘贴", "Paste"},
+        {"关闭标签页", "Close Tab"},
+        {"关闭当前标签页", "Close Tab"},
+        {"恢复关闭的标签页", "Restore Closed Tab"},
+        {"上一个标签页", "Previous Tab"},
+        {"下一个标签页", "Next Tab"},
+        {"上一曲", "Previous Track"},
+        {"下一曲", "Next Track"},
+        {"播放/暂停", "Play / Pause"},
+        {"系统静音切换", "Toggle System Mute"},
+        {"回到顶部", "Scroll to Top"},
+        {"滚动到底部", "Scroll to Bottom"},
+        {"最大化/还原", "Maximize / Restore"},
+        {"最小化", "Minimize"},
+        {"关闭窗口", "Close Window"},
+        {"刷新", "Refresh"},
+        {"新建标签页", "New Tab"},
+        {"显示桌面", "Show Desktop"},
+        {"任务视图", "Task View"},
+        {"屏幕截图", "Take Screenshot"},
+        {"划词翻译", "Quick Translate"},
+        {"剪切", "Cut"},
+        {"全选", "Select All"},
+        {"撤销", "Undo"},
+        {"强制刷新", "Hard Refresh"},
+        {"任务管理器", "Task Manager"},
+        {"调高屏幕亮度", "Brightness Up"},
+        {"调低屏幕亮度", "Brightness Down"},
+    }};
+    static constexpr std::array<PresetNamePair, 6> kPresetNamesExtra = {{
+        {"调高当前应用音量", "Active App Volume Up"},
+        {"调低当前应用音量", "Active App Volume Down"},
+        {"静音当前应用", "Mute Active App"},
+        {"刷新桌面", "Refresh Desktop"},
+        {"打开此电脑", "Open File Explorer"},
+        {"全局秒搜", "Instant Search"},
+    }};
+    for (const auto& item : kPresetNames) {
+        if (rawName == item.zh || rawName == item.en) {
+            return tools3000::core::UiI18n::trUtf8(item.zh, item.en);
+        }
+    }
+    for (const auto& item : kPresetNamesExtra) {
+        if (rawName == item.zh || rawName == item.en) {
+            return tools3000::core::UiI18n::trUtf8(item.zh, item.en);
+        }
+    }
+    return rawName;
+}
+
+}  // namespace
+
 std::string gestureActionDisplayName(const GestureAction& action) {
     if (hasNonWhitespaceText(action.name)) {
-        return action.name;
+        return localizeKnownPresetGestureName(action.name);
     }
     return gestureActionDefaultName(action.type);
 }
 
 std::string gestureActionHudPreviewLabel(const GestureAction& action) {
     if (hasNonWhitespaceText(action.name)) {
-        return action.name;
+        return localizeKnownPresetGestureName(action.name);
     }
     if (action.type == ActionType::None) {
         return localizeGestureActionText("已禁用", "已停用", "Disabled");
@@ -1140,6 +1246,33 @@ bool GestureAction::execute(void* targetWindowPtr) const {
             }).detach();
             return true;
         }
+
+        case ActionType::SendText: {
+            if (text.empty()) {
+                LOG_WARN("GestureAction::execute SendText skipped: text is empty");
+                return false;
+            }
+            const auto& dispatcher = tools3000::core::MainThreadDispatcher::instance();
+            if (dispatcher.isInitialized() && dispatcher.isOwnerThread()) {
+                const std::string textCopy = text;
+                const bool shiftEnterCopy = sendTextShiftEnter;
+                const std::string traceId = tools3000::core::TraceId::current();
+                std::thread([textCopy, shiftEnterCopy, targetWindowPtr, traceId]() {
+                    if (!traceId.empty()) {
+                        tools3000::core::TraceId::setCurrent(traceId);
+                    }
+                    try {
+                        (void)sendUnicodeTextWorkerImpl(textCopy, shiftEnterCopy, targetWindowPtr);
+                    } catch (const std::exception& e) {
+                        LOG_ERROR("Background SendText failed: error={}", e.what());
+                    } catch (...) {
+                        LOG_ERROR("Background SendText unknown exception");
+                    }
+                }).detach();
+                return true;
+            }
+            return sendUnicodeTextWorkerImpl(text, sendTextShiftEnter, targetWindowPtr);
+        }
     }
     return false;
 }
@@ -1192,6 +1325,12 @@ nlohmann::json GestureAction::toJson() const {
             break;
         case ActionType::None:
             // 无动作类型无需附加负载字段
+            break;
+        case ActionType::SendText:
+            j["text"] = text;
+            if (sendTextShiftEnter) {
+                j["shiftEnter"] = true;
+            }
             break;
     }
     return j;
@@ -1305,6 +1444,17 @@ GestureAction GestureAction::fromJson(const nlohmann::json& j) {
             }
             break;
         case ActionType::None:
+            break;
+        case ActionType::SendText:
+            if (j.contains("text") && j["text"].is_string()) {
+                action.text = j["text"].get<std::string>();
+            }
+            if (action.text.empty() && j.contains("params") && j["params"].is_string()) {
+                action.text = j["params"].get<std::string>();
+            }
+            if (j.contains("shiftEnter") && j["shiftEnter"].is_boolean()) {
+                action.sendTextShiftEnter = j["shiftEnter"].get<bool>();
+            }
             break;
     }
     return action;

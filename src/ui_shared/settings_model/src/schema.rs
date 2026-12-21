@@ -305,7 +305,7 @@ pub const PAGES: &[PageDef] = &[
     PageDef { id: "ocr", label_key: "nav.ocr", subtitle_key: "navSubtitle.ocr", fallback_zh: "文本识别与翻译", fallback_en: "OCR & Translate", sub_fallback_zh: "高精度离线 PP-OCRv6、三通道划词与截屏翻译及离线模型管理", sub_fallback_en: "Offline PP-OCRv6, multi-channel translation & offline model downloads", category: PageCategory::CoreTools, icon_id: "scan-text", tone_hex: "#10b981", requires_plugin: Some("capture") },
     PageDef { id: "clipboard", label_key: "nav.clipboard", subtitle_key: "navSubtitle.clipboard", fallback_zh: "历史剪贴板", fallback_en: "Clipboard History", sub_fallback_zh: "5000 条本地持久化历史、顺序粘贴队列、多屏定位与隐私保护", sub_fallback_en: "5000-item persistent history, paste queue, multi-monitor placement & privacy", category: PageCategory::CoreTools, icon_id: "clipboard-list", tone_hex: "#0ea5e9", requires_plugin: Some("clipboard") },
     PageDef { id: "gesture", label_key: "nav.gesture", subtitle_key: "navSubtitle.gesture", fallback_zh: "鼠标手势", fallback_en: "Mouse Gestures", sub_fallback_zh: "按目标管理手势规则与触发方式、自定义轨迹外观与防误触兼容", sub_fallback_en: "Scoped gesture rules, trigger pills, trail style & anti-mistouch guards", category: PageCategory::CoreTools, icon_id: "mouse", tone_hex: "#8b5cf6", requires_plugin: Some("gesture") },
-    PageDef { id: "hotcorner", label_key: "nav.hotcorner", subtitle_key: "navSubtitle.hotcorner", fallback_zh: "屏幕触发角", fallback_en: "Hot Corners", sub_fallback_zh: "将光标推至屏幕四角毫秒级触发内置动作或自定义系统组合键", sub_fallback_en: "Trigger commands or custom shortcuts when reaching screen corners", category: PageCategory::CoreTools, icon_id: "monitor-up", tone_hex: "#f59e0b", requires_plugin: Some("gesture") },
+    PageDef { id: "hotcorner", label_key: "nav.hotcorner", subtitle_key: "navSubtitle.hotcorner", fallback_zh: "屏幕触发角与贴边", fallback_en: "Hot Corners & Edges", sub_fallback_zh: "在屏幕四角与四条边缘通过悬停、点击或滚轮毫秒级触发动作，支持多屏独立配置", sub_fallback_en: "Trigger commands via hover, click, or scroll on screen corners and edges with per-monitor rules", category: PageCategory::CoreTools, icon_id: "monitor-up", tone_hex: "#f59e0b", requires_plugin: Some("gesture") },
     PageDef { id: "text_expander", label_key: "nav.text_expander", subtitle_key: "navSubtitle.text_expander", fallback_zh: "快捷短语", fallback_en: "Text Expander", sub_fallback_zh: "自定义缩写展开、15 枚动态宏模板、体验沙盒与密码管理器避让", sub_fallback_en: "Abbreviation snippets, 15 dynamic macros, live sandbox & privacy guard", category: PageCategory::CoreTools, icon_id: "text-cursor-input", tone_hex: "#6366f1", requires_plugin: Some("text_expander") },
     PageDef { id: "window_manager", label_key: "nav.window_manager", subtitle_key: "navSubtitle.window_manager", fallback_zh: "窗口管理", fallback_en: "Window Manager", sub_fallback_zh: "SnapZones 磁吸分屏、Workspaces 多屏工作区、Quick Switch 与窗口轻工具", sub_fallback_en: "SnapZones layouts, Workspaces snapshots, Quick Switch & window tools", category: PageCategory::CoreTools, icon_id: "layout-grid", tone_hex: "#0ea5e9", requires_plugin: Some("window_manager") },
     PageDef { id: "keyboard_remapper", label_key: "nav.keyboard_remapper", subtitle_key: "navSubtitle.keyboard_remapper", fallback_zh: "键盘映射", fallback_en: "Keyboard Remapper", sub_fallback_zh: "分应用单键/快捷键重映射、CapsLock 超键层与 6 态输出动作", sub_fallback_en: "Per-app single/combo remapping, CapsLock super layer & 6 output actions", category: PageCategory::CoreTools, icon_id: "keyboard-remap", tone_hex: "#8b5cf6", requires_plugin: Some("keyboard_remapper") },
@@ -347,7 +347,92 @@ pub const PAGE_TABS: &[PageTabDef] = &[
     PageTabDef { page_id: "search", id: "service", label_zh: "排除、索引与内存", label_en: "Exclusions & Service", icon_id: "database" },
     PageTabDef { page_id: "search", id: "integration", label_zh: "外部 CLI 与 MCP", label_en: "CLI & MCP", icon_id: "terminal" },
     PageTabDef { page_id: "search", id: "syntax", label_zh: "搜索语法手册", label_en: "Syntax Guide", icon_id: "book-open" },
+    // Clipboard 2 Tabs
+    PageTabDef { page_id: "clipboard", id: "behavior", label_zh: "常规与行为", label_en: "Behavior & Display", icon_id: "sliders-horizontal" },
+    PageTabDef { page_id: "clipboard", id: "privacy", label_zh: "数据与隐私", label_en: "Data & Privacy", icon_id: "database" },
+    // Keyboard Remapper 2 Tabs
+    PageTabDef { page_id: "keyboard_remapper", id: "rules", label_zh: "映射规则", label_en: "Mapping Rules", icon_id: "layers" },
+    PageTabDef { page_id: "keyboard_remapper", id: "filters", label_zh: "透传与排除", label_en: "Passthrough & Exclusions", icon_id: "sliders-horizontal" },
+    // Dialog Enhancer 2 Tabs
+    PageTabDef { page_id: "dialog_enhancer", id: "behavior", label_zh: "行为与快捷键", label_en: "Behavior & Shortcuts", icon_id: "sliders-horizontal" },
+    PageTabDef { page_id: "dialog_enhancer", id: "lists", label_zh: "收藏与名单", label_en: "Favorites & Lists", icon_id: "layers" },
 ];
+
+/// 全局搜索内置全文检索格式分类定义（设置中心与搜索窗 100% 共享单一事实源）
+#[derive(Debug, Clone, Copy)]
+pub struct ContentFormatCategory {
+    pub id: &'static str,
+    pub label_key: &'static str,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+    pub icon_id: &'static str,
+    pub extensions: &'static [&'static str],
+}
+
+/// 完整对齐 C++ `SearchPlugin` 全部内置全文检索格式（155 种，4 大领域分组）
+pub const SEARCH_CONTENT_FORMAT_CATEGORIES: &[ContentFormatCategory] = &[
+    ContentFormatCategory {
+        id: "code",
+        label_key: "search.catCode",
+        label_zh: "源代码与脚本",
+        label_en: "Code & Scripts",
+        icon_id: "code",
+        extensions: &[
+            "cpp", "cc", "cxx", "c", "h", "hpp", "hxx", "inl", "cs",
+            "rs", "go", "zig", "v", "nim", "odin", "d",
+            "java", "kt", "kts", "scala", "groovy", "dart", "swift", "m", "mm",
+            "ts", "tsx", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro",
+            "html", "htm", "css", "scss", "sass", "less",
+            "py", "pyw", "rb", "php", "pl", "pm", "lua",
+            "sh", "bash", "zsh", "ps1", "psm1", "psd1", "bat", "cmd", "vbs", "ahk", "au3",
+            "sql", "prc", "fnc", "trg", "pks", "pkb", "pls", "ch", "pld",
+            "asm", "s", "glsl", "hlsl", "vert", "frag", "geom", "comp", "shader", "wgsl",
+        ],
+    },
+    ContentFormatCategory {
+        id: "docs",
+        label_key: "search.catDocs",
+        label_zh: "文档与办公表格",
+        label_en: "Documents & Office",
+        icon_id: "file-text",
+        extensions: &[
+            "doc", "dot", "docx", "docm", "dotx", "wps", "wpt", "odt", "rtf",
+            "xls", "xlt", "xlsx", "xlsm", "xltx", "et", "ett", "ods", "csv", "tsv",
+            "ppt", "pot", "pptx", "pptm", "potx", "dps", "dpt", "odp",
+            "pdf", "ofd", "txt", "md", "markdown", "log", "tex", "bib", "rst", "adoc", "epub",
+            "eml", "msg", "chm", "one", "diff", "patch", "org",
+        ],
+    },
+    ContentFormatCategory {
+        id: "config",
+        label_key: "search.catConfig",
+        label_zh: "配置与数据定义",
+        label_en: "Config & Data",
+        icon_id: "sliders-horizontal",
+        extensions: &[
+            "json", "jsonc", "json5", "yaml", "yml", "toml", "xml", "xaml",
+            "ini", "cfg", "conf", "config", "env", "reg", "properties",
+            "proto", "graphql", "gql", "thrift", "prisma", "schema", "avsc", "dbml",
+            "lock", "plist", "prefs",
+        ],
+    },
+    ContentFormatCategory {
+        id: "design",
+        label_key: "search.catDesign",
+        label_zh: "工程图纸与矢量",
+        label_en: "Design & CAD",
+        icon_id: "palette",
+        extensions: &["dxf", "dwg", "psd", "ai", "cdr", "xmind", "svg"],
+    },
+];
+
+/// 返回单一事实源中内置全文检索格式总数量
+pub fn builtin_content_format_count() -> usize {
+    SEARCH_CONTENT_FORMAT_CATEGORIES
+        .iter()
+        .map(|cat| cat.extensions.len())
+        .sum()
+}
 
 pub fn default_sub_tab(page_id: &str) -> &'static str {
     PAGE_TABS
@@ -381,10 +466,13 @@ pub fn is_page_visible_in_sidebar(page: &PageDef, active_plugins: &HashSet<Strin
 
 // ── 选项常量表（100% 与 C++ 后端白名单枚举一一对齐） ──────────────────────────
 const FULLSCREEN_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "smart", label_key: "", fallback_zh: "智能模式（游戏静默/PPT 保留）", fallback_en: "Smart (Pause in Games, Keep in PPT)" },
-    ChoiceOption { value: "strict_all", label_key: "", fallback_zh: "全屏严格静默", fallback_en: "Strict All Fullscreen" },
-    ChoiceOption { value: "gesture_only", label_key: "", fallback_zh: "仅静默鼠标手势", fallback_en: "Gestures Only" },
-    ChoiceOption { value: "off", label_key: "", fallback_zh: "关闭免打扰", fallback_en: "Off" },
+    ChoiceOption { value: "smart", label_key: "", fallback_zh: "智能避让", fallback_en: "Smart" },
+    ChoiceOption { value: "strict_all", label_key: "", fallback_zh: "严格全避让", fallback_en: "Strict All" },
+    ChoiceOption { value: "gesture_only", label_key: "", fallback_zh: "仅避让手势", fallback_en: "Gestures Only" },
+    ChoiceOption { value: "off", label_key: "", fallback_zh: "关闭避让", fallback_en: "Off" },
+];
+const REGION_CHOICES: &[ChoiceOption] = &[ ChoiceOption { value: "auto", label_key: "general.regionAuto", fallback_zh: "跟随系统地区", fallback_en: "System region" }, ChoiceOption { value: "global", label_key: "general.regionGlobal", fallback_zh: "全球通用", fallback_en: "Global" },
+    ChoiceOption { value: "CN", label_key: "general.regionChina", fallback_zh: "中国大陆", fallback_en: "Mainland China" }, ChoiceOption { value: "JP", label_key: "general.regionJapan", fallback_zh: "日本", fallback_en: "Japan" },
 ];
 /// 对齐 UiI18n.h 的 auto + 16 官方语种
 const UI_LANGUAGE_CHOICES: &[ChoiceOption] = &[
@@ -410,6 +498,16 @@ const FONT_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "auto", label_key: "", fallback_zh: "内置思源黑体 500", fallback_en: "Bundled Noto Sans SC" },
     ChoiceOption { value: "system", label_key: "", fallback_zh: "系统默认字体", fallback_en: "System Default" },
 ];
+const UI_SCALE_CHOICES: &[ChoiceOption] = &[
+    ChoiceOption { value: "auto", label_key: "", fallback_zh: "智能高分屏自适应", fallback_en: "Auto (HiDPI Smart)" },
+    ChoiceOption { value: "90", label_key: "", fallback_zh: "90% 紧凑", fallback_en: "90% Compact" },
+    ChoiceOption { value: "100", label_key: "", fallback_zh: "100% 标准", fallback_en: "100% Standard" },
+    ChoiceOption { value: "110", label_key: "", fallback_zh: "110% 舒适", fallback_en: "110% Comfortable" },
+    ChoiceOption { value: "115", label_key: "", fallback_zh: "115% 较大", fallback_en: "115% Large" },
+    ChoiceOption { value: "125", label_key: "", fallback_zh: "125% 大号", fallback_en: "125% Larger" },
+    ChoiceOption { value: "135", label_key: "", fallback_zh: "135% 特大", fallback_en: "135% Extra Large" },
+    ChoiceOption { value: "150", label_key: "", fallback_zh: "150% 极大", fallback_en: "150% Maximum" },
+];
 const TRAY_THEME_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "system", label_key: "", fallback_zh: "跟随系统", fallback_en: "System" },
     ChoiceOption { value: "light", label_key: "", fallback_zh: "浅色", fallback_en: "Light" },
@@ -433,24 +531,29 @@ const TRAY_FEATURE_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "pause_gesture", label_key: "", fallback_zh: "暂停/恢复手势", fallback_en: "Toggle Gesture" },
 ];
 const LOG_LEVEL_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "trace", label_key: "", fallback_zh: "TRACE（全量）", fallback_en: "TRACE" },
-    ChoiceOption { value: "debug", label_key: "", fallback_zh: "DEBUG（调试）", fallback_en: "DEBUG" },
-    ChoiceOption { value: "info", label_key: "", fallback_zh: "INFO（推荐）", fallback_en: "INFO" },
-    ChoiceOption { value: "warn", label_key: "", fallback_zh: "WARN（仅警告）", fallback_en: "WARN" },
-    ChoiceOption { value: "error", label_key: "", fallback_zh: "ERROR（仅错误）", fallback_en: "ERROR" },
+    ChoiceOption { value: "trace", label_key: "", fallback_zh: "TRACE", fallback_en: "TRACE" },
+    ChoiceOption { value: "debug", label_key: "", fallback_zh: "DEBUG", fallback_en: "DEBUG" },
+    ChoiceOption { value: "info", label_key: "", fallback_zh: "INFO", fallback_en: "INFO" },
+    ChoiceOption { value: "warn", label_key: "", fallback_zh: "WARN", fallback_en: "WARN" },
+    ChoiceOption { value: "error", label_key: "", fallback_zh: "ERROR", fallback_en: "ERROR" },
 ];
 const LOG_DAYS_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "3", label_key: "", fallback_zh: "3 天", fallback_en: "3 Days" },
-    ChoiceOption { value: "7", label_key: "", fallback_zh: "7 天（推荐）", fallback_en: "7 Days" },
+    ChoiceOption { value: "7", label_key: "", fallback_zh: "7 天", fallback_en: "7 Days" },
     ChoiceOption { value: "14", label_key: "", fallback_zh: "14 天", fallback_en: "14 Days" },
     ChoiceOption { value: "30", label_key: "", fallback_zh: "30 天", fallback_en: "30 Days" },
     ChoiceOption { value: "0", label_key: "", fallback_zh: "永久保留", fallback_en: "Keep Forever" },
 ];
 const CAP_FORMAT_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "png", label_key: "", fallback_zh: "PNG（无损）", fallback_en: "PNG" },
-    ChoiceOption { value: "jpg", label_key: "", fallback_zh: "JPG（轻量）", fallback_en: "JPG" },
+    ChoiceOption { value: "png", label_key: "", fallback_zh: "PNG", fallback_en: "PNG" },
+    ChoiceOption { value: "jpg", label_key: "", fallback_zh: "JPG", fallback_en: "JPG" },
     ChoiceOption { value: "webp", label_key: "", fallback_zh: "WebP", fallback_en: "WebP" },
     ChoiceOption { value: "bmp", label_key: "", fallback_zh: "BMP", fallback_en: "BMP" },
+];
+const CAP_AFTER_SELECT_CHOICES: &[ChoiceOption] = &[
+    ChoiceOption { value: "toolbar", label_key: "", fallback_zh: "停留在工具栏（默认）", fallback_en: "Stay on Toolbar (Default)" },
+    ChoiceOption { value: "copy", label_key: "", fallback_zh: "立即复制到剪贴板并退出", fallback_en: "Copy to Clipboard & Exit" },
+    ChoiceOption { value: "pin", label_key: "", fallback_zh: "立即贴图到屏幕", fallback_en: "Pin to Screen Immediately" },
 ];
 const BEAUTY_STYLE_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "canvas", label_key: "", fallback_zh: "渐变美学画布", fallback_en: "Gradient Canvas" },
@@ -473,8 +576,8 @@ const BEAUTY_THEME_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "misty_lake_dawn", label_key: "", fallback_zh: "薄雾湖晨", fallback_en: "Misty Lake Dawn" },
 ];
 const PIN_INTERACT_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "text_first", label_key: "", fallback_zh: "选字优先（悬停即划词）", fallback_en: "Text First" },
-    ChoiceOption { value: "drag_first", label_key: "", fallback_zh: "拖动优先（整图移动）", fallback_en: "Drag First" },
+    ChoiceOption { value: "text_first", label_key: "", fallback_zh: "选字优先", fallback_en: "Text First" },
+    ChoiceOption { value: "drag_first", label_key: "", fallback_zh: "拖动优先", fallback_en: "Drag First" },
 ];
 const PIN_BORDER_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "soft_glow", label_key: "", fallback_zh: "柔和流光", fallback_en: "Soft Glow" },
@@ -499,14 +602,14 @@ const REGION_KEY_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "", label_key: "", fallback_zh: "禁用", fallback_en: "Disabled" },
 ];
 const REC_FORMAT_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "mp4_h264", label_key: "", fallback_zh: "MP4 (H.264 通用)", fallback_en: "MP4 (H.264)" },
-    ChoiceOption { value: "mp4_h265", label_key: "", fallback_zh: "MP4 (H.265 高压缩)", fallback_en: "MP4 (H.265)" },
+    ChoiceOption { value: "mp4_h264", label_key: "", fallback_zh: "MP4 (H.264)", fallback_en: "MP4 (H.264)" },
+    ChoiceOption { value: "mp4_h265", label_key: "", fallback_zh: "MP4 (H.265)", fallback_en: "MP4 (H.265)" },
     ChoiceOption { value: "gif", label_key: "", fallback_zh: "GIF 动图", fallback_en: "GIF" },
     ChoiceOption { value: "webm_vp9", label_key: "", fallback_zh: "WebM (VP9)", fallback_en: "WebM (VP9)" },
 ];
 /// 后端 recording.updateSettings 严格限定 0 | 3 | 5 | 10（整型序列化）
 const REC_COUNTDOWN_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "0", label_key: "", fallback_zh: "不倒计时（立即开录）", fallback_en: "None (Instant)" },
+    ChoiceOption { value: "0", label_key: "", fallback_zh: "不倒计时", fallback_en: "None" },
     ChoiceOption { value: "3", label_key: "", fallback_zh: "3 秒", fallback_en: "3s" },
     ChoiceOption { value: "5", label_key: "", fallback_zh: "5 秒", fallback_en: "5s" },
     ChoiceOption { value: "10", label_key: "", fallback_zh: "10 秒", fallback_en: "10s" },
@@ -562,16 +665,16 @@ const BEAUTY_PAD_CHOICES: &[ChoiceOption] = &[
 ];
 /// 对齐 SpotlightPage.tsx holdDurationMs 常用档位
 const SPOT_HOLD_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "0", label_key: "", fallback_zh: "常亮（手动退出）", fallback_en: "Manual Dismiss (0)" },
-    ChoiceOption { value: "800", label_key: "", fallback_zh: "0.8 秒快速闪现", fallback_en: "0.8 s" },
+    ChoiceOption { value: "0", label_key: "", fallback_zh: "常亮", fallback_en: "Manual" },
+    ChoiceOption { value: "800", label_key: "", fallback_zh: "0.8 秒", fallback_en: "0.8 s" },
     ChoiceOption { value: "1500", label_key: "", fallback_zh: "1.5 秒", fallback_en: "1.5 s" },
     ChoiceOption { value: "3000", label_key: "", fallback_zh: "3.0 秒", fallback_en: "3.0 s" },
     ChoiceOption { value: "5000", label_key: "", fallback_zh: "5.0 秒", fallback_en: "5.0 s" },
 ];
 const OCR_ENGINE_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "auto", label_key: "", fallback_zh: "自动（优先离线 PP-OCRv6）", fallback_en: "Auto (Prefer PP-OCRv6)" },
-    ChoiceOption { value: "ppocr_v4", label_key: "", fallback_zh: "强制离线高精度 PP-OCR", fallback_en: "Offline Deep PP-OCR" },
-    ChoiceOption { value: "windows", label_key: "", fallback_zh: "Windows 系统内置 OCR", fallback_en: "Windows Built-in OCR" },
+    ChoiceOption { value: "auto", label_key: "", fallback_zh: "自动 (PP-OCRv6)", fallback_en: "Auto (PP-OCRv6)" },
+    ChoiceOption { value: "ppocr_v4", label_key: "", fallback_zh: "离线 PP-OCR", fallback_en: "Offline PP-OCR" },
+    ChoiceOption { value: "windows", label_key: "", fallback_zh: "Windows OCR", fallback_en: "Windows OCR" },
 ];
 const OCR_WIN_LANG_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "auto", label_key: "", fallback_zh: "自动跟随系统语言", fallback_en: "Auto" },
@@ -594,19 +697,33 @@ const OCR_WIN_LANG_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "th-TH", label_key: "", fallback_zh: "泰语 (th-TH)", fallback_en: "Thai" },
 ];
 const OCR_PRES_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "workbench", label_key: "", fallback_zh: "工作台窗口（可编辑对比）", fallback_en: "Workbench" },
+    ChoiceOption { value: "workbench", label_key: "", fallback_zh: "工作台窗口", fallback_en: "Workbench" },
     ChoiceOption { value: "ephemeral", label_key: "", fallback_zh: "轻盈悬浮窗", fallback_en: "Floating Card" },
     ChoiceOption { value: "pin", label_key: "", fallback_zh: "贴图原位选字", fallback_en: "Pin Live Text" },
-    ChoiceOption { value: "silent_copy", label_key: "", fallback_zh: "静默识别直写剪贴板（截图栏 Shift+OCR 可单次触发）", fallback_en: "Silent Copy (Shift+Click OCR for one-shot)" },
+    ChoiceOption { value: "silent_copy", label_key: "", fallback_zh: "静默直写剪贴板", fallback_en: "Silent Copy" },
 ];
 const OCR_INPLACE_STYLE_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "overlay", label_key: "", fallback_zh: "原图叠加层（保留底图细节）", fallback_en: "Overlay on Original" },
-    ChoiceOption { value: "clean", label_key: "", fallback_zh: "纯净重排画布（高亮对比）", fallback_en: "Clean Canvas" },
+    ChoiceOption { value: "overlay", label_key: "", fallback_zh: "原图叠加层", fallback_en: "Overlay on Original" },
+    ChoiceOption { value: "clean", label_key: "", fallback_zh: "纯净重排画布", fallback_en: "Clean Canvas" },
 ];
 const TR_PRES_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "ephemeral", label_key: "", fallback_zh: "轻盈悬浮译文窗", fallback_en: "Floating Popup" },
     ChoiceOption { value: "workbench", label_key: "", fallback_zh: "双语对照工作台", fallback_en: "Workbench" },
     ChoiceOption { value: "pin", label_key: "", fallback_zh: "贴图原位覆盖译图", fallback_en: "In-Place Pin" },
+];
+const TR_PROVIDER_CHOICES: &[ChoiceOption] = &[
+    ChoiceOption { value: "auto_free", label_key: "", fallback_zh: "免费聚合双源", fallback_en: "Auto Free" },
+    ChoiceOption { value: "openai_compatible", label_key: "", fallback_zh: "AI 大模型 (OpenAI 兼容)", fallback_en: "OpenAI Compatible" },
+    ChoiceOption { value: "deepl", label_key: "", fallback_zh: "DeepL 专业接口", fallback_en: "DeepL" },
+    ChoiceOption { value: "claude", label_key: "", fallback_zh: "Anthropic Claude", fallback_en: "Anthropic Claude" },
+];
+const TR_PROMPT_PRESET_CHOICES: &[ChoiceOption] = &[
+    ChoiceOption { value: "accurate", label_key: "", fallback_zh: "精准忠实", fallback_en: "Accurate" },
+    ChoiceOption { value: "academic", label_key: "", fallback_zh: "学术论文", fallback_en: "Academic" },
+    ChoiceOption { value: "natural", label_key: "", fallback_zh: "自然口语", fallback_en: "Natural" },
+    ChoiceOption { value: "code", label_key: "", fallback_zh: "代码技术", fallback_en: "Code & Tech" },
+    ChoiceOption { value: "polish", label_key: "", fallback_zh: "润色改写", fallback_en: "Polish" },
+    ChoiceOption { value: "custom", label_key: "", fallback_zh: "自定义提示词", fallback_en: "Custom" },
 ];
 /// 对齐 src/capture/PluginEntry.cpp langToUi 真实输出值：zh-Hans / zh-Hant + 主流语种
 const TR_LANG_CHOICES: &[ChoiceOption] = &[
@@ -631,10 +748,20 @@ const OCR_TIER_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "mobile", label_key: "", fallback_zh: "轻量极速 (Mobile)", fallback_en: "Mobile Fast" },
     ChoiceOption { value: "server", label_key: "", fallback_zh: "服务端高精度 (Server)", fallback_en: "Server High-Accuracy" },
 ];
+const OCR_LINE_BREAK_MODE_CHOICES: &[ChoiceOption] = &[
+    ChoiceOption { value: "preserve", label_key: "", fallback_zh: "保留原行换行", fallback_en: "Preserve Line Breaks" },
+    ChoiceOption { value: "smart_merge", label_key: "", fallback_zh: "智能段落合并", fallback_en: "Smart Paragraph Merge" },
+    ChoiceOption { value: "single_line", label_key: "", fallback_zh: "合并为单行", fallback_en: "Merge to Single Line" },
+];
 const CLIP_DENSITY_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "comfortable", label_key: "", fallback_zh: "宽松", fallback_en: "Comfortable" },
-    ChoiceOption { value: "standard", label_key: "", fallback_zh: "标准", fallback_en: "Standard" },
-    ChoiceOption { value: "compact", label_key: "", fallback_zh: "紧凑", fallback_en: "Compact" },
+    ChoiceOption { value: "comfortable", label_key: "", fallback_zh: "宽松卡片", fallback_en: "Comfortable Cards" },
+    ChoiceOption { value: "standard", label_key: "", fallback_zh: "标准双行", fallback_en: "Standard Rows" },
+    ChoiceOption { value: "compact", label_key: "", fallback_zh: "紧凑单行", fallback_en: "Compact Single-Line" },
+];
+const CLIP_HOVER_PREVIEW_CHOICES: &[ChoiceOption] = &[
+    ChoiceOption { value: "single_only", label_key: "", fallback_zh: "仅单栏 / 极简模式（推荐）", fallback_en: "Single-Column / Minimal Only (Recommended)" },
+    ChoiceOption { value: "always", label_key: "", fallback_zh: "始终开启", fallback_en: "Always On" },
+    ChoiceOption { value: "off", label_key: "", fallback_zh: "关闭", fallback_en: "Off" },
 ];
 const CLIP_POS_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "follow_mouse", label_key: "", fallback_zh: "跟随光标", fallback_en: "Follow Mouse" },
@@ -661,9 +788,22 @@ const GESTURE_OUTLINE_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "2.5", label_key: "", fallback_zh: "标准清晰描边 (2.5 px)", fallback_en: "Medium (2.5 px)" },
     ChoiceOption { value: "4", label_key: "", fallback_zh: "醒目粗描边 (4 px)", fallback_en: "Bold (4 px)" },
 ];
+/// 后端 gesture.updateSettings 枚举：动作浮标停靠位置（短标签确保居右 Segmented Control）
+const GESTURE_HUD_POS_CHOICES: &[ChoiceOption] = &[
+    ChoiceOption { value: "bottom", label_key: "", fallback_zh: "底部经典", fallback_en: "Bottom" },
+    ChoiceOption { value: "center", label_key: "", fallback_zh: "屏幕居中", fallback_en: "Center" },
+    ChoiceOption { value: "cursor", label_key: "", fallback_zh: "跟随光标", fallback_en: "Near Cursor" },
+];
+/// 后端 gesture.updateSettings 枚举：按住修饰键临时放行单次手势（短标签确保居右 Segmented Control）
+const GESTURE_BYPASS_MOD_CHOICES: &[ChoiceOption] = &[
+    ChoiceOption { value: "none", label_key: "", fallback_zh: "关闭", fallback_en: "Off" },
+    ChoiceOption { value: "alt", label_key: "", fallback_zh: "Alt", fallback_en: "Alt" },
+    ChoiceOption { value: "shift", label_key: "", fallback_zh: "Shift", fallback_en: "Shift" },
+    ChoiceOption { value: "ctrl", label_key: "", fallback_zh: "Ctrl", fallback_en: "Ctrl" },
+];
 /// 后端 gesture.updateSettings 整型字段：0 | 300 | 500 | 800 | 1200 | 2000
 const GESTURE_INIT_TIMEOUT_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "0", label_key: "", fallback_zh: "不限时（关闭）", fallback_en: "Disabled (0 ms)" },
+    ChoiceOption { value: "0", label_key: "", fallback_zh: "不限时", fallback_en: "Off" },
     ChoiceOption { value: "300", label_key: "", fallback_zh: "300 ms", fallback_en: "300 ms" },
     ChoiceOption { value: "500", label_key: "", fallback_zh: "500 ms", fallback_en: "500 ms" },
     ChoiceOption { value: "800", label_key: "", fallback_zh: "800 ms", fallback_en: "800 ms" },
@@ -699,6 +839,8 @@ const SEARCH_CAT_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "all", label_key: "", fallback_zh: "全部结果", fallback_en: "All" },
     ChoiceOption { value: "app", label_key: "", fallback_zh: "应用程序", fallback_en: "Apps" },
     ChoiceOption { value: "bookmark", label_key: "", fallback_zh: "浏览器书签", fallback_en: "Bookmarks" },
+    ChoiceOption { value: "system", label_key: "", fallback_zh: "系统命令", fallback_en: "System" },
+    ChoiceOption { value: "shortcut", label_key: "", fallback_zh: "快捷方式", fallback_en: "Shortcuts" },
     ChoiceOption { value: "doc", label_key: "", fallback_zh: "文档", fallback_en: "Documents" },
     ChoiceOption { value: "image", label_key: "", fallback_zh: "图片", fallback_en: "Images" },
     ChoiceOption { value: "video", label_key: "", fallback_zh: "视频", fallback_en: "Videos" },
@@ -708,20 +850,20 @@ const SEARCH_CAT_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "folder", label_key: "", fallback_zh: "文件夹", fallback_en: "Folders" },
 ];
 const SEARCH_MODE_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "name", label_key: "", fallback_zh: "仅文件名（极速）", fallback_en: "Filename Only" },
-    ChoiceOption { value: "both", label_key: "", fallback_zh: "文件名 + 文档正文", fallback_en: "Name + Content" },
-    ChoiceOption { value: "content", label_key: "", fallback_zh: "仅搜文档正文", fallback_en: "Content Only" },
+    ChoiceOption { value: "name", label_key: "", fallback_zh: "仅文件名", fallback_en: "Filename Only" },
+    ChoiceOption { value: "both", label_key: "", fallback_zh: "文件名 + 正文", fallback_en: "Name + Content" },
+    ChoiceOption { value: "content", label_key: "", fallback_zh: "仅搜正文", fallback_en: "Content Only" },
 ];
 const SEARCH_RANKING_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "balanced_frecency", label_key: "", fallback_zh: "智能频次均衡（推荐）", fallback_en: "Balanced Frecency" },
-    ChoiceOption { value: "files_first", label_key: "", fallback_zh: "本地文件优先", fallback_en: "Files First" },
-    ChoiceOption { value: "launcher_first", label_key: "", fallback_zh: "应用与命令优先", fallback_en: "Launcher First" },
+    ChoiceOption { value: "balanced_frecency", label_key: "", fallback_zh: "启动器优先", fallback_en: "Launcher First" },
+    ChoiceOption { value: "files_first", label_key: "", fallback_zh: "文件优先", fallback_en: "Files First" },
+    ChoiceOption { value: "launcher_first", label_key: "", fallback_zh: "书签与开发", fallback_en: "Bookmarks & Dev" },
 ];
 /// 对齐 SearchPlugin.cpp normalizeMemoryModeString: full_resident | idle_trim | idle_stop
 const SEARCH_MEM_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "full_resident", label_key: "", fallback_zh: "全量常驻（零延迟响应）", fallback_en: "Full Resident" },
-    ChoiceOption { value: "idle_trim", label_key: "", fallback_zh: "闲置收缩内存（推荐）", fallback_en: "Idle Trim (Recommended)" },
-    ChoiceOption { value: "idle_stop", label_key: "", fallback_zh: "闲置自动停服（零驻留）", fallback_en: "Idle Stop" },
+    ChoiceOption { value: "full_resident", label_key: "", fallback_zh: "全量常驻", fallback_en: "Full Resident" },
+    ChoiceOption { value: "idle_trim", label_key: "", fallback_zh: "闲置收缩", fallback_en: "Idle Trim" },
+    ChoiceOption { value: "idle_stop", label_key: "", fallback_zh: "闲置停服", fallback_en: "Idle Stop" },
 ];
 const SEARCH_ICON_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "native", label_key: "", fallback_zh: "原生系统图标", fallback_en: "Native Icons" },
@@ -729,14 +871,14 @@ const SEARCH_ICON_CHOICES: &[ChoiceOption] = &[
 ];
 /// 对齐 PathMemoryManager.cpp sanitizeRibbonPosition
 const DIALOG_RIBBON_POS_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "top-right", label_key: "", fallback_zh: "顶部靠右（默认）", fallback_en: "Top-Right" },
+    ChoiceOption { value: "top-right", label_key: "", fallback_zh: "顶部靠右", fallback_en: "Top-Right" },
     ChoiceOption { value: "top-center", label_key: "", fallback_zh: "顶部居中", fallback_en: "Top-Center" },
     ChoiceOption { value: "bottom-right", label_key: "", fallback_zh: "底部靠右", fallback_en: "Bottom-Right" },
     ChoiceOption { value: "bottom-center", label_key: "", fallback_zh: "底部居中", fallback_en: "Bottom-Center" },
 ];
 /// 对齐 MessageBridge.cpp normalizePicasaDefaultZoomMode（8 档）
 const PICASA_ZOOM_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "auto_dpi", label_key: "", fallback_zh: "智能适配屏幕 DPI（推荐）", fallback_en: "Auto DPI" },
+    ChoiceOption { value: "auto_dpi", label_key: "", fallback_zh: "智能 DPI", fallback_en: "Auto DPI" },
     ChoiceOption { value: "100", label_key: "", fallback_zh: "100% 原始像素", fallback_en: "100%" },
     ChoiceOption { value: "125", label_key: "", fallback_zh: "125%", fallback_en: "125%" },
     ChoiceOption { value: "150", label_key: "", fallback_zh: "150%", fallback_en: "150%" },
@@ -751,7 +893,7 @@ const PICASA_WIN_CHOICES: &[ChoiceOption] = &[
     ChoiceOption { value: "windowed", label_key: "", fallback_zh: "独立标准窗口", fallback_en: "Standalone Window" },
 ];
 const KEYCAST_FILTER_CHOICES: &[ChoiceOption] = &[
-    ChoiceOption { value: "smart_shortcuts", label_key: "", fallback_zh: "仅组合快捷键（推荐）", fallback_en: "Smart Shortcuts" },
+    ChoiceOption { value: "smart_shortcuts", label_key: "", fallback_zh: "仅组合快捷键", fallback_en: "Smart Shortcuts" },
     ChoiceOption { value: "with_single_modifiers", label_key: "", fallback_zh: "快捷键 + 单修饰键", fallback_en: "+ Single Modifiers" },
     ChoiceOption { value: "all_keys", label_key: "", fallback_zh: "显示全部按键", fallback_en: "All Keys" },
 ];
@@ -903,9 +1045,11 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_toggle!("gen-admin", "general", "", "启动与运行权限", "Startup & Privilege", SettingLevel::Standard, "general", "runAsAdmin", "general.updateSettings", "true", "以管理员权限运行", "Run as Administrator", "允许在任务管理器、终端等提权窗口上响应热键与手势（切换后将按需提权或降权重启）", "Keep shortcuts and gestures active over elevated windows", "admin uac elevated guanliyuan"),
     def_toggle!("gen-min-tray", "general", "", "启动与运行权限", "Startup & Privilege", SettingLevel::Standard, "general", "minimizeToTray", "general.updateSettings", "true", "关闭设置窗最小化到托盘", "Minimize to Tray on Close", "点击关闭按钮时隐藏至托盘继续后台服务", "Hide to system tray instead of exiting", "minimize tray close tuopan"),
     def_toggle!("gen-auto-rel-mem", "general", "", "启动与运行权限", "Startup & Privilege", SettingLevel::Advanced, "general", "autoReleaseSettingsMemory", "general.updateSettings", "true", "关闭设置窗口后自动回收界面内存", "Auto-Release Settings Memory", "关闭设置面板并闲置片刻后自动归还渲染缓存，降低后台常驻内存", "Reclaim settings window memory automatically after closing", "memory release trim neicun"),
-    def_choice!("gen-fullscreen", "general", "", "启动与运行权限", "Startup & Privilege", SettingLevel::Essential, "general", "fullscreenMode", "general.updateSettings", "\"smart\"", FULLSCREEN_CHOICES, "全屏免打扰策略", "Fullscreen Do Not Disturb", "玩全屏游戏时自动静默钩子并还键，同时在 PPT 演示中自动保留", "Pause hooks in fullscreen games while keeping PPT presentations working", "fullscreen game dnd ppt quanping youxi"),
+    def_choice!("gen-fullscreen", "general", "", "启动与运行权限", "Startup & Privilege", SettingLevel::Essential, "general", "fullscreenMode", "general.updateSettings", "\"smart\"", FULLSCREEN_CHOICES, "全屏游戏自动避让策略", "Fullscreen Game Auto-Yield", "智能避让模式下，全屏游戏自动静默鼠标手势与裸单键热键（保留组合键截图与 PPT 演示）；严格全避让静默全部热键；可在每条热键右侧避让弹窗内单独勾选「全屏强制生效」", "Smart mode pauses gestures & bare single-key hotkeys in fullscreen games while keeping modifier shortcuts & PPT working; Strict pauses all hotkeys; per-shortcut exemptions can be toggled in each shortcut's exclusion dialog", "fullscreen game dnd ppt quanping youxi birang"),
 
     def_choice!("gen-language", "general", "", "界面与托盘行为", "UI & Tray Behavior", SettingLevel::Essential, "general", "language", "general.updateSettings", "\"auto\"", UI_LANGUAGE_CHOICES, "界面显示语言", "Interface Language", "默认跟随 Windows 系统语言，支持 16 官方语种即时切换无需重启", "Follow system display language or pick from 16 official locales", "language locale i18n yuyan"),
+    def_choice!("gen-region", "general", "", "界面与托盘行为", "UI & Tray Behavior", SettingLevel::Essential, "general", "regionPreference", "general.updateSettings", "\"auto\"", REGION_CHOICES, "地区偏好", "Region preference", "调整翻译服务推荐顺序和搜索示例，保留已配置的服务", "Adjust translation suggestions and search examples while keeping configured services", "region country localization diqu"),
+    def_choice!("gen-ui-scale", "general", "", "界面与托盘行为", "UI & Tray Behavior", SettingLevel::Essential, "general", "uiScale", "general.updateSettings", "\"auto\"", UI_SCALE_CHOICES, "全局界面缩放比例", "Global Interface Scale", "统一调节设置中心、命令面板、待办清单、剪贴板、窗口管理与截图工具栏的整体显示大小（支持高分屏智能放大）", "Uniformly scale Settings, Command Palette, To Do, Clipboard, Window Kit, and capture toolbars (with automatic HiDPI comfort boost)", "scale zoom dpi hidpi size suofang gaofenshu daxiao ziti"),
     def_choice!("gen-font", "general", "", "界面与托盘行为", "UI & Tray Behavior", SettingLevel::Advanced, "general", "fontFamily", "general.updateSettings", "\"auto\"", FONT_CHOICES, "界面显示字体", "Interface Font", "默认使用内置单文件思源黑体 500，防系统残缺字体劫持", "Defaults to bundled Noto Sans SC 500", "font typography noto ziti"),
     def_choice!("gen-tray-theme", "general", "", "界面与托盘行为", "UI & Tray Behavior", SettingLevel::Standard, "general", "trayIconTheme", "general.updateSettings", "\"system\"", TRAY_THEME_CHOICES, "托盘图标风格", "Tray Icon Style", "自定义系统托盘区图标的明暗与配色形态", "Customize tray icon appearance", "tray icon theme tuopan tubiao"),
     def_choice!("gen-tray-click", "general", "", "界面与托盘行为", "UI & Tray Behavior", SettingLevel::Standard, "general", "trayLeftClickAction", "general.updateSettings", "\"double_click\"", TRAY_CLICK_CHOICES, "左键点击托盘图标行为", "Tray Left-Click Action", "单击或双击系统托盘图标时触发的动作", "Action performed when left-clicking tray icon", "tray left click zuojian"),
@@ -915,6 +1059,7 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_toggle!("gen-check-updates", "general", "", "版本更新与隐私透明", "Updates & Privacy", SettingLevel::Standard, "general", "checkUpdates", "general.updateSettings", "true", "自动检查新版本更新", "Check for Updates Automatically", "定期向官方通道查询新版本并温和提醒", "Check official release channel automatically", "update version check gengxin"),
     def_toggle!("gen-auto-dl", "general", "", "版本更新与隐私透明", "Updates & Privacy", SettingLevel::Standard, "general", "autoDownloadUpdates", "general.updateSettings", "true", "检测到新版本后后台自动下载", "Auto-Download Updates", "闲时静默拉取签名安装包，就绪后一键安装", "Download signed installer in background", "auto download update")
         .with_dep("gen-check-updates", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先开启「自动检查新版本更新」", "Enable 'Auto Check for Updates' first"),
+    def_toggle!("gen-update-mirror", "general", "", "版本更新与隐私透明", "Updates & Privacy", SettingLevel::Standard, "general", "updateMirrorEnabled", "general.updateSettings", "true", "启用国内官方镜像加速更新下载", "Enable Official CDN Mirror for Updates", "自动在 Cloudflare R2 官方加速源与 GitHub Releases 间智能竞速择优，下载后仍强制本地校验官方 SHA-256 与数字签名", "Race Cloudflare R2 mirror against GitHub Releases for faster downloads, always verified against official SHA-256 checksums and code signatures", "update mirror cdn r2 cloudflare speed jiasu jingxiang gengxin"),
     def_toggle!("gen-changelog-upd", "general", "", "版本更新与隐私透明", "Updates & Privacy", SettingLevel::Standard, "general", "showChangelogOnUpdate", "general.updateSettings", "true", "更新后弹出版本更新日志", "Show Release Notes After Update", "升级后首次启动展示本版新特性摘要", "Show What's New dialog after upgrade", "changelog whatsnew"),
     def_toggle!("gen-privacy-ping", "general", "", "版本更新与隐私透明", "Updates & Privacy", SettingLevel::Standard, "general", "anonymousUpdatePing", "general.updateSettings", "true", "匿名版本统计心跳（零设备 ID）", "Anonymous Version Ping", "仅统计大版本号与架构，不含任何设备标识或个人隐私", "Aggregate version stats only with zero personal IDs", "privacy ping telemetry yinsi"),
 
@@ -930,6 +1075,12 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     // Tab 1: screenshot
     def_hotkey!("cap-hk-shot", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Essential, "Screenshot", "区域截图快捷键", "Screenshot Shortcut", "按下立即冻结屏幕并进入智能窗口探测与标注模式", "Capture screen area with smart window detection", "screenshot hotkey f1 jietu"),
     def_hotkey!("cap-hk-repeat", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Standard, "Repeat Last Capture", "重复上次选区截图", "Repeat Last Capture", "按上一次框选的精确像素区域瞬间复截", "Re-capture the exact last selection", "repeat capture region"),
+    def_hotkey!("cap-hk-quick-fullscreen", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Standard, "Quick Fullscreen Capture", "静默全屏截图", "Quick Fullscreen Capture", "跳过框选界面，直接将当前屏幕画面静默写入剪贴板或保存目录", "Silently capture the full screen directly without selection overlay", "quick fullscreen capture screenshot quanping jietu"),
+    def_hotkey!("cap-hk-quick-window", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Standard, "Quick Window Capture", "静默窗口截图", "Quick Window Capture", "跳过框选界面，直接静默截取当前活动窗口画面", "Silently capture the active window directly without selection overlay", "quick window capture screenshot chuangkou jietu"),
+    def_hotkey!("cap-hk-quick-pin", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Standard, "Quick Pin Capture", "快速框选并立即贴图", "Quick Region Pin Capture", "框选松手后跳过工具栏直接贴到桌面最前（松手按住 Alt 可临时停留工具栏，默认未绑定）", "Pin selection immediately on mouse release without toolbar (hold Alt to stay on toolbar; unbound by default)", "quick pin capture screenshot tietu jietu"),
+    def_hotkey!("cap-hk-quick-copy", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Standard, "Quick Copy Capture", "快速框选并立即复制", "Quick Region Copy Capture", "框选松手后跳过工具栏直接复制到剪贴板并退出（同步遵循自动保存开关；按住 Alt 停留工具栏，默认未绑定）", "Copy selection and exit immediately on mouse release (honors Auto-Save; hold Alt to stay on toolbar; unbound by default)", "quick copy capture screenshot fuzhi jietu"),
+    def_hotkey!("cap-hk-delayed", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Standard, "Delayed Capture", "延时截图（倒计时截右键菜单）", "Delayed Capture (Countdown)", "按下后进入倒计时再冻结屏幕，便于截取右键菜单、下拉面板与悬停提示（默认未绑定）", "Start a countdown before freezing the screen to capture context menus, dropdowns, and tooltips (unbound by default)", "delayed capture countdown timer menu yanshi daojishi youjian caidan jietu"),
+    def_int!("cap-delay-secs", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Standard, "capture", "captureDelaySeconds", "capture.updateSettings", "3", 1, 10, 1, "s", "默认延时截图时长", "Default Delayed Capture Countdown", "触发延时截图时的默认倒计时秒数（1~10 秒），倒计时结束瞬间冻结画面", "Default countdown duration (1-10 seconds) before freezing the screen for delayed capture", "captureDelaySeconds delay countdown seconds timer yanshi daojishi miaoshu"),
     def_action!("cap-act-try", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Essential, "立即体验截图", "", false, "快速测试截图与标注", "Try Screenshot Now", "即刻拉起原生 Direct2D 截图选区与标注工具栏", "Launch native screenshot overlay immediately", "try screenshot"),
     def_toggle!("cap-bypass-fs", "capture", "screenshot", "快捷键与触发", "Trigger & Hotkeys", SettingLevel::Standard, "capture", "autoBypassFullscreen", "capture.updateSettings", "true", "全屏独占应用自动避让截图热键", "Bypass in Fullscreen Apps", "防止全屏游戏内误触截图热键", "Avoid triggering inside fullscreen games", "capture fullscreen bypass"),
 
@@ -940,9 +1091,14 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_text!("cap-sc-scroll", "capture", "screenshot", "截图界面内动作快捷键", "In-Capture Action Shortcuts", SettingLevel::Standard, "capture", "shortcutScrollCapture", "capture.updateSettings", "\"Ctrl+L\"", "截图内「滚动长截图」快捷键", "In-Capture Scrolling Capture Shortcut", "进入长网页或长聊天记录自动拼接长截图（默认 Ctrl+L）", "Shortcut to start scrolling capture", "shortcutScrollCapture long screenshot"),
 
     def_toggle!("cap-copy-clip", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Essential, "capture", "copyToClipboard", "capture.updateSettings", "true", "截图完成自动复制到剪贴板", "Auto-Copy to Clipboard", "确认或双击选区后立即写入系统剪贴板", "Copy captured image to clipboard on confirm", "copyToClipboard copy clipboard fuzhi"),
+    def_toggle!("cap-copy-drop-file", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Advanced, "capture", "copyAsDropFile", "capture.updateSettings", "false", "复制截图时同时附带图片文件格式 (CF_HDROP)", "Also Copy as Image File (CF_HDROP)", "开启后可直接 Ctrl+V 粘贴到桌面或文件夹；默认关闭以确保微信、浏览器与富文本编辑器最高粘贴兼容性", "Allow pasting screenshots directly into Explorer folders; off by default for maximum paste compatibility in chat apps & web editors", "copyAsDropFile hdrop file paste jianqieban zhantie"),
     def_toggle!("cap-save-file", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Essential, "capture", "saveToFile", "capture.updateSettings", "true", "同时自动保存到本地文件夹", "Auto-Save to Disk", "每次确认截图时自动按时间戳落盘一份图片", "Automatically save every capture to folder", "saveToFile auto save baocun"),
     def_path!("cap-save-dir", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Essential, "capture", "saveDirectory", "capture.updateSettings", "打开目录", "截图默认保存目录", "Screenshot Save Directory", "自动保存与快捷保存图片的默认目标文件夹", "Target folder for saved screenshots", "saveDirectory folder path mulu"),
-    def_toggle!("cap-persist-history", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Standard, "capture", "persistHistory", "capture.updateSettings", "true", "重启后保留截图历史", "Persist Capture History Across Restarts", "本地缓存近期截图历史索引，退出软件或重启电脑后仍可找回并一键重新贴图", "Cache recent screenshot history locally so items survive restarts and can be re-pinned in one click", "persistHistory history capture restart chongqi jietulishi"),
+    def_text!("cap-filename-tmpl", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Standard, "capture", "filenameTemplate", "capture.updateSettings", "\"Tools3000_{datetime}\"", "自动保存文件名模板", "Auto-Save Filename Template", "自定义截图自动落盘与快捷保存的文件名规则，支持 {datetime}、{date}、{time}、{app}、{window}、{seq} 占位符", "Customize auto-saved screenshot filenames using {datetime}, {date}, {time}, {app}, {window}, and {seq} tokens", "filenameTemplate filename template naming pattern wenjianming moban zidongbaocun"),
+    def_text!("cap-saveas-tmpl", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Standard, "capture", "saveAsFilenameTemplate", "capture.updateSettings", "\"Tools3000_{datetime}\"", "另存为默认文件名模板", "Save-As Default Filename Template", "截图、长截图与无备注贴图点击另存为时的默认命名规则（默认含时间戳防覆盖，支持 {datetime}、{date}、{time}、{app}、{window}、{seq}，留空沿用自动保存模板）", "Default filename template for Save As dialogs across screenshots, scrolling captures, and untitled pins (includes timestamp by default; leave blank to inherit auto-save template)", "saveAsFilenameTemplate save as filename template timestamp lingcunwei wenjianming"),
+    def_choice!("cap-after-select", "capture", "screenshot", "选区与交互行为", "Selection & Behavior", SettingLevel::Essential, "capture", "afterSelectionAction", "capture.updateSettings", "\"toolbar\"", CAP_AFTER_SELECT_CHOICES, "选区完成后动作（松手即触发）", "Action on Selection Release", "默认停留在工具栏便于标注；设为「立即复制并退出」或「立即贴图」后松手秒交付（按住 Alt 松手可临时留工具栏，按住 Ctrl 直入拼图）", "Default stays on toolbar for annotation; switch to instant copy or instant pin on mouse release (hold Alt to keep toolbar, Ctrl for collage)", "afterSelectionAction release pin copy toolbar songshou tietu fuzhi"),
+    def_toggle!("cap-scroll-auto", "capture", "screenshot", "选区与交互行为", "Selection & Behavior", SettingLevel::Standard, "capture", "scrollAutoStart", "capture.updateSettings", "true", "长截图进入后自动向下滚动", "Auto-Scroll on Scrolling Capture Start", "开启后点长截图立即自动滚轮采集；关闭则默认进入手动模式，配合滚轮或方向键平移抓帧（适合地图、Figma 与 CAD）", "Automatically send wheel scrolls when starting vertical scrolling capture; turn off to start in manual wheel/arrow-key mode for maps, Figma, and CAD", "scrollAutoStart long capture manual arrow key changjietu"),
+    def_toggle!("cap-persist-history", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Standard, "capture", "persistHistory", "capture.updateSettings", "true", "重启后保留截图历史", "Persist Capture History Across Restarts", "本地内部缓存近期截图历史（上限 120MB），退出或重启仍可找回并一键贴图；关闭后立即清理磁盘缓存且退出不留痕（若自动复制与自动保存均关闭，常规确认截图不记入历史）", "Cache recent capture history locally (up to 120 MB) across restarts for one-click re-pinning; turning off clears cached files immediately with zero disk trace (plain confirms are not recorded when both Auto-Copy and Auto-Save are off)", "persistHistory history capture restart chongqi jietulishi"),
     def_choice!("cap-format", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Essential, "capture", "format", "capture.updateSettings", "\"png\"", CAP_FORMAT_CHOICES, "默认图片格式", "Image Format", "无损 PNG 或高压缩 JPG / WebP", "Image encoding format", "format png jpg webp bmp"),
     def_int!("cap-quality", "capture", "screenshot", "保存与输出策略", "Output & Save Policy", SettingLevel::Standard, "capture", "quality", "capture.updateSettings", "90", 70, 100, 5, "%", "JPG / WebP 压缩质量", "Compression Quality", "数值越高画质越清晰，体积略增（仅 JPG / WebP 生效）", "Lossy compression quality", "quality jpg webp")
         .with_dep("cap-format", DepCondition::OneOf(&["jpg", "webp"]), DepUnmetBehavior::Hide, "仅在默认格式为 JPG / WebP 时生效", "Only active when default format is JPG / WebP"),
@@ -978,12 +1134,14 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_hotkey!("cap-hk-pin-toggle", "capture", "pin_region", "贴图全局快捷键", "Pin Global Shortcuts", SettingLevel::Standard, "Pin Toggle", "切换贴图鼠标穿透 / 冻结", "Toggle Pin Click-Through", "一键让贴图开启或取消鼠标点击穿透，边照抄边操作下层窗口", "Toggle click-through mode on active pins", "pin toggle passthrough"),
     def_hotkey!("cap-hk-pin-hide", "capture", "pin_region", "贴图全局快捷键", "Pin Global Shortcuts", SettingLevel::Standard, "Pin Hide All", "一键隐藏/恢复全部贴图", "Hide / Show All Pins", "临时隐藏屏幕全部贴图，再次按下原位恢复", "Toggle visibility of all pinned windows", "pin hide all"),
     def_hotkey!("cap-hk-pin-arrange", "capture", "pin_region", "贴图全局快捷键", "Pin Global Shortcuts", SettingLevel::Advanced, "Pin Arrange", "智能整齐排列贴图", "Arrange Pins", "按网格自动整理散落的多张贴图", "Auto-arrange all pinned images", "pin arrange"),
-    def_toggle!("cap-pin-livetext", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Essential, "ocr", "liveTextOnPin", "ocr.updateSettings", "true", "贴图原位实况文本选字 (Live Text)", "Live Text Selection on Pins", "直接在贴图画面上像网页一样划选复制文字与识别二维码", "Select and copy text directly on pinned screenshots", "liveText pin ocr xuanzi"),
+    def_hotkey!("cap-hk-pin-undo", "capture", "pin_region", "贴图全局快捷键", "Pin Global Shortcuts", SettingLevel::Standard, "Pin Undo Close", "恢复最近关闭的贴图", "Restore Last Closed Pin", "误关桌面贴图后一键按原坐标找回（默认 Shift+F3）", "Restore the most recently closed pin back to its original position (default Shift+F3)", "pin undo close restore huifu wuguan tietu shift f3"),
+    def_toggle!("cap-pin-livetext", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Essential, "ocr", "liveTextOnPin", "ocr.updateSettings", "true", "贴图原位实况文本选字 (Live Text)", "Live Text Selection on Pins", "开启后贴图自动静默识字可直接划选；关闭后彻底零自动 OCR 与零模型加载，仅手动点识字按钮时按需启动", "Auto-detect text on pins for direct selection; when off, zero background OCR or model loading until manually triggered", "liveText pin ocr xuanzi"),
     def_choice!("cap-pin-mode", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Standard, "capture", "pinInteractionMode", "capture.updateSettings", "\"text_first\"", PIN_INTERACT_CHOICES, "贴图左键交互优先模式", "Pin Interaction Mode", "选字优先（边缘拖拽移动）或整图拖动优先", "Choose text selection first or window drag first", "pin interaction mode"),
     def_toggle!("cap-pin-border", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Standard, "capture", "pinShowBorder", "capture.updateSettings", "true", "显示贴图分组流光边框", "Show Pin Group Border", "按所属分组配色在贴图边缘渲染识别边框", "Render subtle color border by pin group", "pin border"),
     def_choice!("cap-pin-bstyle", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Advanced, "capture", "pinBorderStyle", "capture.updateSettings", "\"soft_glow\"", PIN_BORDER_CHOICES, "贴图边框视觉风格", "Pin Border Style", "柔和流光、鲜亮边框或纯立体投影", "Border rendering style", "pin border style")
         .with_dep("cap-pin-border", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先开启贴图分组流光边框", "Enable Pin Group Glow Border first"),
     def_toggle!("cap-pin-shadow", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Standard, "capture", "pinShowShadow", "capture.updateSettings", "true", "贴图显示悬浮阴影", "Show Pin Drop Shadow", "为桌面贴图绘制柔和悬浮阴影；关闭后可纯平面无影并排对比（亦可在单张贴图右键切换）", "Draw a soft drop shadow for desktop pins; disable for flat shadowless side-by-side comparison (also toggleable via pin right-click menu)", "pinShowShadow shadow pin tietu yinying"),
+    def_toggle!("cap-restore-pins", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Standard, "capture", "restorePinsOnStartup", "capture.updateSettings", "true", "重启后自动恢复桌面贴图", "Restore Desktop Pins on Startup", "自动本地保存桌面上的所有贴图（含图像、透明图、文本与动图及分组状态），重启应用后原位无感恢复", "Automatically save desktop pins (images, transparent PNGs, text, GIFs, and groups) locally and restore them seamlessly on restart", "restorePinsOnStartup restore pin persist session restart chongqi huifu tietu"),
     def_choice!("cap-pin-dbl", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Standard, "capture", "pinDoubleClickAction", "capture.updateSettings", "\"edit\"", PIN_DBLCLICK_CHOICES, "双击贴图动作", "Double-Click Pin Action", "双击贴图时进入标注编辑、折叠缩略或直接关闭", "Action on double-clicking a pin", "pin double click"),
     def_choice!("cap-pin-mid", "capture", "pin_region", "贴图选字与交互", "Pin Live Text & Behavior", SettingLevel::Advanced, "capture", "pinMiddleClickAction", "capture.updateSettings", "\"reset_scale\"", PIN_MIDCLICK_CHOICES, "中键点击贴图动作", "Middle-Click Pin Action", "鼠标中键点击贴图时的快捷动作", "Action on middle-clicking a pin", "pin middle click"),
     def_toggle!("cap-pin-tb-ann", "capture", "pin_region", "悬停工具栏与右键菜单", "Toolbar & Shell Integration", SettingLevel::Advanced, "capture", "pinToolbarShowAnnotate", "capture.updateSettings", "true", "悬停工具栏显示「标注」按钮", "Show Annotate Button", "贴图工具栏直出二次标注入口", "Show annotate button on pin toolbar", "pin toolbar annotate"),
@@ -1079,10 +1237,33 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_choice!("ocr-inplace-style", "ocr", "recognize", "识文后行为与贴图选字", "Post-OCR Output", SettingLevel::Advanced, "ocr", "inPlaceCanvasStyle", "ocr.updateSettings", "\"overlay\"", OCR_INPLACE_STYLE_CHOICES, "原位视图画布风格", "In-Place Canvas Style", "保留原图底色叠层或切换纯净白底清晰排版", "Overlay on original screenshot or clean canvas", "inPlaceCanvasStyle overlay clean")
         .with_dep("ocr-pres", DepCondition::NotEquals("silent_copy"), DepUnmetBehavior::Hide, "静默直写剪贴板模式不展示画布", "Silent copy mode does not display a canvas"),
     def_toggle!("ocr-copy", "ocr", "recognize", "识文后行为与贴图选字", "Post-OCR Output", SettingLevel::Essential, "ocr", "copyResult", "ocr.updateSettings", "true", "识别完成后自动复制全文", "Auto-Copy OCR Result", "识别结果立刻写入系统剪贴板随时粘贴", "Automatically copy recognized text", "ocr copy result"),
+    def_choice!("ocr-line-break-mode", "ocr", "recognize", "识文后行为与贴图选字", "Post-OCR Output", SettingLevel::Standard, "ocr", "lineBreakMode", "ocr.updateSettings", "\"preserve\"", OCR_LINE_BREAK_MODE_CHOICES, "OCR 默认换行处理", "Default OCR Line Breaks", "控制静默提取、自动复制及结果页复制时的换行处理：保留原行、智能合并同一段落断行，或全部合并为单行", "Controls line breaks on OCR copy: keep original lines, smartly merge wrapped paragraphs, or join into a single line", "ocr lineBreakMode paragraph merge single line huanhang duanluo"),
     def_toggle!("ocr-livetext", "ocr", "recognize", "识文后行为与贴图选字", "Post-OCR Output", SettingLevel::Standard, "ocr", "liveTextOnPin", "ocr.updateSettings", "true", "贴图支持原位划词选字", "Live Text on Pins", "贴图后无需二次操作即可直接划选图片内文字", "Select text directly on pinned images", "liveText pin"),
+    def_toggle!("ocr-remember-window-size", "ocr", "recognize", "识文后行为与贴图选字", "Post-OCR Output", SettingLevel::Standard, "ocr", "rememberResultWindowSize", "ocr.updateSettings", "true", "记忆识别与翻译结果窗口尺寸", "Remember OCR & Translate Window Size", "手动拖拽调整结果窗口大小后自动按跨屏比例记忆；双击窗口标题栏空白处可一键恢复自适应尺寸", "Remember resized OCR/translate window dimensions across DPIs; double-click the title bar blank area to reset", "rememberResultWindowSize window size ocr translate jiyi chuangkou chicun"),
+    def_toggle!("ocr-vlm-enable", "ocr", "recognize", "多模态 AI 识图 (VLM)", "Multimodal Vision OCR (VLM)", SettingLevel::Standard, "translate", "vlmOcrEnabled", "translate.updateSettings", "false", "启用多模态大模型识图（公式 / 复杂表格 / 手写 / 竖排）", "Enable Multimodal VLM OCR (Formulas / Tables / Handwriting)", "0 安装包体积膨胀，直接复用已在「翻译」页配置好的 AI 端点与密钥，显著提升数学公式、复杂表格与手写体识别率", "Zero installer bloat; reuses your configured AI translation endpoint & key for LaTeX formulas, complex tables, handwriting & vertical text", "vlm ocr vision multimodal formula latex handwriting shitu gongshi"),
+    def_text!("ocr-vlm-model", "ocr", "recognize", "多模态 AI 识图 (VLM)", "Multimodal Vision OCR (VLM)", SettingLevel::Standard, "translate", "vlmOcrModel", "translate.updateSettings", "\"\"", "VLM 多模态视觉模型名称", "VLM Vision Model Name", "留空自动复用当前 AI 翻译模型；也可单独指定支持视觉输入的模型（如 gpt-4o-mini / claude-sonnet-4-20250514 / gemini-2.5-flash）", "Leave empty to reuse the configured AI model, or specify a vision-capable model (e.g. gpt-4o-mini / claude-sonnet-4-20250514)", "vlmOcrModel vision model gpt-4o claude gemini")
+        .with_dep("ocr-vlm-enable", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先启用多模态大模型识图 (VLM)", "Enable Multimodal VLM OCR first"),
 
+    def_hotkey!("tr-hk-open-win", "ocr", "translate", "划词与截屏翻译", "Selection & Capture Translate", SettingLevel::Essential, "Open Translator", "打开独立翻译窗口快捷键", "Open Translator Window Shortcut", "一键呼出独立多引擎对照翻译工作台，支持词典查词、剪贴板自动监听与生词本（默认 Alt+Shift+T）", "Open standalone multi-engine translator window with dictionary, clipboard watch & vocab book (default Alt+Shift+T)", "open translator window standalone fanyi chuangkou alt+shift+t"),
     def_hotkey!("tr-hk-quick", "ocr", "translate", "划词与截屏翻译", "Selection & Capture Translate", SettingLevel::Essential, "Translate Selection", "划词 / 剪贴板翻译快捷键", "Translate Selection Shortcut", "选中任意文字一键呼出译文或翻译剪贴板文本", "Translate selected text or clipboard", "translate selection shortcut fanyi"),
     def_hotkey!("tr-hk-inplace", "ocr", "translate", "划词与截屏翻译", "Selection & Capture Translate", SettingLevel::Standard, "Translate In-Place", "无弹窗原位翻译替换选中文本", "Silent In-Place Translate", "选中任意输入框/编辑器中的文字后按下，直接翻译并原位替换选中文本（不弹窗）", "Translate selected text and replace it directly in place", "translate inplace replace selection fanyi"),
+    def_hotkey!("tr-hk-zh-convert", "ocr", "translate", "划词与截屏翻译", "Selection & Capture Translate", SettingLevel::Standard, "Convert Chinese Script", "划词简繁互转快捷键（离线原位替换）", "Offline Chinese Script Convert Shortcut", "选中中文后按下即可基于内置 OpenCC 词库 0ms 离线简繁互转并原位替换；默认留空以免与原位翻译冲突，可按需自由绑定并保存至个人配置", "Convert selected Chinese text between Simplified and Traditional offline via OpenCC; unassigned by default to avoid conflicts", "zh convert chinese simplified traditional opencc jianfan fantizi jiantizi"),
+    def_choice!("tr-zh-convert-profile", "ocr", "translate", "划词与截屏翻译", "Selection & Capture Translate", SettingLevel::Standard, "translate", "zhConvertProfile", "translate.updateSettings", "\"standard\"", crate::catalog::TR_ZH_CONVERT_PROFILE_CHOICES, "离线简繁转换词库标准 (OpenCC)", "Chinese Script Conversion Standard (OpenCC)", "选择离线简繁互转的字形与地区惯用词标准（支持 OpenCC 标准、台湾正体、台湾惯用词与香港繁体）", "Choose OpenCC dictionary standard for offline Simplified/Traditional conversion", "zhConvertProfile opencc s2t s2tw s2twp s2hk taiwan hongkong jianfan"),
+    def_toggle!("tr-sel-icon", "ocr", "translate", "划词与输入体验增强", "Selection & Input Enhancements", SettingLevel::Standard, "translate", "selectionIconEnabled", "translate.updateSettings", "false", "划词后自动浮现小翻译图标", "Show Floating Translate Icon on Selection", "鼠标拖拽选中任意文本后在光标旁轻柔浮现小图标，点击即刻翻译（默认关闭，免打扰阅读）", "Show a subtle translate trigger icon beside text selections; click to translate (off by default)", "selectionIconEnabled selection icon float huaci tubiao"),
+    def_text!("tr-sel-blacklist", "ocr", "translate", "划词与输入体验增强", "Selection & Input Enhancements", SettingLevel::Standard, "translate", "selectionIconBlacklist", "translate.updateSettings", "\"\"", "划词浮标进程黑名单", "Selection Icon Process Blacklist", "以逗号或分号分隔进程名（如 Code.exe, mstsc.exe），命中时自动静默不弹划词图标", "Comma or semicolon separated process names (e.g. Code.exe, mstsc.exe) where the floating icon stays hidden", "selectionIconBlacklist blacklist exclude process heimingdan")
+        .with_dep("tr-sel-icon", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先开启「划词后自动浮现小翻译图标」", "Enable floating translate icon on selection first"),
+    def_toggle!("tr-triple-space", "ocr", "translate", "划词与输入体验增强", "Selection & Input Enhancements", SettingLevel::Standard, "translate", "tripleSpaceTranslateEnabled", "translate.updateSettings", "false", "输入框连按三下空格就地翻译替换", "Triple-Space In-Place Translate", "在聊天框或文档输入后快速连按三下空格（600ms 内），自动将当前句翻译为目标语并就地替换；自动避让密码框与终端防误触（默认关闭）", "Press Space three times rapidly (within 600ms) inside editable text fields to translate and replace in place; automatically skips password boxes & terminals (off by default)", "tripleSpaceTranslateEnabled triple space inplace sanxia kongge fanyi"),
+    def_choice!("tr-provider", "ocr", "translate", "互译目标语言与通道", "Translation Languages & Channel", SettingLevel::Standard, "translate", "provider", "translate.updateSettings", "\"openai_compatible\"", TR_PROVIDER_CHOICES, "默认翻译服务通道", "Default Translation Provider", "支持免费聚合双源、OpenAI 兼容接口（含免费 Index-Translate）、DeepL 与 Anthropic Claude 原生通道", "Choose Auto Free, OpenAI Compatible, DeepL, or native Anthropic Claude", "translate provider auto_free openai_compatible deepl claude tongdao"),
+    def_text!("tr-claude-url", "ocr", "translate", "互译目标语言与通道", "Translation Languages & Channel", SettingLevel::Standard, "translate", "claudeBaseUrl", "translate.updateSettings", "\"https://api.anthropic.com/v1\"", "Claude 接口地址 (Base URL)", "Claude API Base URL", "默认官方地址 https://api.anthropic.com/v1，也支持中转或企业私有代理", "Defaults to https://api.anthropic.com/v1 or your compatible Anthropic proxy", "claudeBaseUrl claude anthropic url endpoint")
+        .with_dep("tr-provider", DepCondition::Equals("claude"), DepUnmetBehavior::Hide, "仅在选用 Anthropic Claude 通道时生效", "Only active when Anthropic Claude provider is selected"),
+    def_text!("tr-claude-model", "ocr", "translate", "互译目标语言与通道", "Translation Languages & Channel", SettingLevel::Standard, "translate", "claudeModel", "translate.updateSettings", "\"claude-3-5-haiku-latest\"", "Claude 模型名称", "Claude Model Name", "推荐 claude-3-5-haiku-latest（极速低延迟）或 claude-sonnet-4-20250514（高精长文）", "Recommended: claude-3-5-haiku-latest (fast) or claude-sonnet-4-20250514 (high quality)", "claudeModel claude haiku sonnet model")
+        .with_dep("tr-provider", DepCondition::Equals("claude"), DepUnmetBehavior::Hide, "仅在选用 Anthropic Claude 通道时生效", "Only active when Anthropic Claude provider is selected"),
+    def_text!("tr-claude-key", "ocr", "translate", "互译目标语言与通道", "Translation Languages & Channel", SettingLevel::Standard, "translate", "claudeApiKey", "translate.updateSettings", "\"\"", "Claude API Key（本机 DPAPI 加密）", "Claude API Key (DPAPI Encrypted)", "仅加密保存于本机 Windows DPAPI，支持留空保持已存密钥不变", "Stored locally with Windows DPAPI encryption; leave empty to keep saved key", "claudeApiKey claude key anthropic secret")
+        .with_dep("tr-provider", DepCondition::Equals("claude"), DepUnmetBehavior::Hide, "仅在选用 Anthropic Claude 通道时生效", "Only active when Anthropic Claude provider is selected"),
+    def_choice!("tr-prompt-preset", "ocr", "translate", "AI 翻译风格与专业术语表", "AI Style & Custom Glossary", SettingLevel::Standard, "translate", "promptPreset", "translate.updateSettings", "\"accurate\"", TR_PROMPT_PRESET_CHOICES, "AI 翻译场景风格预设", "AI Translation Style Preset", "控制 AI 通道（Index-Translate / OpenAI / Claude）的译文语气、专业度与改写风格", "Control tone and specialization for AI translation channels", "promptPreset style accurate academic natural code polish custom fengge"),
+    def_text!("tr-custom-prompt", "ocr", "translate", "AI 翻译风格与专业术语表", "AI Style & Custom Glossary", SettingLevel::Standard, "translate", "customSystemPrompt", "translate.updateSettings", "\"\"", "自定义翻译系统提示词 (System Prompt)", "Custom System Prompt", "当风格预设选择「自定义提示词」时生效，用于定制领域背景、格式要求或输出规则", "Active when style preset is set to Custom; define domain instructions or output constraints", "customSystemPrompt prompt system instruction zidingyi tishici")
+        .with_dep("tr-prompt-preset", DepCondition::Equals("custom"), DepUnmetBehavior::Hide, "仅当 AI 翻译风格设为「自定义提示词」时生效", "Only active when AI style preset is set to Custom"),
+    def_text!("tr-glossary", "ocr", "translate", "AI 翻译风格与专业术语表", "AI Style & Custom Glossary", SettingLevel::Standard, "translate", "glossaryText", "translate.updateSettings", "\"\"", "专业术语表（每行：原词 = 译词）", "Custom Glossary (One Per Line: Source = Target)", "强制 AI 通道按指定译法统一专业名词，例如：Workspace = 工作区", "Enforce consistent domain terminology in AI translations, e.g. Workspace = Project Space", "glossaryText glossary terminology dictionary shuyubiao"),
     def_choice!("tr-target", "ocr", "translate", "互译目标语言与通道", "Translation Languages & Channel", SettingLevel::Essential, "translate", "targetLang", "translate.updateSettings", "\"zh-Hans\"", TR_LANG_CHOICES, "第一目标语言", "Primary Target Language", "外语内容默认翻译为此语言", "Default target language", "target language"),
     def_choice!("tr-secondary", "ocr", "translate", "互译目标语言与通道", "Translation Languages & Channel", SettingLevel::Standard, "translate", "secondaryTargetLang", "translate.updateSettings", "\"en\"", TR_LANG_CHOICES, "反向互译第二语言", "Secondary Target Language", "当原文已是第一语言时自动互译为此语言", "Reverse target language when source matches primary", "secondary language"),
     def_choice!("tr-pres", "ocr", "translate", "互译目标语言与通道", "Translation Languages & Channel", SettingLevel::Standard, "translate", "capturePresentation", "translate.updateSettings", "\"ephemeral\"", TR_PRES_CHOICES, "截屏翻译展示形态", "Capture Translation Mode", "悬浮译文窗、对照工作台或贴图原位译图覆盖", "Presentation mode for screenshot translation", "translate presentation"),
@@ -1092,49 +1273,52 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_choice!("ocr-script-mode", "ocr", "models", "模型精度档位与语种扩展", "Model Accuracy & Script Mode", SettingLevel::Standard, "ocr", "scriptMode", "ocr.updateSettings", "\"auto\"", OCR_SCRIPT_MODE_CHOICES, "额外小语种识别路由模式", "Script Recognition Mode", "安装对应语言包后可针对韩/俄/阿/泰文本精准路由识别模型", "Route OCR to installed Korean/Cyrillic/Arabic/Thai pack", "ocr scriptMode korean cyrillic arabic thai"),
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // 4. 历史剪贴板 (clipboard) — clipboard.updateSettings
+    // 4. 历史剪贴板 (clipboard) — 2 页签 (behavior / privacy)，模块总启停收归「功能模块」
+    //    说明：排除监听进程由 privacy 页签工作台统一 Tag Chips 渲染，彻底去重裸逗号输入框
     // ═══════════════════════════════════════════════════════════════════════════
-    def_toggle!("clip-enabled", "clipboard", "", "持久化剪贴板历史", "Clipboard History", SettingLevel::Essential, "clipboard", "enabled", "clipboard.updateSettings", "true", "启用历史剪贴板监听", "Enable Clipboard History", "后台自动记录文本、图片与文件路径至本地安全数据库", "Record text, images & files to local persistent database", "clipboard enable jiantieban"),
-    def_hotkey!("clip-hk-main", "clipboard", "", "持久化剪贴板历史", "Clipboard History", SettingLevel::Essential, "Toggle Clipboard", "呼出历史剪贴板快捷键", "Open Clipboard Shortcut", "支持绑定 Win+V 直接接管系统剪贴板", "Open clipboard history (supports Win+V)", "clipboard hotkey alt+v win+v"),
+    // Tab 1: behavior（常规与行为）
+    def_hotkey!("clip-hk-main", "clipboard", "behavior", "呼出与快捷触发", "Activation & Shortcuts", SettingLevel::Essential, "Toggle Clipboard", "呼出历史剪贴板快捷键", "Open Clipboard Shortcut", "支持绑定 Win+V 直接接管系统剪贴板", "Open clipboard history (supports Win+V)", "clipboard hotkey alt+v win+v"),
 
-    def_hotkey!("clip-hk-qrec", "clipboard", "", "粘贴队列（顺序接力粘贴）", "Paste Queue", SettingLevel::Standard, "Toggle Paste Queue Recording", "第一步：开启/停止队列连续录制", "Step 1: Toggle Queue Recording", "录制态下每次 Ctrl+C 自动按顺序入队，方便连续摘录多条内容", "Record consecutive copies into queue", "paste queue record"),
-    def_hotkey!("clip-hk-qpaste", "clipboard", "", "粘贴队列（顺序接力粘贴）", "Paste Queue", SettingLevel::Standard, "Paste Queue Next", "第二步：顺序粘贴队列下一项", "Step 2: Paste Queue Next", "按入队先后顺序依次粘贴多条记录（批量填表神器）", "Paste next queued item in order", "paste queue next alt+q"),
-    def_hotkey!("clip-hk-qfill", "clipboard", "", "粘贴队列（顺序接力粘贴）", "Paste Queue", SettingLevel::Advanced, "Paste Queue Auto-Fill Tab", "第三步：一键 Tab 连续自动填表", "Step 3: Auto-Fill with Tab", "自动执行「粘贴 -> Tab -> 粘贴下一项」一次填完整张表单", "Auto paste + Tab across form fields", "paste queue autofill"),
-    def_toggle!("clip-q-hijack", "clipboard", "", "粘贴队列（顺序接力粘贴）", "Paste Queue", SettingLevel::Standard, "clipboard", "pasteQueueHijackCtrlV", "clipboard.updateSettings", "false", "队列激活时自动接管 Ctrl+V", "Hijack Ctrl+V While Queue Active", "直接连按 Ctrl+V 即可顺序吐出队列内容", "Press Ctrl+V repeatedly to paste queue items", "paste queue ctrl+v"),
-    def_toggle!("clip-q-overlay", "clipboard", "", "粘贴队列（顺序接力粘贴）", "Paste Queue", SettingLevel::Standard, "clipboard", "pasteQueueShowOverlay", "clipboard.updateSettings", "true", "显示悬浮队列进度胶囊", "Show Queue Progress Capsule", "在屏幕边缘温和提示当前剩余队列条数与下一项", "Show floating queue status badge", "paste queue overlay"),
-    def_int!("clip-q-delay", "clipboard", "", "粘贴队列（顺序接力粘贴）", "Paste Queue", SettingLevel::Advanced, "clipboard", "pasteQueueTabDelayMs", "clipboard.updateSettings", "65", 25, 500, 25, "ms", "自动填表 Tab 切换间隔", "Auto-Fill Tab Delay", "适配响应较慢的网页表单或 ERP 系统", "Delay between Tab keystrokes", "paste queue delay"),
+    def_hotkey!("clip-hk-qrec", "clipboard", "behavior", "粘贴队列（顺序接力粘贴）", "Paste Queue", SettingLevel::Standard, "Toggle Paste Queue Recording", "第一步：开启/停止队列连续录制", "Step 1: Toggle Queue Recording", "录制态下每次 Ctrl+C 自动按顺序入队，方便连续摘录多条内容", "Record consecutive copies into queue", "paste queue record"),
+    def_hotkey!("clip-hk-qpaste", "clipboard", "behavior", "粘贴队列（顺序接力粘贴）", "Paste Queue", SettingLevel::Standard, "Paste Queue Next", "第二步：顺序粘贴队列下一项", "Step 2: Paste Queue Next", "按入队先后顺序依次粘贴多条记录（批量填表神器）", "Paste next queued item in order", "paste queue next alt+q"),
+    def_hotkey!("clip-hk-qfill", "clipboard", "behavior", "粘贴队列（顺序接力粘贴）", "Paste Queue", SettingLevel::Advanced, "Paste Queue Auto-Fill Tab", "第三步：一键 Tab 连续自动填表", "Step 3: Auto-Fill with Tab", "自动执行「粘贴 -> Tab -> 粘贴下一项」一次填完整张表单", "Auto paste + Tab across form fields", "paste queue autofill"),
+    def_toggle!("clip-q-hijack", "clipboard", "behavior", "粘贴队列（顺序接力粘贴）", "Paste Queue", SettingLevel::Standard, "clipboard", "pasteQueueHijackCtrlV", "clipboard.updateSettings", "false", "队列激活时自动接管 Ctrl+V", "Hijack Ctrl+V While Queue Active", "直接连按 Ctrl+V 即可顺序吐出队列内容", "Press Ctrl+V repeatedly to paste queue items", "paste queue ctrl+v"),
+    def_toggle!("clip-q-overlay", "clipboard", "behavior", "粘贴队列（顺序接力粘贴）", "Paste Queue", SettingLevel::Standard, "clipboard", "pasteQueueShowOverlay", "clipboard.updateSettings", "true", "显示悬浮队列进度胶囊", "Show Queue Progress Capsule", "在屏幕边缘温和提示当前剩余队列条数与下一项", "Show floating queue status badge", "paste queue overlay"),
+    def_int!("clip-q-delay", "clipboard", "behavior", "粘贴队列（顺序接力粘贴）", "Paste Queue", SettingLevel::Advanced, "clipboard", "pasteQueueTabDelayMs", "clipboard.updateSettings", "65", 25, 500, 25, "ms", "自动填表 Tab 切换间隔", "Auto-Fill Tab Delay", "适配响应较慢的网页表单或 ERP 系统", "Delay between Tab keystrokes", "paste queue delay"),
 
-    def_toggle!("clip-autopaste", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Essential, "clipboard", "autoPaste", "clipboard.updateSettings", "true", "选中条目后自动发送粘贴 (Ctrl+V)", "Auto-Paste on Select", "关闭则仅写入系统剪贴板不自动粘贴", "Automatically paste into target app", "autoPaste"),
-    def_toggle!("clip-plain", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Standard, "clipboard", "plainTextByDefault", "clipboard.updateSettings", "false", "默认以纯文本格式粘贴", "Plain Text by Default", "自动剥离富文本字体颜色与排版格式", "Strip rich formatting by default", "plainText"),
-    def_toggle!("clip-hide-blur", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Essential, "clipboard", "hideOnBlur", "clipboard.updateSettings", "true", "点击窗口外部自动隐藏", "Auto-Hide on Blur", "未置顶时点击其他窗口即收起面板", "Hide popup when clicking outside", "hideOnBlur"),
-    def_toggle!("clip-hide-paste", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Essential, "clipboard", "hideOnPaste", "clipboard.updateSettings", "true", "粘贴完成后自动关闭面板", "Hide After Paste", "连续批量粘贴时可关闭此项", "Dismiss popup after pasting", "hideOnPaste"),
-    def_toggle!("clip-dedup", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Standard, "clipboard", "dedupEnabled", "clipboard.updateSettings", "true", "自动去重并置顶最新复制", "Auto-Deduplicate & Promote Latest Copy", "重复复制相同纯文本（含不同网页来源）时自动合并去重并置顶至第一顺位", "Merge duplicate plain text copies (even across different web sources) and promote to the top", "dedupEnabled dedup duplicate top quchong zhiding"),
-    def_toggle!("clip-promote-paste", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Standard, "clipboard", "promoteOnPaste", "clipboard.updateSettings", "false", "从历史面板粘贴后置顶该项", "Promote Item on Paste", "在历史剪贴板选中旧记录粘贴后，自动将其更新至最新顺位方便连续复用", "Move older clipboard entry to the top after pasting from history for easy reuse", "promoteOnPaste promote paste top zhiding fuyong"),
-    def_toggle!("clip-keep-drag", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Advanced, "clipboard", "keepOpenAfterDrag", "clipboard.updateSettings", "true", "拖拽移动面板后保持打开", "Keep Open After Drag", "拖动面板微调位置后不因焦点抖动误关闭", "Prevent closing after dragging clipboard window", "keepOpenAfterDrag"),
-    def_toggle!("clip-single-click", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Standard, "clipboard", "singleClickPaste", "clipboard.updateSettings", "false", "单击条目直接粘贴（免双击）", "Single-Click to Paste", "开启后鼠标单击列表条目即刻粘贴", "Paste immediately on single click", "singleClickPaste"),
-    def_toggle!("clip-focus-search", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Standard, "clipboard", "autoFocusSearchOnShow", "clipboard.updateSettings", "false", "呼出时自动聚焦顶部搜索框", "Auto-Focus Search on Open", "打开面板瞬间直接打字筛选（100% 兼容中文输入法）", "Focus search input on open", "autoFocusSearchOnShow"),
-    def_toggle!("clip-hide-pin-other", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Advanced, "clipboard", "hidePinnedInOtherCategories", "clipboard.updateSettings", "false", "在非「置顶」分类中隐藏已置顶条目", "Hide Pinned in Other Categories", "保持文本/图片等常规分类列表更清爽不重复", "Avoid repeating pinned entries inside other tabs", "hidePinnedInOtherCategories"),
-    def_toggle!("clip-preview-pane", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Standard, "clipboard", "showPreviewPane", "clipboard.updateSettings", "true", "显示右侧完整内容预览栏", "Show Preview Pane", "查看长代码片段、高清图片与文件元数据详情", "Display side preview pane for selected item", "showPreviewPane")
+    def_toggle!("clip-autopaste", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Essential, "clipboard", "autoPaste", "clipboard.updateSettings", "true", "选中条目后自动发送粘贴 (Ctrl+V)", "Auto-Paste on Select", "关闭则仅写入系统剪贴板不自动粘贴", "Automatically paste into target app", "autoPaste"),
+    def_toggle!("clip-plain", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Standard, "clipboard", "plainTextByDefault", "clipboard.updateSettings", "false", "默认以纯文本格式粘贴", "Plain Text by Default", "自动剥离富文本字体颜色与排版格式", "Strip rich formatting by default", "plainText"),
+    def_toggle!("clip-hide-blur", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Essential, "clipboard", "hideOnBlur", "clipboard.updateSettings", "true", "点击窗口外部自动隐藏", "Auto-Hide on Blur", "未置顶时点击其他窗口即收起面板", "Hide popup when clicking outside", "hideOnBlur"),
+    def_toggle!("clip-hide-paste", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Essential, "clipboard", "hideOnPaste", "clipboard.updateSettings", "true", "粘贴完成后自动关闭面板", "Hide After Paste", "连续批量粘贴时可关闭此项", "Dismiss popup after pasting", "hideOnPaste"),
+    def_toggle!("clip-dedup", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Standard, "clipboard", "dedupEnabled", "clipboard.updateSettings", "true", "自动去重并置顶最新复制", "Auto-Deduplicate & Promote Latest Copy", "重复复制相同文本（忽略首尾空白与网页富文本差异）或划词工具短时二次清洗写回时，自动合并去重并置顶至第一顺位", "Merge duplicate text (ignoring edge whitespace/HTML differences) and rapid cleanup rewrites from selection tools, promoting to the top", "dedupEnabled dedup duplicate top quchong zhiding"),
+    def_toggle!("clip-promote-paste", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Standard, "clipboard", "promoteOnPaste", "clipboard.updateSettings", "false", "从历史面板粘贴后置顶该项", "Promote Item on Paste", "在历史剪贴板选中旧记录粘贴后，自动将其更新至最新顺位方便连续复用", "Move older clipboard entry to the top after pasting from history for easy reuse", "promoteOnPaste promote paste top zhiding fuyong"),
+    def_toggle!("clip-keep-drag", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Advanced, "clipboard", "keepOpenAfterDrag", "clipboard.updateSettings", "true", "拖拽移动面板后保持打开", "Keep Open After Drag", "拖动面板微调位置后不因焦点抖动误关闭", "Prevent closing after dragging clipboard window", "keepOpenAfterDrag"),
+    def_toggle!("clip-single-click", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Standard, "clipboard", "singleClickPaste", "clipboard.updateSettings", "false", "单击条目直接粘贴（免双击）", "Single-Click to Paste", "开启后鼠标单击列表条目即刻粘贴", "Paste immediately on single click", "singleClickPaste"),
+    def_toggle!("clip-focus-search", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Standard, "clipboard", "autoFocusSearchOnShow", "clipboard.updateSettings", "false", "呼出时自动聚焦顶部搜索框", "Auto-Focus Search on Open", "打开面板瞬间直接打字筛选（100% 兼容中文输入法）", "Focus search input on open", "autoFocusSearchOnShow"),
+    def_toggle!("clip-hide-pin-other", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Advanced, "clipboard", "hidePinnedInOtherCategories", "clipboard.updateSettings", "false", "在非「置顶」分类中隐藏已置顶条目", "Hide Pinned in Other Categories", "保持文本/图片等常规分类列表更清爽不重复", "Avoid repeating pinned entries inside other tabs", "hidePinnedInOtherCategories"),
+    def_toggle!("clip-preview-pane", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Standard, "clipboard", "showPreviewPane", "clipboard.updateSettings", "true", "默认显示右侧详情栏", "Show Side Preview Pane", "开启时以双栏展示完整内容；关闭时自动收窄为单栏并独立记忆各自宽度", "Show side detail pane; toggling automatically resizes between independent single/split widths", "showPreviewPane")
         .with_dep("clip-minimal", DepCondition::Falsy, DepUnmetBehavior::Disable, "极简单列紧凑模式会收起右侧预览栏", "Minimal single-column mode collapses the side preview pane"),
-    def_toggle!("clip-minimal", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Advanced, "clipboard", "minimalMode", "clipboard.updateSettings", "false", "极简单列紧凑模式", "Minimal Single-Column Mode", "收起冗余装饰与预览区，适合小屏极速单手选贴", "Compact single-column list mode", "minimalMode"),
-    def_toggle!("clip-cap-img", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Standard, "clipboard", "captureImages", "clipboard.updateSettings", "true", "捕获并缩略保存剪贴板图片", "Capture Images", "支持图片快速预览与一键贴图", "Save copied images into history", "captureImages"),
-    def_int!("clip-max-img", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Standard, "clipboard", "maxImageMb", "clipboard.updateSettings", "16", 1, 64, 1, "MB", "单张图片捕获体积上限", "Max Image Size", "超过上限的超大图将跳过落盘以保护磁盘空间", "Skip images larger than limit", "maxImageMb")
-        .with_dep("clip-cap-img", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先开启捕获剪贴板图片", "Enable image capture first"),
-    def_toggle!("clip-cap-files", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Standard, "clipboard", "captureFiles", "clipboard.updateSettings", "true", "捕获复制的文件路径列表", "Capture Copied Files", "记录从文件管理器 Ctrl+C 的文件列表", "Track copied file paths", "captureFiles"),
-    def_choice!("clip-density", "clipboard", "", "粘贴与捕获行为", "Paste & Capture Behavior", SettingLevel::Standard, "clipboard", "listDensity", "clipboard.updateSettings", "\"comfortable\"", CLIP_DENSITY_CHOICES, "列表排版密度", "List Density", "紧凑模式同屏展示更多条目，宽松模式更易浏览", "Adjust row padding density", "listDensity"),
+    def_choice!("clip-hover-preview", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Standard, "clipboard", "hoverPreviewMode", "clipboard.updateSettings", "\"single_only\"", CLIP_HOVER_PREVIEW_CHOICES, "悬停放大预览浮窗", "Hover Quick Preview Popup", "鼠标悬停在大图、长图、长文本或多文件卡片上时在窗外展开高清无焦点预览", "Show frameless quick preview popup outside the clipboard window when hovering images, long text, or file lists", "hoverPreviewMode hover preview image"),
+    def_toggle!("clip-minimal", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Advanced, "clipboard", "minimalMode", "clipboard.updateSettings", "false", "极简单列紧凑模式", "Minimal Single-Column Mode", "收起冗余装饰与预览区，适合小屏极速单手选贴", "Compact single-column list mode", "minimalMode"),
+    def_choice!("clip-density", "clipboard", "behavior", "粘贴与展示行为", "Paste & Display Behavior", SettingLevel::Standard, "clipboard", "listDensity", "clipboard.updateSettings", "\"comfortable\"", CLIP_DENSITY_CHOICES, "列表排版密度", "List Density", "宽松卡片（最多 3 行预览）、标准双行（2 行预览）或紧凑单行（同屏展示最多条数）", "Comfortable cards (up to 3 preview lines), standard rows (2 lines), or compact single-line (most items per screen)", "listDensity"),
 
-    def_choice!("clip-pos-mode", "clipboard", "", "窗口定位与保留策略", "Placement & Retention", SettingLevel::Standard, "clipboard", "windowPositionMode", "clipboard.updateSettings", "\"follow_mouse\"", CLIP_POS_CHOICES, "窗口弹出位置策略", "Window Placement Mode", "跟随光标弹出、记住上次拖拽位置或固定绝对坐标", "Where clipboard window appears", "windowPositionMode"),
-    def_int!("clip-win-w", "clipboard", "", "窗口定位与保留策略", "Placement & Retention", SettingLevel::Advanced, "clipboard", "windowWidthDip", "clipboard.updateSettings", "760", 380, 2400, 20, "dp", "面板默认宽度", "Window Width", "按逻辑像素设定历史剪贴板弹窗宽度（380~2400）", "Clipboard window width in DIP", "windowWidthDip"),
-    def_int!("clip-win-h", "clipboard", "", "窗口定位与保留策略", "Placement & Retention", SettingLevel::Advanced, "clipboard", "windowHeightDip", "clipboard.updateSettings", "560", 360, 1600, 20, "dp", "面板默认高度", "Window Height", "按逻辑像素设定历史剪贴板弹窗高度（360~1600）", "Clipboard window height in DIP", "windowHeightDip"),
-    def_int!("clip-fixed-x", "clipboard", "", "窗口定位与保留策略", "Placement & Retention", SettingLevel::Standard, "clipboard", "fixedX", "clipboard.updateSettings", "0", -16000, 16000, 10, "px", "固定模式水平坐标 X", "Fixed X Coordinate", "选择「固定坐标」定位模式时的屏幕绝对 X 坐标", "Absolute screen X coordinate in fixed placement mode", "fixedX clipboard anchor")
+    def_choice!("clip-pos-mode", "clipboard", "behavior", "窗口定位与尺寸", "Window Placement & Size", SettingLevel::Standard, "clipboard", "windowPositionMode", "clipboard.updateSettings", "\"follow_mouse\"", CLIP_POS_CHOICES, "窗口弹出位置策略", "Window Placement Mode", "跟随光标弹出、记住上次拖拽位置或固定绝对坐标", "Where clipboard window appears", "windowPositionMode"),
+    def_int!("clip-win-w", "clipboard", "behavior", "窗口定位与尺寸", "Window Placement & Size", SettingLevel::Advanced, "clipboard", "windowWidthDip", "clipboard.updateSettings", "760", 380, 2400, 20, "dp", "面板默认宽度", "Window Width", "按逻辑像素设定历史剪贴板弹窗宽度（380~2400）", "Clipboard window width in DIP", "windowWidthDip"),
+    def_int!("clip-win-h", "clipboard", "behavior", "窗口定位与尺寸", "Window Placement & Size", SettingLevel::Advanced, "clipboard", "windowHeightDip", "clipboard.updateSettings", "560", 360, 1600, 20, "dp", "面板默认高度", "Window Height", "按逻辑像素设定历史剪贴板弹窗高度（360~1600）", "Clipboard window height in DIP", "windowHeightDip"),
+    def_int!("clip-fixed-x", "clipboard", "behavior", "窗口定位与尺寸", "Window Placement & Size", SettingLevel::Standard, "clipboard", "fixedX", "clipboard.updateSettings", "0", -16000, 16000, 10, "px", "固定模式水平坐标 X", "Fixed X Coordinate", "选择「固定坐标」定位模式时的屏幕绝对 X 坐标", "Absolute screen X coordinate in fixed placement mode", "fixedX clipboard anchor")
         .with_dep("clip-pos-mode", DepCondition::Equals("fixed"), DepUnmetBehavior::Hide, "仅在「固定坐标」定位模式下生效", "Only active in 'Fixed' placement mode"),
-    def_int!("clip-fixed-y", "clipboard", "", "窗口定位与保留策略", "Placement & Retention", SettingLevel::Standard, "clipboard", "fixedY", "clipboard.updateSettings", "0", -16000, 16000, 10, "px", "固定模式垂直坐标 Y", "Fixed Y Coordinate", "选择「固定坐标」定位模式时的屏幕绝对 Y 坐标", "Absolute screen Y coordinate in fixed placement mode", "fixedY clipboard anchor")
+    def_int!("clip-fixed-y", "clipboard", "behavior", "窗口定位与尺寸", "Window Placement & Size", SettingLevel::Standard, "clipboard", "fixedY", "clipboard.updateSettings", "0", -16000, 16000, 10, "px", "固定模式垂直坐标 Y", "Fixed Y Coordinate", "选择「固定坐标」定位模式时的屏幕绝对 Y 坐标", "Absolute screen Y coordinate in fixed placement mode", "fixedY clipboard anchor")
         .with_dep("clip-pos-mode", DepCondition::Equals("fixed"), DepUnmetBehavior::Hide, "仅在「固定坐标」定位模式下生效", "Only active in 'Fixed' placement mode"),
-    def_toggle!("clip-lock-bounds", "clipboard", "", "窗口定位与保留策略", "Placement & Retention", SettingLevel::Standard, "clipboard", "lockWindowBounds", "clipboard.updateSettings", "false", "锁定窗口位置与尺寸", "Lock Window Bounds", "防止无意拖歪或改变固定窗口大小", "Prevent accidental move/resize", "lockWindowBounds"),
-    def_int!("clip-max-items", "clipboard", "", "窗口定位与保留策略", "Placement & Retention", SettingLevel::Essential, "clipboard", "maxItems", "clipboard.updateSettings", "5000", 20, 5000, 50, "", "历史记录保留最大条数", "Max History Items", "原生本地存储引擎支持 20~5000 条丝滑零卡顿", "Maximum non-pinned items retained (20-5000)", "maxItems 5000"),
-    def_int!("clip-max-days", "clipboard", "", "窗口定位与保留策略", "Placement & Retention", SettingLevel::Standard, "clipboard", "maxDays", "clipboard.updateSettings", "30", 0, 3650, 5, "d", "自动过期天数（0 为永久）", "Retention Days (0=Forever)", "超期未置顶记录将自动清理（默认 30 天）", "Auto-expire items older than N days", "maxDays"),
-    def_text!("clip-history-exceptions", "clipboard", "", "隐私安全防护", "Privacy Guard", SettingLevel::Standard, "clipboard", "localHistoryExceptionApps", "clipboard.updateSettings", "\"\"", "本地历史例外应用（逗号分隔）", "Local history exceptions (comma-separated)", "如 chrome.exe。忽略这些应用的禁止加入历史标记，无痕窗口和敏感内容也可能被保存。排除名单优先，留空恢复默认。", "Example: chrome.exe. Saves items marked no-history locally, including private windows. Exclusions take priority. Clear to disable.", "clipboard exceptions history chrome privacy 例外 隐私"),
-    def_text!("clip-excl-apps", "clipboard", "", "隐私安全防护", "Privacy Guard", SettingLevel::Standard, "clipboard", "excludedApps", "clipboard.updateSettings", "\"keepass.exe,keepassxc.exe,1password.exe,bitwarden.exe,lastpass.exe,dashlane.exe,enpass.exe\"", "排除监听进程列表（逗号分隔）", "Excluded Apps (Comma-Separated)", "内置已自动避让 1Password / Bitwarden / KeePass 等 7 款常见密码管理器", "Process names ignored by clipboard monitor", "excludedApps password privacy"),
+    def_toggle!("clip-lock-bounds", "clipboard", "behavior", "窗口定位与尺寸", "Window Placement & Size", SettingLevel::Standard, "clipboard", "lockWindowBounds", "clipboard.updateSettings", "false", "锁定窗口位置与尺寸", "Lock Window Bounds", "防止无意拖歪或改变固定窗口大小", "Prevent accidental move/resize", "lockWindowBounds"),
+
+    // Tab 2: privacy（数据与隐私）
+    def_int!("clip-max-items", "clipboard", "privacy", "数据保留与容量策略", "Data Retention & Limits", SettingLevel::Essential, "clipboard", "maxItems", "clipboard.updateSettings", "5000", 20, 5000, 50, "", "历史记录保留最大条数", "Max History Items", "原生本地存储引擎支持 20~5000 条丝滑零卡顿", "Maximum non-pinned items retained (20-5000)", "maxItems 5000"),
+    def_int!("clip-max-days", "clipboard", "privacy", "数据保留与容量策略", "Data Retention & Limits", SettingLevel::Standard, "clipboard", "maxDays", "clipboard.updateSettings", "30", 0, 3650, 5, "d", "自动过期天数（0 为永久）", "Retention Days (0=Forever)", "超期未置顶记录将自动清理（默认 30 天）", "Auto-expire items older than N days", "maxDays"),
+    def_toggle!("clip-cap-img", "clipboard", "privacy", "媒体与文件捕获范围", "Media & File Capture", SettingLevel::Standard, "clipboard", "captureImages", "clipboard.updateSettings", "true", "捕获并缩略保存剪贴板图片", "Capture Images", "支持图片快速预览与一键贴图", "Save copied images into history", "captureImages"),
+    def_int!("clip-max-img", "clipboard", "privacy", "媒体与文件捕获范围", "Media & File Capture", SettingLevel::Standard, "clipboard", "maxImageMb", "clipboard.updateSettings", "16", 1, 64, 1, "MB", "单张图片捕获体积上限", "Max Image Size", "超过上限的超大图将跳过落盘以保护磁盘空间", "Skip images larger than limit", "maxImageMb")
+        .with_dep("clip-cap-img", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先开启捕获剪贴板图片", "Enable image capture first"),
+    def_toggle!("clip-cap-files", "clipboard", "privacy", "媒体与文件捕获范围", "Media & File Capture", SettingLevel::Standard, "clipboard", "captureFiles", "clipboard.updateSettings", "true", "捕获复制的文件路径列表", "Capture Copied Files", "记录从文件管理器 Ctrl+C 的文件列表", "Track copied file paths", "captureFiles"),
+    def_text!("clip-history-exceptions", "clipboard", "privacy", "隐私安全防护", "Privacy Guard", SettingLevel::Standard, "clipboard", "localHistoryExceptionApps", "clipboard.updateSettings", "\"\"", "本地历史例外应用（逗号分隔）", "Local history exceptions (comma-separated)", "如 chrome.exe。忽略这些应用的禁止加入历史标记，无痕窗口和敏感内容也可能被保存。排除名单优先，留空恢复默认。", "Example: chrome.exe. Saves items marked no-history locally, including private windows. Exclusions take priority. Clear to disable.", "clipboard exceptions history chrome privacy 例外 隐私"),
 
     // ═══════════════════════════════════════════════════════════════════════════
     // 5. 鼠标手势 (gesture) — 3 页签全量真实 RPC (gesture.updateSettings)
@@ -1152,12 +1336,16 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_choice!("gst-trail-outline", "gesture", "appearance", "轨迹视觉外观与反馈", "Trail Appearance & Feedback", SettingLevel::Advanced, "gesture", "trailOutlineWidth", "gesture.updateSettings", "1.5", GESTURE_OUTLINE_CHOICES, "轨迹外描边宽度", "Trail Outline Width", "在浅色或复杂背景上增强手势轨迹轮廓辨识度", "Outline thickness around gesture trail", "trailOutlineWidth")
         .with_dep("gst-trail-vis", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先开启绘制手势轨迹线条", "Enable Show Gesture Trail first"),
     def_toggle!("gst-hint", "gesture", "appearance", "轨迹视觉外观与反馈", "Trail Appearance & Feedback", SettingLevel::Essential, "gesture", "showActionHint", "gesture.updateSettings", "true", "实时显示当前识别动作浮标", "Show Live Action HUD", "划动过程中实时预览即将执行的动作名称", "Show matched action label while gesturing", "showActionHint"),
+    def_choice!("gst-hud-pos", "gesture", "appearance", "轨迹视觉外观与反馈", "Trail Appearance & Feedback", SettingLevel::Standard, "gesture", "hudPosition", "gesture.updateSettings", "\"bottom\"", GESTURE_HUD_POS_CHOICES, "动作浮标显示位置", "Action HUD Position", "选择手势识别浮标的停靠位置：底部经典、屏幕居中或跟随光标", "Choose where the live action label HUD appears during gestures", "hudPosition hud position bottom center cursor")
+        .with_dep("gst-hint", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先开启实时显示当前识别动作浮标", "Enable Show Live Action HUD first"),
     def_toggle!("gst-vol-snd", "gesture", "appearance", "轨迹视觉外观与反馈", "Trail Appearance & Feedback", SettingLevel::Advanced, "gesture", "volumeFeedbackSound", "gesture.updateSettings", "false", "边缘滚轮调音量提示音", "Volume Feedback Sound", "使用屏幕边缘滚轮调节系统音量时播放轻柔提示音", "Play sound when adjusting volume via edge wheel", "volume sound"),
     def_toggle!("gst-fade", "gesture", "appearance", "轨迹视觉外观与反馈", "Trail Appearance & Feedback", SettingLevel::Advanced, "gesture", "trailFadeEnabled", "gesture.updateSettings", "true", "松键后轨迹渐隐消散动效", "Trail Fade-Out Effect", "释放鼠标键后轨迹平滑淡出", "Smoothly fade stroke on release", "trailFadeEnabled")
         .with_dep("gst-trail-vis", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先开启绘制手势轨迹线条", "Enable Show Gesture Trail first"),
 
     def_toggle!("gst-bypass-fs", "gesture", "algorithm", "全局避让与兼容护栏", "Global Bypass & Compatibility", SettingLevel::Essential, "gesture", "autoBypassFullscreen", "gesture.updateSettings", "true", "全屏应用自动避让手势", "Auto-Bypass Fullscreen", "游戏与全屏视频中自动放行原始鼠标操作", "Disable gestures in fullscreen apps", "gesture fullscreen"),
     def_toggle!("gst-pro-cad", "gesture", "algorithm", "全局避让与兼容护栏", "Global Bypass & Compatibility", SettingLevel::Essential, "gesture", "autoBypassProRightClickApps", "gesture.updateSettings", "true", "CAD / 3D 专业软件自动让位右键", "Auto-Bypass CAD/3D Right-Click", "在 AutoCAD / SolidWorks / Blender / KiCad 等中自动放行原生右键视角旋转", "Yield right-click orbit in pro CAD/3D apps", "cad 3d blender solidworks"),
+    def_choice!("gst-bypass-mod", "gesture", "algorithm", "全局避让与兼容护栏", "Global Bypass & Compatibility", SettingLevel::Standard, "gesture", "bypassModifier", "gesture.updateSettings", "\"none\"", GESTURE_BYPASS_MOD_CHOICES, "按住修饰键临时放行单次手势", "Hold Modifier to Bypass Gesture", "按住指定修饰键拖动鼠标时临时放行单次原生操作，松开后自动恢复", "Temporarily bypass mouse gestures for a single drag while holding this modifier", "bypassModifier alt shift ctrl bypass modifier"),
+    def_toggle!("gst-rocker", "gesture", "algorithm", "全局避让与兼容护栏", "Global Bypass & Compatibility", SettingLevel::Standard, "gesture", "enableRockerGestures", "gesture.updateSettings", "true", "启用双键摇杆手势（按住右键点左键 / 按住左键点右键）", "Enable Rocker Gestures (R+LClick / L+RClick)", "无需移动光标，按住一侧鼠标键同时轻点另一侧按键即可毫秒触发绑定的摇杆手势", "Trigger bound rocker gestures by holding one mouse button and clicking the other", "enableRockerGestures rocker RButton+LClick LButton+RClick RButton+MClick LButton+MClick"),
     def_hotkey!("gst-hk-pause", "gesture", "algorithm", "全局避让与兼容护栏", "Global Bypass & Compatibility", SettingLevel::Standard, "Pause Gestures", "暂停 / 恢复手势快捷键", "Pause Gestures Shortcut", "临时暂停鼠标手势，再按恢复", "Temporarily pause mouse gestures", "pause gesture hotkey"),
     def_choice!("gst-injected", "gesture", "algorithm", "全局避让与兼容护栏", "Global Bypass & Compatibility", SettingLevel::Advanced, "gesture", "injectedMousePolicy", "gesture.updateSettings", "\"auto\"", INJECTED_MOUSE_CHOICES, "虚拟机 / 远控鼠标事件策略", "VM / RDP Injected Mouse Policy", "自动兼容 VMware/VirtualBox/Hyper-V/RDP 虚拟光标同时防自环", "Handle injected pointer events in VMs & RDP", "vm vmware rdp injectedMousePolicy"),
     def_toggle!("gst-loop-vd", "gesture", "algorithm", "全局避让与兼容护栏", "Global Bypass & Compatibility", SettingLevel::Advanced, "gesture", "loopVirtualDesktop", "gesture.updateSettings", "true", "切换虚拟桌面首尾循环", "Loop Virtual Desktops", "切到最后一个桌面继续右切时自动回到第一个", "Wrap around virtual desktop switching", "virtual desktop loop"),
@@ -1174,20 +1362,22 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_toggle!("gst-replace-sim", "gesture", "algorithm", "几何识别引擎参数", "Recognition Engine", SettingLevel::Advanced, "gesture", "replaceSimilarTracks", "gesture.updateSettings", "true", "录制相似轨迹时自动覆盖旧规则", "Replace Similar Tracks", "新增手势若与现有轨迹高度重合时自动替换避免冲突", "Overwrite closely matching existing gesture tracks", "replaceSimilarTracks"),
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // 6. 屏幕触发角 (hotcorner) — hotcorner.updateSettings
-    //    说明：四个角的 { actionType, commandIndex, keyStroke } 对象编辑器
-    //    由 GPUI 专属可视化舞台直接读写 hotcorner.updateSettings，此处仅保留标量配置
+    // 6. 屏幕触发角与贴边 (hotcorner) — hotcorner.updateSettings
+    //    说明：8 热区 × 6 交互模态 × 多屏覆写由 GPUI 专属可视化舞台直接读写
     // ═══════════════════════════════════════════════════════════════════════════
-    def_toggle!("hc-enabled", "hotcorner", "", "触发角总控与避让", "Hot Corners Control", SettingLevel::Essential, "hotcorner", "enabled", "hotcorner.updateSettings", "false", "启用屏幕四角触发", "Enable Hot Corners", "光标轻推屏幕四角毫秒级呼出高频功能", "Trigger actions by pushing cursor into screen corners", "hotcorner enable chufajiao"),
-    def_toggle!("hc-bypass-fs", "hotcorner", "", "触发角总控与避让", "Hot Corners Control", SettingLevel::Standard, "hotcorner", "autoBypassFullscreen", "hotcorner.updateSettings", "true", "全屏应用自动避让", "Auto-Bypass Fullscreen", "玩全屏游戏或观影时自动静默屏幕四角", "Pause corners in fullscreen apps", "hotcorner fullscreen")
-        .with_dep("hc-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用屏幕四角触发", "Enable Hot Corners first"),
-    def_int!("hc-delay", "hotcorner", "", "触发时机", "Trigger Timing", SettingLevel::Standard, "hotcorner", "delay", "hotcorner.updateSettings", "300", 100, 1000, 50, "ms", "角落停留触发延迟", "Corner Dwell Delay", "调大可减少滑过屏幕边缘时的意外误触（100~1000 ms，默认 300 ms）", "Hold time before corner triggers (100-1000 ms)", "hotcorner delay")
-        .with_dep("hc-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用屏幕四角触发", "Enable Hot Corners first"),
+    def_toggle!("hc-enabled", "hotcorner", "", "触发角与贴边总控", "Hot Corners & Edges Control", SettingLevel::Essential, "hotcorner", "enabled", "hotcorner.updateSettings", "false", "启用屏幕触发角与贴边", "Enable Hot Corners & Edges", "将光标推至屏幕四角或四边，通过悬停、点击或滚轮毫秒级触发功能", "Trigger actions by hovering, clicking, or scrolling on screen corners and edges", "hotcorner edge enable chufajiao tiebian"),
+    def_toggle!("hc-bypass-fs", "hotcorner", "", "触发角与贴边总控", "Hot Corners & Edges Control", SettingLevel::Standard, "hotcorner", "autoBypassFullscreen", "hotcorner.updateSettings", "true", "全屏应用自动避让", "Auto-Bypass Fullscreen", "玩全屏游戏或观影时自动静默屏幕四角与边缘热区", "Pause corners and edges in fullscreen apps", "hotcorner fullscreen")
+        .with_dep("hc-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用屏幕触发角与贴边", "Enable Hot Corners & Edges first"),
+    def_toggle!("hc-show-indicator", "hotcorner", "", "触发角与贴边总控", "Hot Corners & Edges Control", SettingLevel::Standard, "hotcorner", "showZoneIndicator", "hotcorner.updateSettings", "true", "触边微光承接提示条", "Edge Glow Indicator", "光标贴近已绑定的屏幕边缘或角落时浮现无焦点微光承接条，防止误点窗口边缘", "Show a non-focus glow bar when cursor touches an active screen corner or edge", "hotcorner edge indicator glow")
+        .with_dep("hc-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用屏幕触发角与贴边", "Enable Hot Corners & Edges first"),
+    def_toggle!("hc-ignore-shared", "hotcorner", "", "触发角与贴边总控", "Hot Corners & Edges Control", SettingLevel::Standard, "hotcorner", "ignoreSharedEdges", "hotcorner.updateSettings", "true", "多屏拼接内边自动静默", "Ignore Shared Multi-Monitor Edges", "双屏或多屏跨屏移动光标时，自动屏蔽相邻显示器接缝处的共享边与共享角", "Automatically mute shared inner edges and corners between adjacent monitors", "hotcorner multimonitor shared edge")
+        .with_dep("hc-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用屏幕触发角与贴边", "Enable Hot Corners & Edges first"),
+    def_int!("hc-delay", "hotcorner", "", "触发时机", "Trigger Timing", SettingLevel::Standard, "hotcorner", "delay", "hotcorner.updateSettings", "300", 100, 1000, 50, "ms", "悬停触发延迟", "Hover Dwell Delay", "仅作用于「悬停」模态，调大可减少滑过屏幕边缘时的意外误触；点击与滚轮模态始终零延迟触发（100~1000 ms，默认 300 ms）", "Hold time before hover triggers; click and scroll triggers always fire immediately (100-1000 ms)", "hotcorner delay")
+        .with_dep("hc-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用屏幕触发角与贴边", "Enable Hot Corners & Edges first"),
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // 7. 快捷短语 (text_expander) — textExpander.updateSettings
+    // 7. 快捷短语 (text_expander) — textExpander.updateSettings（总启停收归「功能模块」）
     // ═══════════════════════════════════════════════════════════════════════════
-    def_toggle!("te-enabled", "text_expander", "", "短语引擎与隐私守卫", "Engine & Privacy Guard", SettingLevel::Essential, "text_expander", "enabled", "textExpander.updateSettings", "true", "启用快捷短语自动展开", "Enable Text Expander", "输入预设缩写自动替换为完整正文或动态时间/剪贴板宏", "Expand typed abbreviations into templates", "textExpander enable duanyu"),
     def_toggle!("te-auto-excl", "text_expander", "", "短语引擎与隐私守卫", "Engine & Privacy Guard", SettingLevel::Essential, "text_expander", "autoExcludeSensitiveApps", "textExpander.updateSettings", "true", "自动避让密码管理器与安全终端", "Auto-Exclude Password Managers", "在 KeePass / 1Password / Bitwarden / 银行密码框内自动静默", "Automatically pause inside password managers", "autoExcludeSensitiveApps password"),
     def_toggle!("te-restore-clip", "text_expander", "", "短语引擎与隐私守卫", "Engine & Privacy Guard", SettingLevel::Standard, "text_expander", "restoreClipboard", "textExpander.updateSettings", "true", "展开长短语后静默恢复原剪贴板", "Restore Clipboard After Expand", "140ms 后自动还原用户原有剪贴板内容，零污染", "Silently restore previous clipboard", "restoreClipboard"),
     // 排除进程名单统一由下方「自定义排除应用」专属工作台承载（运行窗口拾取 + 屏幕准星抓窗 + 芯片一键移除），杜绝上下重复输入框
@@ -1204,6 +1394,8 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_int!("wm-snap-edge", "window_manager", "snap_zones", "SnapZones 磁吸吸附行为", "SnapZones Behavior", SettingLevel::Standard, "window_manager", "settings.snapZones.edgeThresholdPx", "windowManager.updateSettings", "20", 4, 64, 4, "px", "边缘自动唤醒阈值", "Edge Trigger Threshold", "采用边缘唤醒模式时距离屏幕边界的触发像素距离（4~64 px）", "Pixel margin from screen edge to trigger overlay", "edgeThresholdPx")
         .with_dep("wm-snap-trig", DepCondition::Equals("edge"), DepUnmetBehavior::Hide, "仅在边缘自动唤醒模式下生效", "Only active in Screen Edge trigger mode"),
     def_toggle!("wm-snap-span", "window_manager", "snap_zones", "SnapZones 磁吸吸附行为", "SnapZones Behavior", SettingLevel::Standard, "window_manager", "settings.snapZones.spanMultipleZones", "windowManager.updateSettings", "true", "允许单窗口跨多个相邻分区合并吸附", "Span Multiple Zones", "拖到分区交界处即可同时占据多个格子", "Allow spanning adjacent zones", "spanMultipleZones")
+        .with_dep("wm-snap-en", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用 SnapZones 磁吸分屏", "Enable SnapZones first"),
+    def_toggle!("wm-sz-wheel-layout", "window_manager", "snap_zones", "SnapZones 磁吸吸附行为", "SnapZones Behavior", SettingLevel::Standard, "window_manager", "settings.snapZones.scrollWheelSwitchLayout", "windowManager.updateSettings", "true", "拖拽吸附时滚轮切换布局", "Scroll Wheel to Switch Layout While Dragging", "激活分屏浮层后滚动鼠标滚轮即时轮换当前显示器布局", "Scroll the mouse wheel while the snap overlay is active to cycle layouts on the current monitor", "scrollWheelSwitchLayout wheel layout switch")
         .with_dep("wm-snap-en", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用 SnapZones 磁吸分屏", "Enable SnapZones first"),
     def_int!("wm-snap-gap", "window_manager", "snap_zones", "SnapZones 磁吸吸附行为", "SnapZones Behavior", SettingLevel::Standard, "window_manager", "settings.snapZones.zoneGap", "windowManager.updateSettings", "16", 0, 48, 2, "px", "相邻分区窗口间距", "Zone Spacing Gap", "分屏窗口之间的美学呼吸留白", "Gap between snapped windows", "zoneGap")
         .with_dep("wm-snap-en", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用 SnapZones 磁吸分屏", "Enable SnapZones first"),
@@ -1276,6 +1468,8 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
         .with_dep("wm-altdrag-en", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先启用任意拖拽", "Enable Alt+Drag Window first"),
     def_toggle!("wm-altdrag-snap", "window_manager", "utilities", "任意拖拽与焦点高亮", "Alt-Drag & Focus Border", SettingLevel::Standard, "window_manager", "settings.altDrag.snapToZones", "windowManager.updateSettings", "true", "Alt 任意拖拽联动 SnapZones 磁吸", "Alt-Drag Snaps to Zones", "使用 Alt 拖移窗口时无缝衔接分屏热区吸附", "Snap windows to zones during Alt-Drag", "altDrag snapToZones")
         .with_dep("wm-altdrag-en", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先启用任意拖拽", "Enable Alt+Drag Window first"),
+    def_toggle!("wm-altdrag-edges", "window_manager", "utilities", "任意拖拽与焦点高亮", "Alt-Drag & Focus Border", SettingLevel::Standard, "window_manager", "settings.altDrag.snapToEdges", "windowManager.updateSettings", "true", "Alt 拖移与缩放吸附屏幕与相邻窗口边缘", "Snap to Screen & Window Edges", "按住 Alt 移动或右键缩放时，自动吸附工作区四边与其他可见窗口可视边缘", "Automatically snap to monitor work-area edges and adjacent visible window edges when Alt-dragging or resizing", "altDrag snapToEdges magnetic edge xifu bianyuan")
+        .with_dep("wm-altdrag-en", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先启用任意拖拽", "Enable Alt+Drag Window first"),
     def_toggle!("wm-focus-en", "window_manager", "utilities", "任意拖拽与焦点高亮", "Alt-Drag & Focus Border", SettingLevel::Standard, "window_manager", "settings.features.focusBorder", "windowManager.updateSettings", "false", "启用当前活动窗口焦点高亮边框", "Enable Active Focus Border", "多屏办公时一眼锁定键盘焦点所在窗口", "Highlight active window border", "focusBorder"),
     def_int!("wm-focus-thick", "window_manager", "utilities", "任意拖拽与焦点高亮", "Alt-Drag & Focus Border", SettingLevel::Standard, "window_manager", "settings.focusBorder.thickness", "windowManager.updateSettings", "2", 1, 10, 1, "px", "焦点边框线宽", "Focus Border Thickness", "调整当前活动窗口高亮边框的像素粗细（1~10 px）", "Active focus border width", "focusBorder thickness")
         .with_dep("wm-focus-en", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先启用焦点高亮边框", "Enable Focus Highlight Border first"),
@@ -1290,14 +1484,8 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
         .with_dep("wm-mm-en", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先启用多屏协同模块", "Enable Multi-Monitor Tools first"),
     def_action!("wm-act-rescue", "window_manager", "utilities", "多屏协同与托盘收纳", "Multi-Monitor & Tray Minimize", SettingLevel::Standard, "救援屏外失踪窗口", "还原全部托盘窗口", false, "一键窗口急救工具", "Window Rescue Tools", "拔掉外接显示器后快速拉回卡在屏外的窗口，或还原全部托盘窗口", "Recover off-screen or tray-minimized windows", "rescue restore tray"),
 
-    // ═══════════════════════════════════════════════════════════════════════════
-    // 9. 键盘映射 (keyboard_remapper) — CapsLock 3 项由专属工作台直出，彻底去重
-    // ═══════════════════════════════════════════════════════════════════════════
-    def_toggle!("rm-enabled", "keyboard_remapper", "", "键盘映射总控", "Remapper Engine", SettingLevel::Essential, "keyboard_remapper", "enabled", "keyboardRemapper.updateSettings", "false", "启用键盘映射引擎", "Enable Keyboard Remapper", "低级键盘钩子实时重映射单键、组合键与 CapsLock 超键层", "Enable key & shortcut remapping", "keyboardRemapper enable gaijian"),
-
-    // ═══════════════════════════════════════════════════════════════════════════
+    // 9. 键盘映射 (keyboard_remapper) — 2 页签 (rules / filters)，全工作台直出，总启停收归「功能模块」
     // 10. 全局快速搜索 (search) — 4 页签真实 RPC (search.saveSettings)
-    // ═══════════════════════════════════════════════════════════════════════════
     def_hotkey!("srch-hk-main", "search", "general", "呼出热键与窗口行为", "Hotkeys & Window Behavior", SettingLevel::Essential, "Toggle Search", "全局快速搜索呼出快捷键", "Instant Search Shortcut", "毫秒级搜索全盘文件、应用、书签与文档内容", "Open Instant Search anywhere", "search hotkey alt+space sousuo"),
     def_hotkey!("srch-hk-folder", "search", "general", "呼出热键与窗口行为", "Hotkeys & Window Behavior", SettingLevel::Standard, "Search In Current Folder", "限定当前目录极速搜索快捷键", "Search In Current Folder Shortcut", "在资源管理器中一键只搜当前文件夹内部文件", "Search strictly within active Explorer folder", "folder search hotkey"),
     def_text!("srch-preview-sc", "search", "general", "呼出热键与窗口行为", "Hotkeys & Window Behavior", SettingLevel::Standard, "search", "previewShortcut", "search.saveSettings", "\"Alt+P\"", "搜索结果快速预览快捷键", "Quick Preview Shortcut", "在搜索窗口内快速打开/关闭 QuickLook 预览面板（默认 Alt+P）", "Shortcut inside Search to toggle QuickLook preview", "previewShortcut quicklook"),
@@ -1306,13 +1494,12 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_toggle!("srch-clear-show", "search", "general", "呼出热键与窗口行为", "Hotkeys & Window Behavior", SettingLevel::Standard, "search", "clearQueryOnShow", "search.saveSettings", "false", "每次呼出清空上次输入关键词", "Clear Query on Open", "关闭则自动全选上次关键词方便接着查或直接覆盖", "Reset search text each time opened", "clearQueryOnShow"),
     def_toggle!("srch-bypass-fs", "search", "general", "呼出热键与窗口行为", "Hotkeys & Window Behavior", SettingLevel::Standard, "search", "autoBypassFullscreen", "search.saveSettings", "true", "全屏应用自动避让搜索热键", "Auto-Bypass Fullscreen", "全屏游戏或观影中自动静默搜索热键防止误切桌面", "Avoid opening Search over fullscreen apps", "autoBypassFullscreen"),
     def_toggle!("srch-auto-scope", "search", "general", "呼出热键与窗口行为", "Hotkeys & Window Behavior", SettingLevel::Standard, "search", "autoScopeActiveFolder", "search.saveSettings", "false", "在资源管理器内自动限定当前文件夹", "Auto-Scope Active Explorer Folder", "从资源管理器呼出全局搜索时自动附带当前目录范围过滤", "Scope search to active Explorer directory automatically", "autoScopeActiveFolder"),
+    def_toggle!("srch-explorer-type", "search", "general", "呼出热键与窗口行为", "Hotkeys & Window Behavior", SettingLevel::Standard, "search", "explorerTypeToSearch", "search.saveSettings", "false", "在资源管理器文件区直接打字搜索当前目录", "Type Directly in Explorer to Search Folder", "默认关闭以保留系统原生首字母定位；开启后在资源管理器文件列表区直接敲字母或数字将呼出搜索并锁定当前文件夹（自动避让重命名、地址栏与空格预览）", "Off by default to preserve native Explorer first-letter jump; when enabled, typing in Explorer file list opens Search scoped to the active folder", "explorerTypeToSearch direct type explorer folder"),
 
     def_toggle!("srch-pinyin", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Essential, "search", "pinyinEnabled", "search.saveSettings", "true", "启用中文全拼与首字母检索", "Pinyin & Initials Matching", "输入 jh 或 jihua 毫秒匹配中文文件名", "Match Chinese filenames by Pinyin", "pinyinEnabled"),
-    def_toggle!("srch-apps", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Standard, "search", "enableAppsAndCommands", "search.saveSettings", "true", "聚合搜索本机应用与系统命令", "Include Apps & Commands", "支持首字母秒搜已安装软件与快捷设置入口", "Include installed apps and commands", "enableAppsAndCommands"),
-    def_toggle!("srch-bm", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Standard, "search", "includeBookmarks", "search.saveSettings", "true", "聚合搜索浏览器书签", "Include Browser Bookmarks", "支持 Chrome / Edge / Firefox 书签一键直达", "Search browser bookmarks", "includeBookmarks"),
     def_toggle!("srch-live-ref", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Standard, "search", "liveRefreshEnabled", "search.saveSettings", "true", "USN 文件变动实时刷新结果", "Live USN Result Refresh", "搜索窗口打开期间新创建或重命名的文件毫秒级自动刷新", "Refresh open search results live on filesystem changes", "liveRefreshEnabled"),
     def_choice!("srch-def-mode", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Standard, "search", "defaultSearchMode", "search.saveSettings", "\"name\"", SEARCH_MODE_CHOICES, "呼出默认检索模式", "Default Search Mode", "仅匹配文件名、文件名+正文双搜或仅搜正文内容", "Default filename vs content search mode", "defaultSearchMode name both content"),
-    def_choice!("srch-ranking", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Standard, "search", "rankingProfile", "search.saveSettings", "\"balanced_frecency\"", SEARCH_RANKING_CHOICES, "智能排序权重档案", "Result Ranking Profile", "选择均衡频次、文件优先或应用启动器优先排序", "Tune ranking balance between files and apps", "rankingProfile frecency"),
+    def_choice!("srch-ranking", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Standard, "search", "rankingProfile", "search.saveSettings", "\"balanced_frecency\"", SEARCH_RANKING_CHOICES, "智能排序权重档案", "Result Ranking Profile", "选择启动器优先、文件优先或书签与开发排序预设（与搜索窗 7 类排序协同生效）", "Choose Launcher First, Files First, or Bookmarks & Dev preset", "rankingProfile frecency"),
     def_toggle!("srch-path", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Advanced, "search", "matchPath", "search.saveSettings", "false", "默认同时匹配完整父目录路径", "Match Full Path", "关闭则优先精准匹配文件名，结果更干净", "Match directory path in addition to filename", "matchPath"),
     def_toggle!("srch-case", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Advanced, "search", "caseSensitive", "search.saveSettings", "false", "默认区分大小写", "Case Sensitive", "开启后严格区分英文大小写", "Case-sensitive filename matching", "caseSensitive"),
     def_choice!("srch-def-cat", "search", "general", "检索匹配与展示", "Matching & Display", SettingLevel::Standard, "search", "defaultCategory", "search.saveSettings", "\"all\"", SEARCH_CAT_CHOICES, "呼出默认搜索分类", "Default Category", "打开搜索窗时默认选中的标签页", "Default tab on open", "defaultCategory")
@@ -1325,37 +1512,29 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_toggle!("srch-keep-win", "search", "service", "索引服务内存治理", "Index Service Memory Governance", SettingLevel::Advanced, "search", "keepWindowResident", "search.saveSettings", "false", "搜索窗口隐藏后保持常驻内存", "Keep Search Window Resident", "牺牲少量常驻内存换取二次呼出 0ms 渲染唤醒", "Keep search UI window alive when hidden", "keepWindowResident"),
     def_int!("srch-trim-min", "search", "service", "索引服务内存治理", "Index Service Memory Governance", SettingLevel::Standard, "search", "idleTrimMinutes", "search.saveSettings", "2", 1, 240, 5, "min", "闲置自动收缩工作集时长", "Idle Trim Minutes", "超过设定分钟无查询后自动向系统归还闲置物理内存（1~240 分钟）", "Trim service RAM after idle minutes", "idleTrimMinutes")
         .with_dep("srch-mem-mode", DepCondition::Equals("idle_trim"), DepUnmetBehavior::Hide, "仅在「闲置自动收缩」模式下生效", "Only active in 'Idle Auto-Trim' mode"),
-    def_int!("srch-stop-min", "search", "service", "索引服务内存治理", "Index Service Memory Governance", SettingLevel::Standard, "search", "idleStopMinutes", "search.saveSettings", "30", 5, 1440, 15, "min", "闲置自动停止服务时长", "Idle Stop Minutes", "闲置停服模式下超过设定分钟自动释放全部索引服务内存（5~1440 分钟）", "Stop index service after idle minutes in idle_stop mode", "idleStopMinutes")
+    def_int!("srch-stop-min", "search", "service", "索引服务内存治理", "Index Service Memory Governance", SettingLevel::Standard, "search", "idleStopMinutes", "search.saveSettings", "30", 1, 1440, 1, "min", "闲置自动停止服务时长", "Idle Stop Minutes", "闲置停服模式下超过设定分钟自动释放全部索引服务内存（1~1440 分钟）", "Stop index service after idle minutes in idle_stop mode (1-1440 min)", "idleStopMinutes")
         .with_dep("srch-mem-mode", DepCondition::Equals("idle_stop"), DepUnmetBehavior::Hide, "仅在「闲置自动停服」模式下生效", "Only active in 'Idle Auto-Stop' mode"),
+    def_toggle!("srch-stop-on-exit", "search", "service", "索引服务内存治理", "Index Service Memory Governance", SettingLevel::Standard, "search", "stopServiceOnExit", "search.saveSettings", "false", "退出 Tools3000 时一并停止搜索服务", "Stop Search Service on App Exit", "默认关闭以保持秒搜热态；开启后彻底退出软件时自动停止后台索引服务，释放全部常驻内存（下次呼出需短暂冷启）", "Off by default for instant relaunch; when enabled, stops the background index service upon exiting Tools3000 (next search requires a brief cold start)", "stopServiceOnExit exit stop service memory"),
     def_toggle!("srch-ext-api", "search", "integration", "外部 CLI 与 AI MCP 管道", "External CLI & MCP Pipe", SettingLevel::Standard, "search", "externalApiEnabled", "search.saveSettings", "false", "开启外部 CLI 与 MCP AI 工具本地管道", "Enable External CLI / MCP Pipe", "允许 tools3000-cli 与 AI 编程助手毫秒查询本机文件索引", "Expose local secure named pipe for CLI & MCP", "externalApiEnabled cli mcp"),
     def_toggle!("srch-ev-compat", "search", "integration", "外部 CLI 与 AI MCP 管道", "External CLI & MCP Pipe", SettingLevel::Advanced, "search", "everythingIpcCompat", "search.saveSettings", "false", "兼容 Everything 1.4 IPC 查询桥", "Everything 1.4 IPC Bridge", "允许依赖 Everything IPC 的第三方工具透明接入 Tools3000 索引", "Respond to legacy Everything 1.4 IPC clients", "everythingIpcCompat"),
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // 11. 对话框助手 (dialog_enhancer) — dialog.updateConfig
+    // 11. 对话框助手 (dialog_enhancer) — 2 页签 (behavior / lists)，总启停收归「功能模块」
     // ═══════════════════════════════════════════════════════════════════════════
-    def_toggle!("dlg-enabled", "dialog_enhancer", "", "文件对话框核心增强", "File Dialog Acceleration", SettingLevel::Essential, "dialog", "enabled", "dialog.updateConfig", "true", "启用文件对话框增强助手", "Enable Dialog Enhancer", "在系统的打开/保存文件对话框中启用极速目录跳转、内嵌搜索与收藏导航条", "Accelerate Windows Open/Save file dialogs", "dialog enable duihuakuang"),
-    def_toggle!("dlg-per-app", "dialog_enhancer", "", "文件对话框核心增强", "File Dialog Acceleration", SettingLevel::Essential, "dialog", "perAppMemory", "dialog.updateConfig", "true", "分应用自动记忆上次打开/保存目录", "Per-App Path Memory", "不同软件各自记住上次访问的工作目录", "Remember last folder per application", "perAppMemory")
-        .with_dep("dlg-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用文件对话框增强助手", "Enable File Dialog Enhancer first"),
-    def_toggle!("dlg-qswitch", "dialog_enhancer", "", "文件对话框核心增强", "File Dialog Acceleration", SettingLevel::Essential, "dialog", "quickSwitch", "dialog.updateConfig", "true", "对话框中键弹出快捷跳转菜单", "Middle-Click Quick Jump", "在文件框空白处按中键或热键直达收藏夹与打开中的资源管理器目录", "Middle-click inside file dialog to jump fast", "quickSwitch middle click")
-        .with_dep("dlg-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用文件对话框增强助手", "Enable File Dialog Enhancer first"),
-    def_text!("dlg-hk-jump", "dialog_enhancer", "", "文件对话框核心增强", "File Dialog Acceleration", SettingLevel::Standard, "dialog", "quickJumpHotkey", "dialog.updateConfig", "\"Ctrl+G\"", "对话框快捷跳转菜单热键", "Quick Jump Hotkey", "仅在文件对话框前台时生效（默认 Ctrl+G），清空即禁用", "Scoped shortcut inside file dialogs (default Ctrl+G)", "quickJumpHotkey ctrl+g")
+    def_toggle!("dlg-per-app", "dialog_enhancer", "behavior", "文件对话框核心增强", "File Dialog Acceleration", SettingLevel::Essential, "dialog", "perAppMemory", "dialog.updateConfig", "true", "分应用自动记忆上次打开/保存目录", "Per-App Path Memory", "不同软件各自记住上次访问的工作目录", "Remember last folder per application", "perAppMemory"),
+    def_toggle!("dlg-qswitch", "dialog_enhancer", "behavior", "文件对话框核心增强", "File Dialog Acceleration", SettingLevel::Essential, "dialog", "quickSwitch", "dialog.updateConfig", "true", "对话框中键弹出快捷跳转菜单", "Middle-Click Quick Jump", "在文件框空白处按中键或热键直达收藏夹与打开中的资源管理器目录", "Middle-click inside file dialog to jump fast", "quickSwitch middle click"),
+    def_text!("dlg-hk-jump", "dialog_enhancer", "behavior", "文件对话框核心增强", "File Dialog Acceleration", SettingLevel::Standard, "dialog", "quickJumpHotkey", "dialog.updateConfig", "\"Ctrl+G\"", "对话框快捷跳转菜单热键", "Quick Jump Hotkey", "仅在文件对话框前台时生效（默认 Ctrl+G），清空即禁用", "Scoped shortcut inside file dialogs (default Ctrl+G)", "quickJumpHotkey ctrl+g")
         .with_dep("dlg-qswitch", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先开启对话框快捷跳转菜单", "Enable Dialog Quick Jump first"),
-    def_toggle!("dlg-autosw", "dialog_enhancer", "", "文件对话框核心增强", "File Dialog Acceleration", SettingLevel::Standard, "dialog", "autoSwitch", "dialog.updateConfig", "true", "自动跟随当前激活的资源管理器路径", "Auto-Follow Active Explorer", "文件对话框弹出瞬间自动跳转至最近激活的文件夹", "Auto-navigate dialog to active Explorer folder", "autoSwitch follow explorer")
-        .with_dep("dlg-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用文件对话框增强助手", "Enable File Dialog Enhancer first"),
-    def_toggle!("dlg-ribbon", "dialog_enhancer", "", "文件对话框核心增强", "File Dialog Acceleration", SettingLevel::Essential, "dialog", "ribbonEnabled", "dialog.updateConfig", "true", "在对话框边缘挂载快捷收藏导航条 (Ribbon)", "Show Quick Ribbon Bar", "贴边展示常用目录与打开中的文件夹一键直达", "Attach quick-jump ribbon bar to dialogs", "ribbonEnabled")
-        .with_dep("dlg-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用文件对话框增强助手", "Enable File Dialog Enhancer first"),
-    def_choice!("dlg-rib-pos", "dialog_enhancer", "", "文件对话框核心增强", "File Dialog Acceleration", SettingLevel::Standard, "dialog", "ribbonPosition", "dialog.updateConfig", "\"top-right\"", DIALOG_RIBBON_POS_CHOICES, "导航条停靠位置", "Ribbon Dock Position", "贴在对话框顶部靠右/居中或底部靠右/居中外缘", "Dock ribbon at top/bottom right or center", "ribbonPosition")
+    def_toggle!("dlg-autosw", "dialog_enhancer", "behavior", "文件对话框核心增强", "File Dialog Acceleration", SettingLevel::Standard, "dialog", "autoSwitch", "dialog.updateConfig", "true", "自动跟随当前激活的资源管理器路径", "Auto-Follow Active Explorer", "文件对话框弹出瞬间自动跳转至最近激活的文件夹", "Auto-navigate dialog to active Explorer folder", "autoSwitch follow explorer"),
+    def_toggle!("dlg-ribbon", "dialog_enhancer", "behavior", "文件对话框核心增强", "File Dialog Acceleration", SettingLevel::Essential, "dialog", "ribbonEnabled", "dialog.updateConfig", "true", "在对话框边缘挂载快捷收藏导航条 (Ribbon)", "Show Quick Ribbon Bar", "贴边展示常用目录与打开中的文件夹一键直达", "Attach quick-jump ribbon bar to dialogs", "ribbonEnabled"),
+    def_choice!("dlg-rib-pos", "dialog_enhancer", "behavior", "文件对话框核心增强", "File Dialog Acceleration", SettingLevel::Standard, "dialog", "ribbonPosition", "dialog.updateConfig", "\"top-right\"", DIALOG_RIBBON_POS_CHOICES, "导航条停靠位置", "Ribbon Dock Position", "贴在对话框顶部靠右/居中或底部靠右/居中外缘", "Dock ribbon at top/bottom right or center", "ribbonPosition")
         .with_dep("dlg-ribbon", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先启用快捷收藏导航条", "Enable Favorites Ribbon first"),
-    def_toggle!("dlg-inline", "dialog_enhancer", "", "内嵌即打即搜与系统集成", "Inline Search & System Recent", SettingLevel::Standard, "dialog", "inlineSearchEnabled", "dialog.updateConfig", "true", "对话框内嵌极速路径搜索浮窗", "Inline Path Search", "直接在文件框里打字搜全盘目录毫秒跳转", "Search folders inline inside dialogs", "inlineSearchEnabled")
-        .with_dep("dlg-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用文件对话框增强助手", "Enable File Dialog Enhancer first"),
-    def_text!("dlg-hk-inline", "dialog_enhancer", "", "内嵌即打即搜与系统集成", "Inline Search & System Recent", SettingLevel::Standard, "dialog", "inlineSearchHotkey", "dialog.updateConfig", "\"Ctrl+Shift+G\"", "内嵌路径搜索热键", "Inline Search Hotkey", "仅在文件对话框前台生效（默认 Ctrl+Shift+G），清空即禁用", "Scoped inline search shortcut inside dialogs", "inlineSearchHotkey ctrl+shift+g")
+    def_toggle!("dlg-inline", "dialog_enhancer", "behavior", "内嵌即打即搜与系统集成", "Inline Search & System Recent", SettingLevel::Standard, "dialog", "inlineSearchEnabled", "dialog.updateConfig", "true", "对话框内嵌极速路径搜索浮窗", "Inline Path Search", "直接在文件框里打字搜全盘目录毫秒跳转", "Search folders inline inside dialogs", "inlineSearchEnabled"),
+    def_text!("dlg-hk-inline", "dialog_enhancer", "behavior", "内嵌即打即搜与系统集成", "Inline Search & System Recent", SettingLevel::Standard, "dialog", "inlineSearchHotkey", "dialog.updateConfig", "\"Ctrl+Shift+G\"", "内嵌路径搜索热键", "Inline Search Hotkey", "仅在文件对话框前台生效（默认 Ctrl+Shift+G），清空即禁用", "Scoped inline search shortcut inside dialogs", "inlineSearchHotkey ctrl+shift+g")
         .with_dep("dlg-inline", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先启用对话框内嵌路径搜索", "Enable Inline Path Search first"),
-    def_toggle!("dlg-type-dlg", "dialog_enhancer", "", "内嵌即打即搜与系统集成", "Inline Search & System Recent", SettingLevel::Advanced, "dialog", "directTypeInDialog", "dialog.updateConfig", "true", "文件对话框空白处直接打字呼出搜索", "Direct Type-to-Search in Dialog", "无需快捷键，直接敲字母即可即搜即跳", "Start typing directly inside file dialogs", "directTypeInDialog")
-        .with_dep("dlg-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用文件对话框增强助手", "Enable File Dialog Enhancer first"),
-    def_toggle!("dlg-type-exp", "dialog_enhancer", "", "内嵌即打即搜与系统集成", "Inline Search & System Recent", SettingLevel::Advanced, "dialog", "directTypeInExplorer", "dialog.updateConfig", "false", "资源管理器内直接打字呼出极速搜索", "Direct Type-to-Search in Explorer", "类似 Listary，在文件管理器直接敲拼音/英文定位文件", "Start typing directly inside Explorer", "directTypeInExplorer")
-        .with_dep("dlg-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用文件对话框增强助手", "Enable File Dialog Enhancer first"),
-    def_toggle!("dlg-sys-rec", "dialog_enhancer", "", "内嵌即打即搜与系统集成", "Inline Search & System Recent", SettingLevel::Standard, "dialog", "includeSystemRecent", "dialog.updateConfig", "true", "「最近」菜单融合 Windows 系统最近位置", "Merge Windows Recent Locations", "合并系统历史打开过的文件夹记录", "Include Windows Recent folders", "includeSystemRecent")
-        .with_dep("dlg-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用文件对话框增强助手", "Enable File Dialog Enhancer first"),
+    def_toggle!("dlg-type-dlg", "dialog_enhancer", "behavior", "内嵌即打即搜与系统集成", "Inline Search & System Recent", SettingLevel::Advanced, "dialog", "directTypeInDialog", "dialog.updateConfig", "true", "文件对话框空白处直接打字呼出搜索", "Direct Type-to-Search in Dialog", "无需快捷键，直接敲字母即可即搜即跳", "Start typing directly inside file dialogs", "directTypeInDialog"),
+    def_toggle!("dlg-type-exp", "dialog_enhancer", "behavior", "内嵌即打即搜与系统集成", "Inline Search & System Recent", SettingLevel::Advanced, "dialog", "directTypeInExplorer", "dialog.updateConfig", "false", "资源管理器内直接打字呼出极速搜索", "Direct Type-to-Search in Explorer", "类似 Listary，在文件管理器直接敲拼音/英文定位文件", "Start typing directly inside Explorer", "directTypeInExplorer"),
+    def_toggle!("dlg-sys-rec", "dialog_enhancer", "behavior", "内嵌即打即搜与系统集成", "Inline Search & System Recent", SettingLevel::Standard, "dialog", "includeSystemRecent", "dialog.updateConfig", "true", "「最近」菜单融合 Windows 系统最近位置", "Merge Windows Recent Locations", "合并系统历史打开过的文件夹记录", "Include Windows Recent folders", "includeSystemRecent"),
 
     // ═══════════════════════════════════════════════════════════════════════════
     // 12. 文件占用解锁 (file_locksmith) — system.updateShellMenuConfig
@@ -1371,9 +1550,8 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_choice!("pic-win", "picasa_viewer", "", "看图器默认打开行为", "Viewer Behavior", SettingLevel::Essential, "picasa", "defaultWindowMode", "picasaViewer.updateSettings", "\"overlay\"", PICASA_WIN_CHOICES, "默认启动窗口形态", "Default Window Mode", "经典无边框浮动悬浮层或独立标准窗口模式", "Floating overlay or standalone window", "picasa window mode overlay windowed"),
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // 14. 按键回显 (keycast) — keycast.updateSettings
+    // 14. 按键回显 (keycast) — keycast.updateSettings（总启停收归「功能模块」）
     // ═══════════════════════════════════════════════════════════════════════════
-    def_toggle!("kc-enabled", "keycast", "", "按键回显核心设置", "Keycast Core", SettingLevel::Essential, "keycast", "enabled", "keycast.updateSettings", "false", "启用按键回显 HUD", "Enable Keycast HUD", "演示、教学或录屏时在屏幕上实时可视化展示按下的组合键", "Show pressed keystrokes on screen", "keycast enable anjian huixian"),
     def_hotkey!("kc-hk-toggle", "keycast", "", "按键回显核心设置", "Keycast Core", SettingLevel::Essential, "Toggle Keycast", "快速开关按键回显快捷键", "Toggle Keycast Shortcut", "演示途中一键开启或关闭按键可视化", "Quickly toggle keycast on/off", "keycast hotkey"),
     def_choice!("kc-filter", "keycast", "", "按键回显核心设置", "Keycast Core", SettingLevel::Essential, "keycast", "filterMode", "keycast.updateSettings", "\"smart_shortcuts\"", KEYCAST_FILTER_CHOICES, "按键过滤模式", "Keystroke Filter Mode", "智能仅显组合快捷键（打字不刷屏）或显示全部按键", "Filter which keystrokes appear", "keycast filterMode"),
     def_toggle!("kc-fn", "keycast", "", "按键回显核心设置", "Keycast Core", SettingLevel::Standard, "keycast", "includeFunctionKeys", "keycast.updateSettings", "false", "包含功能键 (F1~F12 / Esc / Enter)", "Include Function Keys", "单独按下功能键时也展示回显", "Show standalone F1-F12/Esc/Enter keys", "includeFunctionKeys")
@@ -1398,10 +1576,11 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
     def_toggle!("kc-anim-exit", "keycast", "", "入场与物理动效", "Motion & Transitions", SettingLevel::Advanced, "keycast", "exitDriftAnim", "keycast.updateSettings", "true", "淡出时轻盈飘升消融动效", "Exit Drift Fade-Out", "按键胶囊停留结束时附带轻盈上飘淡出", "Gentle upward drift while fading out", "exitDriftAnim"),
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // 15. 聚光灯与鼠标特效 (spotlight) — 形态/动效/波纹/轨迹总开关与样式网格由顶部可视化工作台呈现，彻底去重 6 项
+    // 15. 聚光灯与鼠标特效 (spotlight) — 形态/动效/波纹/轨迹总开关与样式网格由顶部可视化工作台呈现，总启停收归「功能模块」
     // ═══════════════════════════════════════════════════════════════════════════
-    def_toggle!("spot-enabled", "spotlight", "", "聚光灯与平滑放大引擎", "Spotlight & Smooth Zoom", SettingLevel::Essential, "spotlight", "enabled", "spotlight.updateSettings", "true", "启用聚光灯与鼠标演示特效", "Enable Spotlight & Mouse FX", "汇报演示时一键暗角聚焦或平滑放大光标区域", "Spotlight dim, zoom, click ripples & cursor trails", "spotlight enable juguangdeng"),
     def_hotkey!("spot-hk-trigger", "spotlight", "", "聚光灯与平滑放大引擎", "Spotlight & Smooth Zoom", SettingLevel::Essential, "Toggle Spotlight", "聚光灯 / 电影放大触发快捷键", "Toggle Spotlight Shortcut", "支持录制双击修饰键（默认 Double+Ctrl）或任意自定义组合键", "Shortcut to toggle spotlight or cinema zoom", "triggerHotkey Toggle Spotlight"),
+    def_hotkey!("spot-hk-annotator", "spotlight", "", "屏幕实时画图与标注", "Screen Drawing & Live Annotation", SettingLevel::Essential, "Toggle Screen Annotator", "屏幕实时画图 / 标注触发快捷键", "Toggle Screen Drawing Shortcut", "一键在当前桌面开启或退出实时标注画板（默认 Ctrl+Alt+D）", "Start or toggle real-time on-screen drawing overlay (default Ctrl+Alt+D)", "Toggle Screen Annotator draw annotate whiteboard"),
+    def_float!("spot-annotator-hl-opacity", "spotlight", "", "屏幕实时画图与标注", "Screen Drawing & Live Annotation", SettingLevel::Standard, "screenAnnotator", "highlighterOpacity", "screenAnnotator.updateSettings", "0.36", 15, 75, 5, "%", "荧光笔不透明度", "Highlighter Opacity", "控制屏幕标注荧光笔的半透明叠色浓度（15%~75%，默认 36%）", "Control semi-transparent tint intensity of the screen highlighter (15%-75%, default 36%)", "highlighterOpacity screen annotator draw"),
     def_color!("spot-color", "spotlight", "", "聚光灯与平滑放大引擎", "Spotlight & Smooth Zoom", SettingLevel::Standard, "spotlight", "spotlightColor", "spotlight.updateSettings", "\"auto\"", "聚光灯光环颜色", "Spotlight Ring Color", "设为 auto 自动跟随系统/应用主题强调色", "Spotlight ring accent color or auto", "spotlightColor"),
     def_int!("spot-size", "spotlight", "", "聚光灯与平滑放大引擎", "Spotlight & Smooth Zoom", SettingLevel::Standard, "spotlight", "spotlightSize", "spotlight.updateSettings", "300", 80, 600, 20, "px", "聚光灯圆环直径", "Spotlight Diameter", "控制高亮可视圆圈大小（80~600 px）", "Diameter of spotlight circle", "spotlightSize"),
     def_int!("spot-anim-ms", "spotlight", "", "聚光灯与平滑放大引擎", "Spotlight & Smooth Zoom", SettingLevel::Standard, "spotlight", "animationDurationMs", "spotlight.updateSettings", "1000", 200, 3000, 100, "ms", "聚光灯聚焦动画时长", "Animation Duration", "控制聚光灯呼出与聚焦过渡时长", "Spotlight transition duration in ms", "animationDurationMs"),
@@ -1429,24 +1608,20 @@ pub const SETTINGS_SCHEMA: &[SettingDef] = &[
         .with_domain_dep("spotlight", "mouseTrailEnabled", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先开启鼠标移动流光轨迹", "Enable Cursor Trail Effect first"),
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // 16. 远程控制增强 (remote_boost) — remote.updateSettings
+    // 16. 远程控制增强 (remote_boost) — remote.updateSettings（总启停收归「功能模块」）
     // ═══════════════════════════════════════════════════════════════════════════
-    def_toggle!("rem-enabled", "remote_boost", "", "远程桌面核心增强", "Remote Boost Core", SettingLevel::Essential, "remote", "enabled", "remote.updateSettings", "false", "启用远程控制增强引擎", "Enable Remote Boost", "在 ToDesk / 向日葵 / RDP / AnyDesk 等远控会话中自动护航", "Optimize hotkeys and modifier state in remote sessions", "remote enable yuankong"),
-    def_toggle!("rem-tunnel", "remote_boost", "", "远程桌面核心增强", "Remote Boost Core", SettingLevel::Essential, "remote", "hotkeyTunnelEnabled", "remote.updateSettings", "true", "远控热键直通隧道", "Hotkey Passthrough Tunnel", "远程桌面在前台时自动放行组合键直达远端主机", "Pass hotkeys directly into remote desktop", "hotkeyTunnelEnabled")
-        .with_dep("rem-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用远程控制增强引擎", "Enable Remote Boost first"),
-    def_toggle!("rem-flush-en", "remote_boost", "", "远程桌面核心增强", "Remote Boost Core", SettingLevel::Standard, "remote", "emergencyFlushEnabled", "remote.updateSettings", "true", "启用防卡键急救冲刷", "Enable Stuck-Key Flush", "远控切回本地后 Ctrl/Alt/Win 卡死时一键释放全部修饰键", "Unstick Ctrl/Alt/Shift/Win modifiers instantly", "emergencyFlushEnabled")
-        .with_dep("rem-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用远程控制增强引擎", "Enable Remote Boost first"),
+    def_toggle!("rem-tunnel", "remote_boost", "", "远程桌面核心增强", "Remote Boost Core", SettingLevel::Essential, "remote", "hotkeyTunnelEnabled", "remote.updateSettings", "true", "远控热键直通隧道", "Hotkey Passthrough Tunnel", "远程桌面在前台时自动放行组合键直达远端主机", "Pass hotkeys directly into remote desktop", "hotkeyTunnelEnabled"),
+    def_toggle!("rem-flush-en", "remote_boost", "", "远程桌面核心增强", "Remote Boost Core", SettingLevel::Standard, "remote", "emergencyFlushEnabled", "remote.updateSettings", "true", "启用防卡键急救冲刷", "Enable Stuck-Key Flush", "远控切回本地后 Ctrl/Alt/Win 卡死时一键释放全部修饰键", "Unstick Ctrl/Alt/Shift/Win modifiers instantly", "emergencyFlushEnabled"),
     def_toggle!("rem-dbl-rctrl", "remote_boost", "", "远程桌面核心增强", "Remote Boost Core", SettingLevel::Standard, "remote", "doubleRightCtrlTrigger", "remote.updateSettings", "false", "双击右侧 Ctrl 瞬间释放卡住按键", "Double Right-Ctrl Emergency Flush", "单手快速双击右 Ctrl 即可解救卡键", "Tap Right-Ctrl twice to flush stuck keys", "doubleRightCtrlTrigger")
         .with_dep("rem-flush-en", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先启用防卡键急救冲刷", "Enable Stuck-Key Flush first"),
     def_text!("rem-shortcut", "remote_boost", "", "远程桌面核心增强", "Remote Boost Core", SettingLevel::Standard, "remote", "emergencyShortcut", "remote.updateSettings", "\"Ctrl+Alt+Backspace\"", "一键急救冲刷快捷键", "Emergency Flush Shortcut", "默认 Ctrl+Alt+Backspace，点击键帽可直接重录", "Shortcut to flush stuck modifier keys", "emergencyShortcut")
         .with_dep("rem-flush-en", DepCondition::Truthy, DepUnmetBehavior::Hide, "需先启用防卡键急救冲刷", "Enable Stuck-Key Flush first"),
-    def_toggle!("rem-ime", "remote_boost", "", "远程桌面核心增强", "Remote Boost Core", SettingLevel::Standard, "remote", "imeSanitizerEnabled", "remote.updateSettings", "true", "远控切回自动净化本地输入法状态", "IME State Sanitizer", "防止从远端切回本机时中文输入法错乱失灵", "Sanitize local IME state when leaving remote window", "imeSanitizerEnabled")
-        .with_dep("rem-enabled", DepCondition::Truthy, DepUnmetBehavior::Disable, "需先启用远程控制增强引擎", "Enable Remote Boost first"),
+    def_toggle!("rem-ime", "remote_boost", "", "远程桌面核心增强", "Remote Boost Core", SettingLevel::Standard, "remote", "imeSanitizerEnabled", "remote.updateSettings", "true", "远控切回自动净化本地输入法状态", "IME State Sanitizer", "防止从远端切回本机时中文输入法错乱失灵", "Sanitize local IME state when leaving remote window", "imeSanitizerEnabled"),
 
     // ═══════════════════════════════════════════════════════════════════════════
     // 17. 待办清单 (todo) — 真实全局快捷键 SSOT
     // ═══════════════════════════════════════════════════════════════════════════
-    def_hotkey!("todo-hk-open", "todo", "", "待办快捷键", "To Do Shortcuts", SettingLevel::Essential, "Open To Do", "呼出待办清单主窗口快捷键", "Open To Do Shortcut", "随时一键唤醒独立待办任务清单并记录灵感（默认 Alt+T）", "Open standalone To Do window anywhere", "todo shortcut daiban alt+t"),
+    def_hotkey!("todo-hk-open", "todo", "", "待办快捷键", "To Do Shortcuts", SettingLevel::Essential, "Open To Do", "呼出待办清单主窗口快捷键", "Open To Do Shortcut", "随时一键唤醒独立待办任务清单并记录灵感（默认 Alt+Shift+D）", "Open standalone To Do window anywhere (default Alt+Shift+D)", "todo shortcut daiban alt+shift+d"),
     def_hotkey!("todo-hk-quick", "todo", "", "待办快捷键", "To Do Shortcuts", SettingLevel::Standard, "Quick Add Todo", "极速添加一条待办快捷键", "Quick Add To Do Shortcut", "不打断当前工作流，弹出轻量快速录入框记下待办", "Quickly capture a new task without switching context", "todo quick add shortcut daiban"),
 ];
 
@@ -1687,18 +1862,9 @@ pub fn build_domain_update_rpc(def: &SettingDef, new_value: Value) -> Option<(St
     Some((def.rpc_method.to_string(), payload))
 }
 
-/// 需要与 `plugins.setEnabled` 同步生命周期的页面总开关映射（确保 DLL 加载/卸载与插件页 100% 联动）
-pub fn plugin_id_for_master_toggle(def_id: &str) -> Option<&'static str> {
-    match def_id {
-        "dlg-enabled" => Some("dialogenhancer"),
-        "kc-enabled" => Some("keycast"),
-        "spot-enabled" => Some("spotlight"),
-        "rem-enabled" => Some("remote_boost"),
-        "clip-enabled" => Some("clipboard"),
-        "te-enabled" => Some("text_expander"),
-        "rm-enabled" => Some("keyboard_remapper"),
-        _ => None,
-    }
+/// 需要与 `plugins.setEnabled` 同步生命周期的页面总开关映射（全站模块总启停已统一收敛至「功能模块」页，当前无冗余页内总开关）
+pub fn plugin_id_for_master_toggle(_def_id: &str) -> Option<&'static str> {
+    None
 }
 
 /// 带域上下文的真实后端更新 RPC 载荷构造器：
@@ -1799,6 +1965,23 @@ pub fn count_modified_settings(domains: &HashMap<String, Value>) -> usize {
     SETTINGS_SCHEMA
         .iter()
         .filter(|d| is_modified(domains, d))
+        .count()
+}
+
+/// 精确统计指定页面（及其当前子页签；若 `sub_tab` 为空则覆盖整页）中偏离默认值的设置项数量。
+/// 纯工具/信息页（无 Schema 项）或未作改动的页面严格返回 0，杜绝跨页数字串联误导。
+pub fn count_modified_settings_for_page(
+    domains: &HashMap<String, Value>,
+    page_id: &str,
+    sub_tab: &str,
+) -> usize {
+    SETTINGS_SCHEMA
+        .iter()
+        .filter(|d| {
+            d.page_id == page_id
+                && (sub_tab.is_empty() || d.tab_id.is_empty() || d.tab_id == sub_tab)
+                && is_modified(domains, d)
+        })
         .count()
 }
 
@@ -1938,9 +2121,7 @@ pub fn query_settings(
     let tokens: Vec<&str> = q.split_whitespace().collect();
     let max_direct = filter.view_mode.max_direct_level();
 
-    let mut primary_items = Vec::new();
-    let mut advanced_items = Vec::new();
-    let mut hidden_advanced_count = 0usize;
+    let mut candidates: Vec<(&'static SettingDef, bool)> = Vec::new();
 
     for def in SETTINGS_SCHEMA {
         if !is_global_search {
@@ -2008,12 +2189,29 @@ pub fn query_settings(
             });
 
         // 法则 3（非默认高级项自动浮现）：用户主动修改过的高级设置自动直出并带「已修改」徽标，杜绝黑箱生效
-        if is_global_search
+        let is_primary = is_global_search
             || filter.modified_only
             || def.level <= max_direct
             || modified
-            || promoted_by_parent
-        {
+            || promoted_by_parent;
+        candidates.push((def, is_primary));
+    }
+
+    // 法则 4（最小折叠收益护栏）：非搜索/非仅看已改态下，若当前页/Tab 即将被折叠的项仅 1~2 项
+    // 或直显主项数为 0，直接提升为按原序直显且隐藏数归 0，彻底杜绝「为藏 1~2 个开关造一张大折叠卡」
+    let deferred_count = candidates.iter().filter(|(_, p)| !*p).count();
+    let primary_count = candidates.len().saturating_sub(deferred_count);
+    let bypass_folding = !is_global_search
+        && !filter.modified_only
+        && deferred_count > 0
+        && (deferred_count <= 2 || primary_count == 0);
+
+    let mut primary_items = Vec::new();
+    let mut advanced_items = Vec::new();
+    let mut hidden_advanced_count = 0usize;
+
+    for (def, is_primary) in candidates {
+        if is_primary || bypass_folding {
             primary_items.push(def);
         } else {
             hidden_advanced_count += 1;
@@ -2031,449 +2229,5 @@ pub fn query_settings(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 自动化契约守卫：确保 0 重复 ID、0 裸 config.set 猜键名、0 禁用营销字样、24 页完整覆盖
-    #[test]
-    fn schema_enforces_real_rpc_contracts_zero_geek_wording_and_24_pages() {
-        assert_eq!(PAGES.len(), 24);
-        assert!(find_page_by_id("workflows").is_some());
-        let todo_page = find_page_by_id("todo").unwrap();
-        assert!(!todo_page.sub_fallback_zh.contains("SQLite"));
-        assert!(!todo_page.sub_fallback_en.contains("SQLite"));
-        assert!(!todo_page.sub_fallback_zh.contains("WAL"));
-
-        let allowed_rpcs: HashSet<&str> = [
-            "autoStart.set",
-            "general.updateSettings",
-            "capture.updateSettings",
-            "recording.updateSettings",
-            "ocr.updateSettings",
-            "translate.updateSettings",
-            "clipboard.updateSettings",
-            "gesture.updateSettings",
-            "hotcorner.updateSettings",
-            "textExpander.updateSettings",
-            "windowManager.updateSettings",
-            "keyboardRemapper.updateSettings",
-            "search.saveSettings",
-            "dialog.updateConfig",
-            "system.updateShellMenuConfig",
-            "picasaViewer.updateSettings",
-            "keycast.updateSettings",
-            "spotlight.updateSettings",
-            "remote.updateSettings",
-            "hotkey.rebind",
-        ]
-        .into_iter()
-        .collect();
-
-        let mut seen = HashSet::new();
-        for def in SETTINGS_SCHEMA {
-            assert!(seen.insert(def.id), "duplicate setting id: {}", def.id);
-            assert!(find_page_by_id(def.page_id).is_some(), "unknown page {}", def.page_id);
-            assert!(
-                !def.fallback_zh.contains("极客") && !def.desc_fallback_zh.contains("极客"),
-                "forbidden wording in {}",
-                def.id
-            );
-            if !matches!(def.kind, ControlKind::ActionRow | ControlKind::InfoBanner) {
-                assert!(
-                    allowed_rpcs.contains(def.rpc_method),
-                    "setting {} uses unregistered or raw RPC '{}'",
-                    def.id,
-                    def.rpc_method
-                );
-                assert_ne!(def.rpc_method, "config.set", "raw config.set forbidden in {}", def.id);
-            }
-            assert!(
-                serde_json::from_str::<Value>(def.default_json).is_ok(),
-                "invalid default_json in {}",
-                def.id
-            );
-            // 校验 window_manager 所有非热键/非动作项严格带 settings. 前缀
-            if def.domain == "window_manager" {
-                assert!(
-                    def.field_path.starts_with("settings."),
-                    "window_manager setting {} must use 'settings.' prefix, got '{}'",
-                    def.id,
-                    def.field_path
-                );
-            }
-            // 校验 FloatStepper 范围合法且真实区间与百分位区间不相交
-            if def.kind == ControlKind::FloatStepper {
-                assert!(def.min_val < def.max_val && def.step_val > 0, "invalid FloatStepper bounds in {}", def.id);
-                let dft_f = default_value(def).as_f64().expect("FloatStepper default must be float");
-                let min_f = float_stepper_from_hundredths(def.min_val);
-                let max_f = float_stepper_from_hundredths(def.max_val);
-                assert!(
-                    dft_f >= min_f - 1e-6 && dft_f <= max_f + 1e-6,
-                    "FloatStepper default {} out of range [{}, {}] in {}",
-                    dft_f,
-                    min_f,
-                    max_f,
-                    def.id
-                );
-            }
-            if let Some(dep) = def.depends_on {
-                assert!(
-                    !dep.hint_zh.is_empty() && !dep.hint_en.is_empty(),
-                    "setting {} dependency must provide both hint_zh and hint_en",
-                    def.id
-                );
-                if !dep.parent_id.is_empty() {
-                    assert!(
-                        find_setting_by_id(dep.parent_id).is_some(),
-                        "setting {} depends on unknown parent '{}'",
-                        def.id,
-                        dep.parent_id
-                    );
-                }
-            }
-        }
-        assert!(SETTINGS_SCHEMA.len() >= 180, "expected full 24-page calibrated schema coverage");
-    }
-
-    #[test]
-    fn dependency_engine_hides_unmet_children_promotes_active_clusters_and_reveals_modified_advanced() {
-        let i18n = SettingsI18n::from_tag("zh-CN");
-        let mut domains = HashMap::new();
-
-        // 1. 默认 mp4_h264 下 GIF 选项被 Hide 隐藏，且不计入 hidden_advanced_count
-        let rec_filter = QueryFilter {
-            page_id: "capture",
-            sub_tab: "recording",
-            search_query: "",
-            modified_only: false,
-            view_mode: SettingsViewMode::Standard,
-            page_advanced_expanded: false,
-        };
-        let out_mp4 = query_settings(&domains, &i18n, &rec_filter);
-        assert!(!out_mp4.primary_items.iter().any(|d| d.id == "rec-gif-loop"));
-
-        // 2. 切换为 gif 后 GIF 选项立刻自动直显，同时音频项进入 Disabled 状态
-        domains.insert("recording".into(), json!({ "format": "gif" }));
-        let out_gif = query_settings(&domains, &i18n, &rec_filter);
-        assert!(out_gif.primary_items.iter().any(|d| d.id == "rec-gif-loop"));
-        let sys_audio = find_setting_by_id("rec-sys-audio").unwrap();
-        assert!(matches!(evaluate_dependency(&domains, sys_audio), DependencyEval::Disabled(_)));
-
-        // 3. 简洁模式下，修改某个高阶项后自动浮现到 primary_items
-        domains.insert("general".into(), json!({ "logLevel": "debug" }));
-        let gen_simple = QueryFilter {
-            page_id: "general",
-            sub_tab: "",
-            search_query: "",
-            modified_only: false,
-            view_mode: SettingsViewMode::Simple,
-            page_advanced_expanded: false,
-        };
-        let out_gen = query_settings(&domains, &i18n, &gen_simple);
-        assert!(out_gen.primary_items.iter().any(|d| d.id == "gen-log-level"));
-
-        // 4. 企业水印策略锁定检测
-        domains.insert("capture".into(), json!({ "watermarkPolicyForced": true }));
-        assert!(is_setting_locked(&domains, find_setting_by_id("stu-wm-cap").unwrap()));
-        assert!(is_setting_locked(&domains, find_setting_by_id("stu-wm-text").unwrap()));
-    }
-
-    #[test]
-    fn forbidden_fictional_fields_are_removed() {
-        assert!(find_setting_by_id("gen-beta").is_none());
-        assert!(find_setting_by_id("stu-zpreset").is_none());
-        assert!(find_setting_by_id("rm-bypass-fs").is_none());
-        assert!(find_setting_by_id("rm-bypass-rem").is_none());
-        assert!(find_setting_by_id("hc-tl").is_none());
-        assert!(find_setting_by_id("hc-tr").is_none());
-        assert!(find_setting_by_id("hc-bl").is_none());
-        assert!(find_setting_by_id("hc-br").is_none());
-    }
-
-    #[test]
-    fn float_stepper_serializes_and_tracks_modified_accurately() {
-        let zoom_def = find_setting_by_id("spot-zoom-lvl").unwrap();
-        assert_eq!(zoom_def.kind, ControlKind::FloatStepper);
-
-        // 百分位整数 250 -> 2.5 浮点
-        let (m1, p1) = build_domain_update_rpc(zoom_def, json!(250)).unwrap();
-        assert_eq!(m1, "spotlight.updateSettings");
-        assert!((p1["zoomLevel"].as_f64().unwrap() - 2.5).abs() < 1e-6);
-
-        // 真实浮点 1.75 -> 1.75 浮点
-        let (_, p2) = build_domain_update_rpc(zoom_def, json!(1.75)).unwrap();
-        assert!((p2["zoomLevel"].as_f64().unwrap() - 1.75).abs() < 1e-6);
-
-        // 水印透明度：百分位 28 -> 0.28，真实浮点 0.16 -> 0.16
-        let wm_opa = find_setting_by_id("stu-wm-opa").unwrap();
-        assert_eq!(wm_opa.kind, ControlKind::FloatStepper);
-        let (_, p_opa) = build_domain_update_rpc(wm_opa, json!(28)).unwrap();
-        assert!((p_opa["watermarkOpacity"].as_f64().unwrap() - 0.28).abs() < 1e-6);
-
-        let mut domains = HashMap::new();
-        domains.insert("spotlight".to_string(), json!({ "zoomLevel": 2.0 }));
-        assert!(!is_modified(&domains, zoom_def));
-        domains.insert("spotlight".to_string(), json!({ "zoomLevel": 2.25 }));
-        assert!(is_modified(&domains, zoom_def));
-
-        let trail_w = find_setting_by_id("gst-trail-w").unwrap();
-        assert_eq!(trail_w.kind, ControlKind::FloatStepper);
-        let (_, p_tw) = build_domain_update_rpc(trail_w, json!(350)).unwrap();
-        assert!((p_tw["trailWidth"].as_f64().unwrap() - 3.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn choice_auto_serializes_integers_floats_and_strings_by_default_type() {
-        let wm_mode = find_setting_by_id("stu-wm-mode").unwrap();
-        let (m, p) = build_domain_update_rpc(wm_mode, json!("1")).unwrap();
-        assert_eq!(m, "capture.updateSettings");
-        assert_eq!(p, json!({ "watermarkMode": 1 }));
-
-        let stu_zmode = find_setting_by_id("stu-zmode").unwrap();
-        let (_, p) = build_domain_update_rpc(stu_zmode, json!("2")).unwrap();
-        assert_eq!(p, json!({ "studioZoomMode": 2 }));
-
-        let rec_cd = find_setting_by_id("rec-countdown").unwrap();
-        let (_, p) = build_domain_update_rpc(rec_cd, json!("5")).unwrap();
-        assert_eq!(p, json!({ "countdownSeconds": 5 }));
-
-        let gif_loop = find_setting_by_id("rec-gif-loop").unwrap();
-        let (_, p) = build_domain_update_rpc(gif_loop, json!("-1")).unwrap();
-        assert_eq!(p, json!({ "gifLoopCount": -1 }));
-
-        let log_days = find_setting_by_id("gen-log-days").unwrap();
-        let (_, p) = build_domain_update_rpc(log_days, json!("30")).unwrap();
-        assert_eq!(p, json!({ "logRetentionDays": 30 }));
-
-        let outline = find_setting_by_id("gst-trail-outline").unwrap();
-        let (_, p) = build_domain_update_rpc(outline, json!("2.5")).unwrap();
-        assert!((p["trailOutlineWidth"].as_f64().unwrap() - 2.5).abs() < 1e-6);
-
-        let picasa_zoom = find_setting_by_id("pic-zoom").unwrap();
-        let (_, p) = build_domain_update_rpc(picasa_zoom, json!("200")).unwrap();
-        assert_eq!(p, json!({ "defaultZoomMode": "200" }));
-    }
-
-    #[test]
-    fn rpc_builders_handle_hotkeys_autostart_window_manager_and_shell_menu_context() {
-        // 1. hotkey.rebind
-        let tr_sel = find_setting_by_id("tr-hk-quick").unwrap();
-        assert_eq!(tr_sel.hotkey_or_action, "Translate Selection");
-        let (m, p) = build_domain_update_rpc(tr_sel, json!("Alt+X")).unwrap();
-        assert_eq!(m, "hotkey.rebind");
-        assert_eq!(p, json!({ "name": "Translate Selection", "hotkey": "Alt+X" }));
-
-        let ws_hk = find_setting_by_id("wm-hk-ws-hub").unwrap();
-        assert_eq!(ws_hk.hotkey_or_action, "WindowKit: Open Workspace Hub");
-        let (m, p) = build_domain_update_rpc(ws_hk, json!("Alt+W")).unwrap();
-        assert_eq!(m, "hotkey.rebind");
-        assert_eq!(p, json!({ "name": "WindowKit: Open Workspace Hub", "hotkey": "Alt+W" }));
-
-        // 2. autoStart.set
-        let auto_start = find_setting_by_id("gen-autostart").unwrap();
-        let (m, p) = build_domain_update_rpc(auto_start, json!(true)).unwrap();
-        assert_eq!(m, "autoStart.set");
-        assert_eq!(p, json!({ "enabled": true }));
-
-        // 3. windowManager.updateSettings 嵌套 {"settings": {...}}
-        let snap_en = find_setting_by_id("wm-snap-en").unwrap();
-        let (m, p) = build_domain_update_rpc(snap_en, json!(true)).unwrap();
-        assert_eq!(m, "windowManager.updateSettings");
-        assert_eq!(p, json!({ "settings": { "features": { "snapZones": true } } }));
-
-        let ws_unrel = find_setting_by_id("wm-ws-unrel").unwrap();
-        let (m, p) = build_domain_update_rpc(ws_unrel, json!("minimize")).unwrap();
-        assert_eq!(m, "windowManager.updateSettings");
-        assert_eq!(p, json!({ "settings": { "workspaces": { "unrelatedAction": "minimize" } } }));
-
-        // 4. system.updateShellMenuConfig 上下文整包合并防覆写
-        let mut domains = HashMap::new();
-        domains.insert("file_locksmith".to_string(), json!({ "enabled": true, "shiftOnly": true }));
-        let fl_shift = find_setting_by_id("fl-shift").unwrap();
-        let (m, p) = build_domain_update_rpc_with_context(&domains, fl_shift, json!(false)).unwrap();
-        assert_eq!(m, "system.updateShellMenuConfig");
-        assert_eq!(p, json!({ "enabled": true, "shiftOnly": false }));
-
-        domains.insert("file_locksmith".to_string(), json!({ "enabled": false, "shiftOnly": false }));
-        let fl_en = find_setting_by_id("fl-ctx-en").unwrap();
-        let (m, p) = build_domain_update_rpc_with_context(&domains, fl_en, json!(true)).unwrap();
-        assert_eq!(m, "system.updateShellMenuConfig");
-        assert_eq!(p, json!({ "enabled": true, "shiftOnly": false }));
-    }
-
-    #[test]
-    fn calibrated_domain_contracts_match_cpp_backend() {
-        // Translate 语言代码对齐 zh-Hans / zh-Hant
-        let tr_target = find_setting_by_id("tr-target").unwrap();
-        assert_eq!(default_value(tr_target), json!("zh-Hans"));
-        assert!(tr_target.choices.iter().any(|c| c.value == "zh-Hans"));
-        assert!(tr_target.choices.iter().any(|c| c.value == "zh-Hant"));
-        assert!(!tr_target.choices.iter().any(|c| c.value == "zh-CN"));
-
-        // Clipboard 热键名与上限范围
-        assert_eq!(find_setting_by_id("clip-hk-qrec").unwrap().hotkey_or_action, "Toggle Paste Queue Recording");
-        assert_eq!(find_setting_by_id("clip-hk-qfill").unwrap().hotkey_or_action, "Paste Queue Auto-Fill Tab");
-        let clip_max = find_setting_by_id("clip-max-items").unwrap();
-        assert_eq!((clip_max.min_val, clip_max.max_val), (20, 5000));
-
-        // Search memoryMode / folder hotkey / maxResults
-        let srch_mem = find_setting_by_id("srch-mem-mode").unwrap();
-        assert_eq!(default_value(srch_mem), json!("idle_trim"));
-        let mem_vals: Vec<&str> = srch_mem.choices.iter().map(|c| c.value).collect();
-        assert_eq!(mem_vals, vec!["full_resident", "idle_trim", "idle_stop"]);
-        assert_eq!(find_setting_by_id("srch-hk-folder").unwrap().hotkey_or_action, "Search In Current Folder");
-        assert_eq!(default_value(find_setting_by_id("srch-max").unwrap()), json!(0));
-
-        // Dialog ribbonPosition 4 方位
-        let dlg_pos = find_setting_by_id("dlg-rib-pos").unwrap();
-        assert_eq!(default_value(dlg_pos), json!("top-right"));
-        let pos_vals: Vec<&str> = dlg_pos.choices.iter().map(|c| c.value).collect();
-        assert_eq!(pos_vals, vec!["top-right", "top-center", "bottom-right", "bottom-center"]);
-
-        // Picasa 8 档缩放 + 2 档窗口模式 + domain="picasa"
-        let pic_zoom = find_setting_by_id("pic-zoom").unwrap();
-        assert_eq!(pic_zoom.domain, "picasa");
-        assert_eq!(default_value(pic_zoom), json!("auto_dpi"));
-        assert_eq!(pic_zoom.choices.len(), 8);
-        let pic_win = find_setting_by_id("pic-win").unwrap();
-        assert_eq!(pic_win.domain, "picasa");
-        assert_eq!(default_value(pic_win), json!("overlay"));
-
-        // Keycast 范围与默认值
-        let kc_font = find_setting_by_id("kc-fontsize").unwrap();
-        assert_eq!((kc_font.min_val, kc_font.max_val), (12, 64));
-        assert_eq!(default_value(kc_font), json!(36));
-        assert_eq!(default_value(find_setting_by_id("kc-duration").unwrap()), json!(2500));
-        assert_eq!(default_value(find_setting_by_id("kc-opacity").unwrap()), json!(80));
-        assert_eq!(default_value(find_setting_by_id("kc-fn").unwrap()), json!(false));
-
-        // Spotlight 已去重（模式/波纹/轨迹由可视化工作台呈现），保留热键与域级联动校验
-        assert!(find_setting_by_id("spot-mode").is_none());
-        assert!(find_setting_by_id("spot-ripple-style").is_none());
-        assert!(find_setting_by_id("spot-trail-style").is_none());
-        assert_eq!(find_setting_by_id("spot-hk-trigger").unwrap().hotkey_or_action, "Toggle Spotlight");
-        assert!(find_setting_by_id("rm-caps-en").is_none());
-        assert!(find_setting_by_id("tr-free-primary").is_none());
-        assert!(find_setting_by_id("rec-act-start").is_none());
-        assert_eq!(find_setting_by_id("srch-mem-mode").unwrap().tab_id, "service");
-        assert_eq!(find_setting_by_id("todo-hk-open").unwrap().hotkey_or_action, "Open To Do");
-
-        // General 语言 17 项 (auto + 16 语种) & 托盘 8 功能
-        assert_eq!(find_setting_by_id("gen-language").unwrap().choices.len(), 17);
-        assert_eq!(find_setting_by_id("gen-tray-feature").unwrap().choices.len(), 8);
-
-        // #247 贴图阴影开关 + #230 重启保留截图历史 + #246 剪贴板去重与粘贴置顶 + OCR Shift 静默复制提示
-        let pin_shadow = find_setting_by_id("cap-pin-shadow").expect("cap-pin-shadow must exist");
-        assert_eq!(pin_shadow.domain, "capture");
-        assert_eq!(pin_shadow.field_path, "pinShowShadow");
-        assert_eq!(pin_shadow.rpc_method, "capture.updateSettings");
-        assert_eq!(default_value(pin_shadow), json!(true));
-        let (m, p) = build_domain_update_rpc(pin_shadow, json!(false)).unwrap();
-        assert_eq!((m.as_str(), p), ("capture.updateSettings", json!({ "pinShowShadow": false })));
-
-        let persist_hist = find_setting_by_id("cap-persist-history").expect("cap-persist-history must exist");
-        assert_eq!(persist_hist.domain, "capture");
-        assert_eq!(persist_hist.field_path, "persistHistory");
-        assert_eq!(persist_hist.rpc_method, "capture.updateSettings");
-        assert_eq!(default_value(persist_hist), json!(true));
-
-        let clip_dedup = find_setting_by_id("clip-dedup").expect("clip-dedup must exist");
-        assert_eq!(clip_dedup.domain, "clipboard");
-        assert_eq!(clip_dedup.field_path, "dedupEnabled");
-        assert_eq!(clip_dedup.rpc_method, "clipboard.updateSettings");
-        assert_eq!(default_value(clip_dedup), json!(true));
-
-        let clip_promote = find_setting_by_id("clip-promote-paste").expect("clip-promote-paste must exist");
-        assert_eq!(clip_promote.domain, "clipboard");
-        assert_eq!(clip_promote.field_path, "promoteOnPaste");
-        assert_eq!(clip_promote.rpc_method, "clipboard.updateSettings");
-        assert_eq!(default_value(clip_promote), json!(false));
-
-        let ocr_pres = find_setting_by_id("ocr-pres").expect("ocr-pres must exist");
-        assert!(ocr_pres.desc_fallback_zh.contains("Shift"));
-    }
-
-    #[test]
-    fn view_mode_filters_detail_levels_without_touching_plugins() {
-        let domains = HashMap::new();
-        let i18n = SettingsI18n::from_tag("zh");
-        let simple = query_settings(
-            &domains,
-            &i18n,
-            &QueryFilter {
-                page_id: "general",
-                sub_tab: "",
-                search_query: "",
-                modified_only: false,
-                view_mode: SettingsViewMode::Simple,
-                page_advanced_expanded: false,
-            },
-        );
-        let standard = query_settings(
-            &domains,
-            &i18n,
-            &QueryFilter {
-                page_id: "general",
-                sub_tab: "",
-                search_query: "",
-                modified_only: false,
-                view_mode: SettingsViewMode::Standard,
-                page_advanced_expanded: false,
-            },
-        );
-        let advanced = query_settings(
-            &domains,
-            &i18n,
-            &QueryFilter {
-                page_id: "general",
-                sub_tab: "",
-                search_query: "",
-                modified_only: false,
-                view_mode: SettingsViewMode::Advanced,
-                page_advanced_expanded: false,
-            },
-        );
-        assert!(simple.primary_items.len() < standard.primary_items.len());
-        assert!(standard.primary_items.len() < advanced.primary_items.len());
-        assert_eq!(advanced.hidden_advanced_count, 0);
-        assert!(simple.hidden_advanced_count > 0);
-    }
-
-    #[test]
-    fn sidebar_hides_disabled_core_modules_strictly() {
-        let mut active = HashSet::new();
-        active.insert("capture".to_string());
-        let todo_page = find_page_by_id("todo").unwrap();
-        assert_eq!(todo_page.category, PageCategory::CoreTools);
-        assert_eq!(todo_page.requires_plugin, Some("todo"));
-
-        assert!(is_page_visible_in_sidebar(find_page_by_id("general").unwrap(), &active));
-        assert!(is_page_visible_in_sidebar(find_page_by_id("workflows").unwrap(), &active));
-        assert!(is_page_visible_in_sidebar(find_page_by_id("capture").unwrap(), &active));
-        assert!(!is_page_visible_in_sidebar(todo_page, &active));
-        assert!(!is_page_visible_in_sidebar(find_page_by_id("gesture").unwrap(), &active));
-        assert!(!is_page_visible_in_sidebar(find_page_by_id("spotlight").unwrap(), &active));
-
-        active.insert("todo".to_string());
-        assert!(is_page_visible_in_sidebar(todo_page, &active));
-    }
-
-    #[test]
-    fn is_modified_compares_numbers_and_booleans_accurately() {
-        let mut domains = HashMap::new();
-        let def_int = find_setting_by_id("clip-max-items").unwrap();
-        assert!(!is_modified(&domains, def_int));
-        domains.insert("clipboard".to_string(), json!({ "maxItems": 5000 }));
-        assert!(!is_modified(&domains, def_int));
-        domains.insert("clipboard".to_string(), json!({ "maxItems": 1000 }));
-        assert!(is_modified(&domains, def_int));
-        assert_eq!(count_modified_settings(&domains), 1);
-    }
-
-    #[test]
-    fn region_history_cycle_key_choices_match_cpp_capture_whitelist() {
-        let def = find_setting_by_id("cap-reg-key").expect("cap-reg-key must exist");
-        let vals: Vec<&str> = def.choices.iter().map(|c| c.value).collect();
-        assert_eq!(vals, vec!["R", "`", "F2", "F4", ""]);
-    }
-}
+#[path = "schema_tests.rs"]
+mod tests;

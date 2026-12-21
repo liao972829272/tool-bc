@@ -18,11 +18,13 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::ops::Range;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering as AtomicOrdering;
-use std::time::{Duration, Instant};
+
+pub use super::viewport_store::{
+    ViewportPageInsertOutcome, VirtualViewportStore, VIEWPORT_PAGE_SIZE,
+};
 
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::v_flex;
@@ -49,15 +51,6 @@ use super::{
     format_relative_dir_in_scope, format_thousands_u64, render_highlighted_text,
     render_snippet_highlighted_text, visual_for_category, SearchAppView, SearchHit,
 };
-
-/// 服务端虚拟视口每页行数（单页 <= 128 行，< 1~3 ms 管道传输）
-pub const VIEWPORT_PAGE_SIZE: usize = 128;
-/// 前端 LRU 页缓存上限（24 页 × 128 行 = 3,072 行，恒定 < 2 MB RAM，适配任意文件规模无上限）
-pub const VIEWPORT_MAX_CACHED_PAGES: usize = 24;
-/// 单页在途请求超时保护（超时自动回收允许重拉，杜绝单次丢包导致永久空白骨架）
-pub const VIEWPORT_PAGE_INFLIGHT_TIMEOUT: Duration = Duration::from_secs(4);
-/// 会话失效自动重开冷却时间（防止死循环风暴，同时在取消/失败后可自愈重试）
-pub const VIEWPORT_STALE_REOPEN_COOLDOWN: Duration = Duration::from_millis(1200);
 
 /// 表头固定高度（轻盈通透，对标 Everything / Windows 11 资源管理器）
 pub const TABLE_HEADER_HEIGHT: f32 = 32.0;
@@ -104,265 +97,6 @@ pub(super) fn is_primary_mouse_button_physically_down() -> bool {
 const COLUMNS_CONFIG_SCHEMA_VERSION: u32 = 3;
 const COLUMNS_CONFIG_FILE_NAME: &str = "search_columns.json";
 const COLUMN_REORDER_DRAG_THRESHOLD_PX: f32 = 5.0;
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 全规模自适应前端虚拟分页缓存（0 硬编码行数上限，恒定 O(1) 内存 + 尾页自动防骨架）
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Default)]
-pub struct VirtualViewportStore {
-    pub active: bool,
-    pub session_id: u64,
-    pub session_mode: String,
-    pub service_total: usize,
-    pub pinned_prefix: Vec<SearchHit>,
-    pub pages: HashMap<usize, Vec<SearchHit>>,
-    page_lru: VecDeque<usize>,
-    pub pages_in_flight: HashMap<usize, Instant>,
-    pub stale_reopen_at: Option<Instant>,
-}
-
-/// 插入分页结果后的健康状态反馈
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewportPageInsertOutcome {
-    /// 正常写入分页缓存
-    Cached,
-    /// 非尾页却收到空切片（通常说明服务端会话异常或索引被清空），需触发会话自愈重开
-    UnexpectedEmptyNonTail,
-}
-
-impl VirtualViewportStore {
-    pub fn reset(&mut self) {
-        self.active = false;
-        self.session_id = 0;
-        self.session_mode.clear();
-        self.service_total = 0;
-        self.pinned_prefix.clear();
-        self.pinned_prefix.shrink_to_fit();
-        self.pages.clear();
-        self.pages.shrink_to_fit();
-        self.page_lru.clear();
-        self.page_lru.shrink_to_fit();
-        self.pages_in_flight.clear();
-        self.stale_reopen_at = None;
-    }
-
-    pub fn install_open(
-        &mut self,
-        session_id: u64,
-        session_mode: String,
-        total_matched: usize,
-        pinned: Vec<SearchHit>,
-        first_page: Vec<SearchHit>,
-    ) {
-        self.active = true;
-        self.session_id = session_id;
-        self.session_mode = session_mode;
-        // 离线分类（app:/b:/cmd:，session_id == 0）全量一次性返回在 first_page（最多 200 条），
-        // 必须按 VIEWPORT_PAGE_SIZE 拆成多个物理页写入，彻底根治第 129 条之后全部空白骨架的缺陷！
-        self.service_total = if session_id == 0 {
-            first_page.len()
-        } else {
-            total_matched.max(first_page.len())
-        };
-        self.pinned_prefix = pinned;
-        self.pages.clear();
-        self.page_lru.clear();
-        self.pages_in_flight.clear();
-        self.stale_reopen_at = None;
-        if !first_page.is_empty() {
-            if first_page.len() <= VIEWPORT_PAGE_SIZE {
-                let _ = self.insert_page(0, first_page);
-            } else {
-                let mut iter = first_page.into_iter();
-                let mut page_idx = 0usize;
-                loop {
-                    let chunk: Vec<SearchHit> = iter.by_ref().take(VIEWPORT_PAGE_SIZE).collect();
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    self.pages.insert(page_idx, chunk);
-                    self.page_lru.push_back(page_idx);
-                    page_idx += 1;
-                }
-            }
-        }
-    }
-
-    #[inline]
-    pub fn total_len(&self) -> usize {
-        self.pinned_prefix.len().saturating_add(self.service_total)
-    }
-
-    pub fn get(&self, row_idx: usize) -> Option<&SearchHit> {
-        let p_len = self.pinned_prefix.len();
-        if row_idx < p_len {
-            return self.pinned_prefix.get(row_idx);
-        }
-        let svc_idx = row_idx - p_len;
-        if svc_idx >= self.service_total {
-            return None;
-        }
-        let page_idx = svc_idx / VIEWPORT_PAGE_SIZE;
-        let in_page = svc_idx % VIEWPORT_PAGE_SIZE;
-        self.pages.get(&page_idx)?.get(in_page)
-    }
-
-    /// 清理超时滞留的在途页，防止任何单次丢包/RPC 中断导致该页永久卡在空白骨架状态
-    pub fn prune_expired_in_flight(&mut self, now: Instant) {
-        self.pages_in_flight
-            .retain(|_, started| now.saturating_duration_since(*started) < VIEWPORT_PAGE_INFLIGHT_TIMEOUT);
-    }
-
-    /// 检查是否允许触发一次会话失效自愈重开（带 1.2s 冷却期，永不永久锁死）
-    pub fn try_claim_stale_reopen(&mut self, now: Instant) -> bool {
-        if let Some(prev) = self.stale_reopen_at {
-            if now.saturating_duration_since(prev) < VIEWPORT_STALE_REOPEN_COOLDOWN {
-                return false;
-            }
-        }
-        self.stale_reopen_at = Some(now);
-        true
-    }
-
-    pub fn insert_page(
-        &mut self,
-        page_idx: usize,
-        items: Vec<SearchHit>,
-    ) -> ViewportPageInsertOutcome {
-        self.pages_in_flight.remove(&page_idx);
-        let page_start = page_idx.saturating_mul(VIEWPORT_PAGE_SIZE);
-        let is_tail_page = page_start.saturating_add(VIEWPORT_PAGE_SIZE) >= self.service_total;
-        let expected_len = self
-            .service_total
-            .saturating_sub(page_start)
-            .min(VIEWPORT_PAGE_SIZE);
-
-        // 严禁将空切片写入非尾页缓存，否则 missing_pages_for_range 会误认为该页已就绪而永久展示空白骨架！
-        if items.is_empty() && !is_tail_page && page_start < self.service_total {
-            self.pages.remove(&page_idx);
-            self.page_lru.retain(|&p| p != page_idx);
-            return ViewportPageInsertOutcome::UnexpectedEmptyNonTail;
-        }
-
-        if is_tail_page && items.len() < expected_len {
-            let tightened = page_start.saturating_add(items.len());
-            self.tighten_service_total(tightened);
-        }
-        if page_start < self.service_total && !items.is_empty() {
-            self.pages.insert(page_idx, items);
-            if let Some(pos) = self.page_lru.iter().position(|&p| p == page_idx) {
-                self.page_lru.remove(pos);
-            }
-            self.page_lru.push_back(page_idx);
-            // 离线模式（session_id == 0）数据不可重拉，绝不淘汰；在线模式保留 24 页热缓存
-            if self.session_id != 0 {
-                while self.page_lru.len() > VIEWPORT_MAX_CACHED_PAGES {
-                    if let Some(evict) = self.page_lru.pop_front() {
-                        if evict != page_idx {
-                            self.pages.remove(&evict);
-                        }
-                    }
-                }
-            }
-        }
-        ViewportPageInsertOutcome::Cached
-    }
-
-    /// 服务端真实 EOF 回缩或末页不足时立即收紧 `service_total` 并剔除越界页，彻底杜绝尾部永久骨架行
-    pub fn tighten_service_total(&mut self, next_total: usize) {
-        self.service_total = next_total;
-        if next_total == 0 {
-            self.pages.clear();
-            self.page_lru.clear();
-            self.pages_in_flight.clear();
-            return;
-        }
-        let max_valid_page = (next_total - 1) / VIEWPORT_PAGE_SIZE;
-        self.pages.retain(|&p, _| p <= max_valid_page);
-        self.page_lru.retain(|&p| p <= max_valid_page);
-        self.pages_in_flight.retain(|&p, _| p <= max_valid_page);
-    }
-
-    /// 返回缺失页列表：严格按「当前可视页优先，再预取后 1 页与前 1 页」排序，确保滚动所见即刻渲染
-    pub fn missing_pages_for_range(&self, row_range: Range<usize>) -> Vec<usize> {
-        if !self.active || self.session_id == 0 || self.service_total == 0 {
-            return Vec::new();
-        }
-        let p_len = self.pinned_prefix.len();
-        if row_range.end <= p_len {
-            return Vec::new();
-        }
-        let svc_start = row_range.start.saturating_sub(p_len);
-        let svc_end = row_range
-            .end
-            .saturating_sub(p_len)
-            .min(self.service_total);
-        if svc_start >= svc_end {
-            return Vec::new();
-        }
-        let max_page = (self.service_total - 1) / VIEWPORT_PAGE_SIZE;
-        let vis_first_p = (svc_start / VIEWPORT_PAGE_SIZE).min(max_page);
-        let vis_last_p = ((svc_end - 1) / VIEWPORT_PAGE_SIZE).min(max_page);
-
-        let mut candidates = Vec::with_capacity((vis_last_p - vis_first_p) + 3);
-        for p in vis_first_p..=vis_last_p {
-            candidates.push(p);
-        }
-        if vis_last_p < max_page {
-            candidates.push(vis_last_p + 1);
-        }
-        if vis_first_p > 0 {
-            candidates.push(vis_first_p - 1);
-        }
-
-        let mut missing = Vec::with_capacity(candidates.len());
-        for p in candidates {
-            if !self.pages.contains_key(&p) && !self.pages_in_flight.contains_key(&p) {
-                missing.push(p);
-            }
-        }
-        missing
-    }
-
-    pub fn update_path_in_cache(&mut self, target_path: &str, mut f: impl FnMut(&mut SearchHit)) {
-        for h in &mut self.pinned_prefix {
-            if h.path == target_path {
-                f(h);
-            }
-        }
-        for page in self.pages.values_mut() {
-            for h in page.iter_mut() {
-                if h.path == target_path {
-                    f(h);
-                }
-            }
-        }
-    }
-
-    pub fn collect_sample_hits(&self, max_items: usize) -> Vec<SearchHit> {
-        let mut out = Vec::with_capacity(max_items.min(256));
-        for h in &self.pinned_prefix {
-            if out.len() >= max_items {
-                return out;
-            }
-            out.push(h.clone());
-        }
-        let mut page_keys: Vec<usize> = self.pages.keys().copied().collect();
-        page_keys.sort_unstable();
-        for pk in page_keys {
-            if let Some(items) = self.pages.get(&pk) {
-                for h in items {
-                    if out.len() >= max_items {
-                        return out;
-                    }
-                    out.push(h.clone());
-                }
-            }
-        }
-        out
-    }
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 高精度 f64 纵滚（等高千万行 + 变高全文摘要双模）与显式横滚状态机
@@ -1429,7 +1163,10 @@ pub fn estimate_autofit_col_width(
         let cell_w = match col {
             TableColId::Builtin(SearchColumn::Name) => {
                 let mut w = 22.0 + 9.0 + estimate_text_width_px(&hit.name, 13.5, false) + 24.0;
-                if matches!(hit.result_type.as_str(), "app" | "command" | "bookmark") {
+                if matches!(
+                    hit.result_type.as_str(),
+                    "app" | "command" | "bookmark" | "shortcut"
+                ) {
                     w += 54.0;
                 }
                 w
@@ -1467,7 +1204,10 @@ pub fn format_bytes_compact(bytes: u64) -> String {
 }
 
 pub fn format_table_size(hit: &SearchHit) -> String {
-    if hit.is_dir || hit.result_type != "file" {
+    if hit.is_dir
+        || (hit.result_type != "file" && hit.result_type != "shortcut")
+        || (hit.result_type == "shortcut" && hit.size_bytes == 0)
+    {
         return String::new();
     }
     format_bytes_compact(hit.size_bytes)
@@ -1558,6 +1298,7 @@ pub fn resolve_any_column_text(
 pub fn format_table_type(hit: &SearchHit) -> String {
     match hit.result_type.as_str() {
         "app" => return i18n::t_str("search.badgeApp"),
+        "shortcut" => return i18n::tr_zh_str("快捷方式"),
         "bookmark" => return i18n::t_str("search.catBookmarks"),
         "command" => {
             return if hit.is_system_setting {
@@ -1594,7 +1335,8 @@ pub fn format_table_type(hit: &SearchHit) -> String {
         "zip" | "7z" | "rar" | "tar" | "gz" | "zst" | "iso" | "bz2" | "xz" => {
             i18n::t_str("search.catArchives")
         }
-        "exe" | "msi" | "lnk" | "appref-ms" => i18n::t_str("search.badgeApp"),
+        "lnk" | "url" | "appref-ms" | "desklink" => i18n::tr_zh_str("快捷方式"),
+        "exe" | "msi" => i18n::t_str("search.badgeApp"),
         "rs" | "cpp" | "cc" | "cxx" | "c" | "h" | "hpp" | "cs" | "ts" | "tsx" | "js" | "jsx"
         | "py" | "go" | "java" | "kt" | "vue" | "svelte" | "lua" | "rb" | "php" | "swift"
         | "dart" | "json" | "toml" | "yaml" | "yml" | "xml" | "sql" | "ps1" | "sh" | "bat"
@@ -1663,8 +1405,10 @@ pub fn sort_hits_by_field(
                 .to_lowercase()
                 .cmp(&b.parent_dir.to_lowercase()),
             "size" => {
-                let a_unsized = a.is_dir || a.result_type != "file";
-                let b_unsized = b.is_dir || b.result_type != "file";
+                let a_unsized = a.is_dir
+                    || (a.result_type != "file" && !(a.result_type == "shortcut" && a.size_bytes > 0));
+                let b_unsized = b.is_dir
+                    || (b.result_type != "file" && !(b.result_type == "shortcut" && b.size_bytes > 0));
                 if a_unsized && b_unsized {
                     Ordering::Equal
                 } else if a_unsized {
@@ -2171,7 +1915,7 @@ impl SearchAppView {
                         .min_w_0()
                         .truncate()
                         .text_start_dir()
-                        .text_size(px(crate::typography::TYPE_CAPTION))
+                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.text_primary)
                         .child(d.col.label_zh()),
@@ -2510,7 +2254,8 @@ impl SearchAppView {
         pal: GpuiPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let selected = self.selected_idx == Some(idx);
+        let editing = self.inline_rename.as_ref().is_some_and(|edit| edit.row == idx && edit.hit.path == hit.path);
+        let selected = self.selection.contains(idx, hit) || self.selected_idx == Some(idx);
         let is_even = !selected && (idx % 2 == 1);
         let has_snippets = show_snippets_block && !hit.snippets.is_empty();
         let rtl = is_rtl();
@@ -2558,6 +2303,24 @@ impl SearchAppView {
                         hsla(42.0 / 360.0, 0.96, 0.64, 1.0)
                     } else {
                         hsla(32.0 / 360.0, 0.92, 0.36, 1.0)
+                    }),
+                )),
+                "shortcut" => Some((
+                    i18n::tr_zh_str("快捷方式"),
+                    crate::theme_bridge::calibrate_srgb_hsla(if pal.dark {
+                        hsla(172.0 / 360.0, 0.66, 0.42, 0.18)
+                    } else {
+                        hsla(172.0 / 360.0, 0.70, 0.38, 0.12)
+                    }),
+                    crate::theme_bridge::calibrate_srgb_hsla(if pal.dark {
+                        hsla(172.0 / 360.0, 0.66, 0.50, 0.34)
+                    } else {
+                        hsla(172.0 / 360.0, 0.70, 0.36, 0.28)
+                    }),
+                    crate::theme_bridge::calibrate_srgb_hsla(if pal.dark {
+                        hsla(170.0 / 360.0, 0.75, 0.64, 1.0)
+                    } else {
+                        hsla(174.0 / 360.0, 0.84, 0.26, 1.0)
                     }),
                 )),
                 "bookmark" => Some((
@@ -2618,16 +2381,33 @@ impl SearchAppView {
                 let cell_inner_w = (col_w - 18.0).max(16.0);
                 match col {
                     TableColId::Builtin(SearchColumn::Name) => {
-                        let badge = badge_info.clone();
-                        let reserved_badge_w = if badge.is_some() { 48.0 } else { 0.0 }
-                            + if !run_count_col_visible && hit.run_count > 0 { 36.0 } else { 0.0 };
+                        let badge = if hit.pinned_keyword_match {
+                            Some((
+                                hit.matched_keyword
+                                    .as_deref()
+                                    .map(|kw| i18n::tr_zh_fmt_str("关键词: {{kw}}", &[("kw", kw)]))
+                                    .unwrap_or_else(|| i18n::tr_zh_str("关键词直达")),
+                                pal.accent_soft,
+                                pal.accent,
+                                pal.accent_text,
+                            ))
+                        } else {
+                            badge_info.clone()
+                        };
+                        let reserved_badge_w = if hit.pinned_keyword_match {
+                            88.0
+                        } else if badge.is_some() {
+                            48.0
+                        } else {
+                            0.0
+                        } + if !run_count_col_visible && hit.run_count > 0 { 36.0 } else { 0.0 };
                         let name_avail_w =
                             (col_w - 21.0 - icon_box_px - 9.0 - reserved_badge_w).max(24.0);
                         let name_inner = div()
                             .w_full()
                             .min_w_0()
                             .text_start_dir()
-                            .text_size(px(name_font_px))
+                            .text_size(crate::typography::fpx(name_font_px))
                             .font_weight(if selected {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -2646,13 +2426,30 @@ impl SearchAppView {
                             .gap(px(9.0))
                             .items_center()
                             .child(self.render_hit_icon(hit, icon_box_px, icon_svg_px, pal))
-                            .child(wrap_truncated_cell_tooltip(
-                                SharedString::from(format!("sc-{idx}-name")),
-                                hit.name.clone(),
-                                name_avail_w,
-                                name_font_px,
-                                name_inner,
-                            ))
+                            .child(if editing {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px((base_row_h - 4.0).max(20.0)))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(pal.accent)
+                                    .bg(pal.surface_bg)
+                                    .cursor_text()
+                                    .overflow_hidden()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                                    .child(super::Input::new(&self.rename_input).appearance(false))
+                                    .into_any_element()
+                            } else {
+                                wrap_truncated_cell_tooltip(
+                                    SharedString::from(format!("sc-{idx}-name")),
+                                    hit.name.clone(),
+                                    name_avail_w,
+                                    name_font_px,
+                                    name_inner,
+                                ).into_any_element()
+                            })
                             .when_some(badge, |r, (tag, bbg, bbd, bfg)| {
                                 r.child(
                                     div()
@@ -2663,7 +2460,7 @@ impl SearchAppView {
                                         .bg(bbg)
                                         .border_1()
                                         .border_color(bbd)
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(bfg)
                                         .child(tag),
@@ -2676,7 +2473,7 @@ impl SearchAppView {
                                         .px(px(5.0))
                                         .rounded(px(4.0))
                                         .bg(pal.accent_soft)
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.accent_text)
                                         .child(ltr_isolate(&format!("×{}", hit.run_count))),
@@ -2716,7 +2513,7 @@ impl SearchAppView {
                             .w_full()
                             .min_w_0()
                             .text_start_dir()
-                            .text_size(px(crate::typography::TYPE_BODY))
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if empty_dir {
                                 dash_color
@@ -2796,7 +2593,7 @@ impl SearchAppView {
                                     .rounded(px(99.0))
                                     .bg(pal.accent_soft)
                                     .font_family(mono_font.clone())
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.accent_text)
                                     .child(ltr_isolate(&count_txt))
@@ -2804,7 +2601,7 @@ impl SearchAppView {
                             } else {
                                 div()
                                     .font_family(mono_font.clone())
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(dash_color)
                                     .child("—")
@@ -3014,7 +2811,7 @@ impl SearchAppView {
                                     .min_w_0()
                                     .text_start_dir()
                                     .font_family(mono_font.clone())
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.text_primary)
                                     .truncate()
@@ -3030,7 +2827,7 @@ impl SearchAppView {
                                         .rounded(px(4.0))
                                         .bg(pal.accent_soft)
                                         .font_family(mono_font.clone())
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.accent_text)
                                         .child(ltr_isolate(&format!("L{}", snip.line_number))),
@@ -3046,7 +2843,7 @@ impl SearchAppView {
                                     r.child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .text_color(pal.text_muted)
                                             .child(ltr_isolate(&format!("+{extra_cnt}"))),
                                     )
@@ -3131,7 +2928,7 @@ impl SearchAppView {
                                     .rounded(px(4.0))
                                     .bg(pal.accent_soft)
                                     .font_family(mono_font.clone())
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.accent_text)
                                     .cursor_pointer()
@@ -3157,7 +2954,7 @@ impl SearchAppView {
                                     .min_w_0()
                                     .text_start_dir()
                                     .font_family(mono_font.clone())
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.text_primary)
                                     .truncate()
@@ -3195,11 +2992,12 @@ impl SearchAppView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            this.selected_idx = Some(idx);
+                            window.focus(&this.results_focus, cx);
+                            this.select_file_row(idx, ev.modifiers.control, ev.modifiers.shift);
                             this.context_menu = None;
                             this.column_menu = None;
                             this.cat_context_menu = None;
-                            if ev.click_count >= 2 {
+                            if ev.click_count >= 2 && !ev.modifiers.control && !ev.modifiers.shift {
                                 if let Some(h) = this.hit_cloned(idx) {
                                     this.open_hit(h, false, window, cx);
                                 }
@@ -3210,6 +3008,9 @@ impl SearchAppView {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            if !this.hit_at(idx).is_some_and(|hit| this.selection.contains(idx, hit)) {
+                                this.selection = super::batch::Selection::default();
+                            }
                             this.selected_idx = Some(idx);
                             this.column_menu = None;
                             this.cat_context_menu = None;
@@ -3285,6 +3086,13 @@ impl SearchAppView {
             self.hscroll_px = 0.0;
         } else {
             self.hscroll_px = self.hscroll_px.clamp(0.0, max_hscroll);
+        }
+        if self.inline_rename.is_some() {
+            let name_start: f32 = layout.columns.iter()
+                .take_while(|(col, _)| !col.is_required())
+                .map(|(_, width)| *width)
+                .sum();
+            self.hscroll_px = name_start.min(max_hscroll);
         }
         let cur_hscroll = self.hscroll_px;
         let show_hscroll_bar = max_hscroll > 1.5;
@@ -3403,7 +3211,7 @@ impl SearchAppView {
                                             .truncate()
                                             .when(col.align_right(), |d| d.text_end_dir())
                                             .when(!col.align_right(), |d| d.text_start_dir())
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(if is_sorted {
                                                 pal.accent_text
@@ -3638,6 +3446,11 @@ impl SearchAppView {
             )
         };
 
+        if self.inline_rename.as_ref().is_some_and(|edit| !vis_range.contains(&edit.row) && !edit.saving) {
+            self.inline_rename = None;
+            self.restore_query_focus = true;
+            cx.notify();
+        }
         self.ensure_viewport_pages_loaded(vis_range.clone(), cx);
         // 高速拖拽滚动条期间跳过过路行的原生 Shell 图标与扩展属性 IPC 预取，稳住 120fps 0 卡顿，松手即补全！
         if self.vscroll_drag.is_none() {
@@ -4240,7 +4053,7 @@ impl SearchAppView {
                         .flex()
                         .items_center()
                         .font_family(mono_font.clone())
-                        .text_size(px(crate::typography::TYPE_CAPTION))
+                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.text_primary)
                         .child(ltr_isolate(&format!(
@@ -4333,7 +4146,7 @@ impl SearchAppView {
                                             .min_w_0()
                                             .truncate()
                                             .text_start_dir()
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.text_secondary)
                                             .child(i18n::tr_zh("选择与管理列")),
@@ -4342,7 +4155,7 @@ impl SearchAppView {
                                         div()
                                             .flex_shrink_0()
                                             .font_family(cached_mono_font_family())
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .text_color(pal.text_muted)
                                             .child(i18n::tr_zh_fmt(
                                                 "已显 {{count}} 列",
@@ -4354,7 +4167,7 @@ impl SearchAppView {
                                 div()
                                     .w_full()
                                     .text_start_dir()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .text_color(pal.text_muted)
                                     .child(i18n::tr_zh("拖拽表头可自由调序 · 双击分隔线拟合列宽")),
                             ),
@@ -4391,7 +4204,7 @@ impl SearchAppView {
                                             .flex_1()
                                             .min_w_0()
                                             .text_start_dir()
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.text_primary)
                                             .truncate()
@@ -4430,7 +4243,7 @@ impl SearchAppView {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .text_start_dir()
-                                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(pal.text_primary)
                                                 .truncate()
@@ -4516,7 +4329,7 @@ impl SearchAppView {
                                             .flex_1()
                                             .min_w_0()
                                             .text_start_dir()
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if required {
                                                 pal.text_muted
@@ -4534,7 +4347,7 @@ impl SearchAppView {
                                         .px(px(5.0))
                                         .rounded(px(R_CHIP))
                                         .bg(pal.control_track)
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .text_color(pal.text_muted)
                                         .child(i18n::tr_zh("必选")),
                                 )
@@ -4549,7 +4362,7 @@ impl SearchAppView {
                                     .text_start_dir()
                                     .px(px(9.0))
                                     .py(px(2.0))
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .text_color(pal.text_muted)
                                     .child(i18n::tr_zh("最近使用的扩展列")),
                             )
@@ -4588,7 +4401,7 @@ impl SearchAppView {
                                             .flex_1()
                                             .min_w_0()
                                             .text_start_dir()
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .text_color(pal.text_primary)
                                             .truncate()
                                             .child(label),
@@ -4622,7 +4435,7 @@ impl SearchAppView {
                                     .min_w_0()
                                     .truncate()
                                     .text_start_dir()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.accent_text)
                                     .child(i18n::tr_zh("添加属性列（48+ 媒体/EXIF/哈希）…")),
@@ -4653,7 +4466,7 @@ impl SearchAppView {
                                     .min_w_0()
                                     .truncate()
                                     .text_start_dir()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.text_primary)
                                     .child(i18n::tr_zh("管理表格列与顺序…")),
@@ -4685,7 +4498,7 @@ impl SearchAppView {
                                     .min_w_0()
                                     .truncate()
                                     .text_start_dir()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.text_primary)
                                     .child(i18n::tr_zh("自动调整所有列宽（自适应）")),
@@ -4716,7 +4529,7 @@ impl SearchAppView {
                                     .min_w_0()
                                     .truncate()
                                     .text_start_dir()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.text_primary)
                                     .child(i18n::tr_zh("恢复默认 7 列与顺序")),
@@ -4735,6 +4548,7 @@ impl SearchAppView {
 mod tests {
     use super::*;
     use crate::views::search_view::ContentSnippet;
+    use std::time::{Duration, Instant};
 
     fn mock_hit(
         name: &str,
@@ -4775,6 +4589,9 @@ mod tests {
             is_system_setting: false,
             run_count,
             top_hit_pinned,
+            pinned_keyword_match: false,
+            matched_keyword: None,
+            launch_args: None,
             match_rank: 0,
             content_relevance_tier: None,
             content_relevance_score: 0.0,
@@ -4890,6 +4707,25 @@ mod tests {
         assert_eq!(hits[1].name, "alpha.rs");
         assert_eq!(hits[2].name, "docs");
         assert_eq!(hits[3].name, "beta.txt");
+    }
+
+    #[test]
+    fn recycle_preserves_physical_page_offsets_and_hides_stale_hits() {
+        let hits: Vec<_> = (0..130).map(|i| mock_hit(&format!("test{i}.txt"), r"C:\t3k-test-unavailable", false, "file", 0,0,0,"TXT",0,false)).collect();
+        let mut vp = VirtualViewportStore::default();
+        vp.install_open(1, "name".into(), 130, vec![], hits[..128].to_vec());
+        vp.hide_recycled(&HashSet::from([hits[0].path.clone(),hits[127].path.clone()]));
+        assert_eq!(vp.total_len(),128);
+        assert_eq!(vp.get(0).unwrap().name, "test1.txt");
+        assert!(vp.missing_pages_for_range(126..128).contains(&1));
+        vp.insert_page(1,hits[128..].to_vec());
+        assert_eq!(vp.get(126).unwrap().name, "test128.txt");
+        assert_eq!(vp.collect_sample_hits(200).len(),128);
+        vp.install_open(2,"name".into(),130,vec![],hits[..128].to_vec());
+        assert_eq!(vp.total_len(),128);
+        let refreshed = hits[1..127].iter().chain(&hits[128..]).cloned().collect();
+        vp.install_open(3,"name".into(),128,vec![],refreshed);
+        assert_eq!(vp.total_len(),128);
     }
 
     #[test]
@@ -5029,5 +4865,64 @@ mod tests {
         assert!(
             ((vm_end.thumb_top + vm_end.thumb_h) - (track_h - VSCROLL_TRACK_EDGE_PAD)).abs() < 0.01
         );
+    }
+
+    #[test]
+    fn viewport_deduplicates_service_page_rows_already_shown_in_pinned_prefix() {
+        let mut vp = VirtualViewportStore::default();
+        let mut pinned_shortcut = mock_hit(
+            "VSCode.lnk",
+            "C:\\Users\\Demo\\Desktop",
+            false,
+            "shortcut",
+            1024,
+            100,
+            100,
+            "LNK",
+            2,
+            true,
+        );
+        pinned_shortcut.path = "C:\\Users\\Demo\\Desktop\\VSCode.lnk".into();
+
+        // 服务端第 0 页同时返回了同路径（大小写/斜杠有差异）的 MFT 条目以及另一个独立文件
+        let mut dup_mft = mock_hit(
+            "VSCode.lnk",
+            "c:/users/demo/desktop",
+            false,
+            "file",
+            1024,
+            100,
+            100,
+            "LNK",
+            0,
+            false,
+        );
+        dup_mft.path = "c:/users/demo/desktop/vscode.lnk".into();
+        let mut other_file = mock_hit(
+            "notes.txt",
+            "C:\\Users\\Demo\\Desktop",
+            false,
+            "file",
+            512,
+            100,
+            100,
+            "TXT",
+            0,
+            false,
+        );
+        other_file.path = "C:\\Users\\Demo\\Desktop\\notes.txt".into();
+
+        vp.install_open(
+            99,
+            "sorted_4b".into(),
+            2,
+            vec![pinned_shortcut],
+            vec![dup_mft, other_file],
+        );
+        // 1 条置顶 + 2 条服务端 - 1 条路径重复 = 2 条可见，绝不双条展示
+        assert_eq!(vp.total_len(), 2);
+        assert_eq!(vp.get(0).map(|h| h.result_type.as_str()), Some("shortcut"));
+        assert_eq!(vp.get(1).map(|h| h.name.as_str()), Some("notes.txt"));
+        assert!(vp.get(2).is_none());
     }
 }

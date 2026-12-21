@@ -8,6 +8,7 @@
 #include "capture/FloatingGlassBar.h"
 #include "capture/PinBorderChromeWindow.h"
 #include "capture/PinContextMenu.h"
+#include "capture/PinNotePopup.h"
 #include "core/i18n/UiI18n.h"
 #include "core/utils/DpiUtils.h"
 #include "core/utils/DWriteFontUtils.h"
@@ -100,7 +101,9 @@ PinFloatingBarPlacement PinFloatingBarWindow::computeDockedPlacement(
     const RECT& workArea,
     bool preferAbove) noexcept {
     PinFloatingBarPlacement out{};
-    const float s = std::clamp(dpiScale > 0.0f ? dpiScale : 1.0f, 1.0f, 4.0f);
+    const float s = std::clamp(dpiScale > 0.0f ? dpiScale : 1.0f,
+                               tools3000::core::dpi::MinUserUiScale,
+                               tools3000::core::dpi::MaxEffectiveUiScale);
     const float shadow = std::ceil(kShadowMarginDip * s);
     const float gap = std::ceil(kDockGapDip * s);
     const float edgePad = std::ceil(4.0f * s);
@@ -215,7 +218,9 @@ bool PinFloatingBarWindow::isPointInSafeHoverCorridor(
         panelScreenRect.bottom <= panelScreenRect.top) {
         return false;
     }
-    const float s = std::clamp(dpiScale > 0.0f ? dpiScale : 1.0f, 1.0f, 4.0f);
+    const float s = std::clamp(dpiScale > 0.0f ? dpiScale : 1.0f,
+                               tools3000::core::dpi::MinUserUiScale,
+                               tools3000::core::dpi::MaxEffectiveUiScale);
     const int margin = static_cast<int>(std::lround(kBridgeSafeMarginDip * s));
     const int overlapPx = static_cast<int>(std::lround(4.0f * s));
 
@@ -456,7 +461,9 @@ bool PinFloatingBarWindow::ensureWindow() {
 }
 
 bool PinFloatingBarWindow::ensureGraphicsResources(float dpiScale) {
-    const float s = std::clamp(dpiScale > 0.0f ? dpiScale : 1.0f, 1.0f, 4.0f);
+    const float s = std::clamp(dpiScale > 0.0f ? dpiScale : 1.0f,
+                               tools3000::core::dpi::MinUserUiScale,
+                               tools3000::core::dpi::MaxEffectiveUiScale);
     if (!m_d2dFactory) {
         if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, m_d2dFactory.GetAddressOf()))) {
             return false;
@@ -565,7 +572,9 @@ bool PinFloatingBarWindow::isRequestVisuallyEquivalent(const PinFloatingBarShowR
         m_preferAbove != req.preferAbove) {
         return false;
     }
-    const float reqDpi = std::clamp(req.dpiScale > 0.0f ? req.dpiScale : 1.0f, 1.0f, 4.0f);
+    const float reqDpi = std::clamp(req.dpiScale > 0.0f ? req.dpiScale : 1.0f,
+                                    tools3000::core::dpi::MinUserUiScale,
+                                    tools3000::core::dpi::MaxEffectiveUiScale);
     if (std::abs(m_dpiScale - reqDpi) > 0.005f) return false;
     if (m_pinScreenRect.left != req.pinScreenRect.left ||
         m_pinScreenRect.top != req.pinScreenRect.top ||
@@ -602,6 +611,7 @@ bool PinFloatingBarWindow::isRequestVisuallyEquivalent(const PinFloatingBarShowR
             a.isStaticLabel != b.isStaticLabel ||
             a.hasLeadingDot != b.hasLeadingDot ||
             a.hasCustomAccent != b.hasCustomAccent ||
+            a.isDragTrigger != b.isDragTrigger ||
             std::abs(a.fixedWidthDip - b.fixedWidthDip) > 0.01f) {
             return false;
         }
@@ -613,7 +623,8 @@ bool PinFloatingBarWindow::isRequestVisuallyEquivalent(const PinFloatingBarShowR
 }
 
 void PinFloatingBarWindow::showOrUpdate(const PinFloatingBarShowRequest& req) {
-    if (!req.ownerHwnd || !IsWindow(req.ownerHwnd) || req.kind == PinFloatingBarKind::Hidden || req.items.empty()) {
+    if (!req.ownerHwnd || !IsWindow(req.ownerHwnd) || req.kind == PinFloatingBarKind::Hidden || req.items.empty() ||
+        PinNotePopup::instance().isOwnedBy(req.ownerHwnd)) {
         hideIfOwnedBy(req.ownerHwnd);
         return;
     }
@@ -622,6 +633,7 @@ void PinFloatingBarWindow::showOrUpdate(const PinFloatingBarShowRequest& req) {
     // 幂等快路径：OCR 完成/悬停文字块重绘/动画帧期间若浮条内容与几何零变化，跳过整窗重绘与定时器重置
     if (isRequestVisuallyEquivalent(req)) {
         m_onCommand = req.onCommand;
+        m_onDragStart = req.onDragStart;
         m_onHoverEnter = req.onHoverEnter;
         m_onHoverLeave = req.onHoverLeave;
         m_onOwnershipLost = req.onOwnershipLost;
@@ -641,12 +653,15 @@ void PinFloatingBarWindow::showOrUpdate(const PinFloatingBarShowRequest& req) {
     const uint64_t nowTick = GetTickCount64();
     m_ownerHwnd = req.ownerHwnd;
     m_pinScreenRect = req.pinScreenRect;
-    m_dpiScale = std::clamp(req.dpiScale > 0.0f ? req.dpiScale : 1.0f, 1.0f, 4.0f);
+    m_dpiScale = std::clamp(req.dpiScale > 0.0f ? req.dpiScale : 1.0f,
+                            tools3000::core::dpi::MinUserUiScale,
+                            tools3000::core::dpi::MaxEffectiveUiScale);
     m_kind = req.kind;
     m_sticky = req.sticky;
     m_preferAbove = req.preferAbove;
     m_items = req.items;
     m_onCommand = req.onCommand;
+    m_onDragStart = req.onDragStart;
     m_onHoverEnter = req.onHoverEnter;
     m_onHoverLeave = req.onHoverLeave;
     m_onOwnershipLost = req.onOwnershipLost;
@@ -654,6 +669,7 @@ void PinFloatingBarWindow::showOrUpdate(const PinFloatingBarShowRequest& req) {
     if (ownerOrKindChanged) {
         m_hoveredIndex = -1;
         m_pressedIndex = -1;
+        m_dragStarted = false;
         m_pointerInsideBar = false;
         m_outsideSinceTick = 0;
         m_lastInsideSafeZoneTick = nowTick;
@@ -724,6 +740,13 @@ void PinFloatingBarWindow::syncOwnerPosition(HWND ownerHwnd, const RECT& pinScre
         placement.windowPos.x + static_cast<LONG>(std::lround(placement.panelRect.right)),
         placement.windowPos.y + static_cast<LONG>(std::lround(placement.panelRect.bottom))
     };
+    const bool ownerTopmost = m_ownerHwnd && IsWindow(m_ownerHwnd) &&
+        ((GetWindowLongPtrW(m_ownerHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+    const bool barTopmost = (GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    if (m_ownerHwnd && IsWindow(m_ownerHwnd) && ownerTopmost != barTopmost) {
+        SetWindowPos(m_hwnd, ownerTopmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+                     0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
     SetWindowPos(m_hwnd,
                  resolveInsertAfter(m_hwnd, m_ownerHwnd, PinContextMenu::instance().activeRootHwnd()),
                  placement.windowPos.x, placement.windowPos.y,
@@ -747,6 +770,7 @@ void PinFloatingBarWindow::hide() noexcept {
     m_pointerInsideBar = false;
     m_hoveredIndex = -1;
     m_pressedIndex = -1;
+    m_dragStarted = false;
     m_outsideSinceTick = 0;
     m_lastInsideSafeZoneTick = 0;
     m_lastOnOwnerOrBarTick = 0;
@@ -756,6 +780,7 @@ void PinFloatingBarWindow::hide() noexcept {
     m_items.clear();
     m_laidOut.clear();
     m_onCommand = nullptr;
+    m_onDragStart = nullptr;
     m_onHoverEnter = nullptr;
     m_onHoverLeave = nullptr;
     m_onOwnershipLost = nullptr;
@@ -954,19 +979,22 @@ void PinFloatingBarWindow::rebuildLayoutAndRender() {
     m_lastAccentG = accentRgb.g;
     m_lastAccentB = accentRgb.b;
     ++m_renderCount;
-    const float cornerR = (m_kind == PinFloatingBarKind::HoverToolbar ? 7.0f : 9.0f) * s;
+    const float cornerR = (m_kind == PinFloatingBarKind::HoverToolbar ? 10.5f : 11.5f) * s;
 
     m_dcTarget->BeginDraw();
     m_dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
     FloatingGlassBar::drawGlassPanel(m_dcTarget.Get(), m_panelRect, cornerR, pal.isDark, s);
 
-    ComPtr<ID2D1SolidColorBrush> txtBr, subBr, accentBr, accentSoftBr, whiteBr, ringWhiteBr, dotShadowBr;
+    ComPtr<ID2D1SolidColorBrush> txtBr, iconDefBr, iconHovBr, subBr, accentBr, accentTextBr, accentSoftBr, onAccentBr, ringWhiteBr, dotShadowBr;
     m_dcTarget->CreateSolidColorBrush(pal.textPrimary, txtBr.GetAddressOf());
+    m_dcTarget->CreateSolidColorBrush(pal.iconDefault, iconDefBr.GetAddressOf());
+    m_dcTarget->CreateSolidColorBrush(pal.iconHover, iconHovBr.GetAddressOf());
     m_dcTarget->CreateSolidColorBrush(pal.textSecondary, subBr.GetAddressOf());
     m_dcTarget->CreateSolidColorBrush(D2D1::ColorF(accentRgb.r, accentRgb.g, accentRgb.b, 0.96f), accentBr.GetAddressOf());
-    m_dcTarget->CreateSolidColorBrush(D2D1::ColorF(accentRgb.r, accentRgb.g, accentRgb.b, pal.isDark ? 0.28f : 0.16f), accentSoftBr.GetAddressOf());
-    m_dcTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f), whiteBr.GetAddressOf());
+    m_dcTarget->CreateSolidColorBrush(pal.accentText, accentTextBr.GetAddressOf());
+    m_dcTarget->CreateSolidColorBrush(D2D1::ColorF(accentRgb.r, accentRgb.g, accentRgb.b, pal.isDark ? 0.24f : 0.14f), accentSoftBr.GetAddressOf());
+    m_dcTarget->CreateSolidColorBrush(pal.onAccent, onAccentBr.GetAddressOf());
     m_dcTarget->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f), ringWhiteBr.GetAddressOf());
     m_dcTarget->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, pal.isDark ? 0.36f : 0.14f), dotShadowBr.GetAddressOf());
 
@@ -1018,27 +1046,30 @@ void PinFloatingBarWindow::rebuildLayoutAndRender() {
             continue;
         }
 
-        const float pillR = 5.5f * s;
-        if (it.isPrimary && accentBr) {
-            m_dcTarget->FillRoundedRectangle(D2D1::RoundedRect(rc, pillR, pillR), accentBr.Get());
-            if (whiteBr && m_centerFmt && !it.label.empty()) {
+        const float pillR = 7.0f * s;
+        if (it.isPrimary) {
+            FloatingGlassBar::drawButtonPill(
+                m_dcTarget.Get(), rc, pillR, hov, false, false, true, 1.0f, pal.isDark);
+            if (onAccentBr && m_centerFmt && !it.label.empty()) {
                 m_dcTarget->DrawTextW(
                     it.label.c_str(), static_cast<UINT32>(it.label.size()),
-                    m_centerFmt.Get(), rc, whiteBr.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    m_centerFmt.Get(), rc, onAccentBr.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
             continue;
         }
 
-        if (it.isActive && accentSoftBr && !it.isDanger) {
-            m_dcTarget->FillRoundedRectangle(D2D1::RoundedRect(rc, pillR, pillR), accentSoftBr.Get());
-        }
         FloatingGlassBar::drawButtonPill(
-            m_dcTarget.Get(), rc, pillR, hov, it.isActive, it.isDanger, false, 0.98f, pal.isDark);
+            m_dcTarget.Get(), rc, pillR, hov, it.isActive, it.isDanger, false, 1.0f, pal.isDark);
 
         ComPtr<ID2D1SolidColorBrush> customAccBr;
         if (it.hasCustomAccent) {
             m_dcTarget->CreateSolidColorBrush(it.customAccent, customAccBr.GetAddressOf());
         }
+
+        ID2D1SolidColorBrush* activeGlyphBr =
+            (it.isActive && !it.isDanger && accentTextBr) ? accentTextBr.Get()
+            : (hov && iconHovBr) ? iconHovBr.Get()
+            : (iconDefBr ? iconDefBr.Get() : txtBr.Get());
 
         if (it.hasLeadingDot) {
             ComPtr<ID2D1SolidColorBrush> leadDotBr;
@@ -1049,7 +1080,7 @@ void PinFloatingBarWindow::rebuildLayoutAndRender() {
                 const float dotCy = (rc.top + rc.bottom) * 0.5f;
                 m_dcTarget->FillEllipse(D2D1::Ellipse({dotCx, dotCy}, rDot, rDot), leadDotBr.Get());
             }
-        } else if (it.hasIcon && it.icon != CaptureIconId::None && txtBr) {
+        } else if (it.hasIcon && it.icon != CaptureIconId::None && activeGlyphBr) {
             const bool iconOnly = it.label.empty();
             const D2D1_RECT_F icRc = iconOnly
                 ? D2D1::RectF(rc.left + 2.5f * s, rc.top + 2.0f * s, rc.right - 2.5f * s, rc.bottom - 2.0f * s)
@@ -1057,10 +1088,10 @@ void PinFloatingBarWindow::rebuildLayoutAndRender() {
             if (customAccBr) {
                 CaptureVectorIcons::renderIconWithAccent(
                     m_dcTarget.Get(), m_d2dFactory.Get(), it.icon, icRc,
-                    txtBr.Get(), customAccBr.Get(), s);
+                    activeGlyphBr, customAccBr.Get(), s);
             } else {
                 CaptureVectorIcons::renderIcon(
-                    m_dcTarget.Get(), m_d2dFactory.Get(), it.icon, icRc, txtBr.Get(), s);
+                    m_dcTarget.Get(), m_d2dFactory.Get(), it.icon, icRc, activeGlyphBr, s);
             }
         }
 
@@ -1118,6 +1149,13 @@ void PinFloatingBarWindow::rebuildLayoutAndRender() {
     bf.AlphaFormat = AC_SRC_ALPHA;
 
     UpdateLayeredWindow(m_hwnd, nullptr, &ptDst, &wndSz, m_memDc, &ptSrc, 0, &bf, ULW_ALPHA);
+    const bool ownerTopmost = m_ownerHwnd && IsWindow(m_ownerHwnd) &&
+        ((GetWindowLongPtrW(m_ownerHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+    const bool barTopmost = (GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    if (m_ownerHwnd && IsWindow(m_ownerHwnd) && ownerTopmost != barTopmost) {
+        SetWindowPos(m_hwnd, ownerTopmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+                     0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
     SetWindowPos(m_hwnd,
                  resolveInsertAfter(m_hwnd, m_ownerHwnd, PinContextMenu::instance().activeRootHwnd()),
                  winX, winY, W, H,
@@ -1132,14 +1170,18 @@ HWND PinFloatingBarWindow::resolveInsertAfter(
         return h && IsWindow(h) && ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
     };
 
-    // 1. 最高优先级护栏：只要右键/分组复合菜单正在打开，外置工具栏必须严格让位在菜单根窗紧下方
-    if (activeMenuRootHwnd && activeMenuRootHwnd != barHwnd && isTopmost(activeMenuRootHwnd)) {
+    const bool ownerValid = ownerHwnd && IsWindow(ownerHwnd);
+    const bool ownerTopmost = ownerValid && isTopmost(ownerHwnd);
+
+    // 1. 置顶宿主最高优先级护栏：只要右键/分组复合菜单正在打开，外置工具栏严格让位在菜单根窗紧下方
+    if ((!ownerValid || ownerTopmost) &&
+        activeMenuRootHwnd && activeMenuRootHwnd != barHwnd && isTopmost(activeMenuRootHwnd)) {
         return activeMenuRootHwnd;
     }
 
-    // 2. 常规态：沿 GW_HWNDPREV 寻找 ownerHwnd 上方紧邻的其它可见 TOPMOST 窗口，
-    //    将外置工具栏精准插入 ownerHwnd 正上方、同时绝不越过更高的置顶弹窗/菜单。
-    if (isTopmost(ownerHwnd)) {
+    // 2. 置顶宿主常规态：沿 GW_HWNDPREV 寻找 ownerHwnd 上方紧邻的其它可见 TOPMOST 窗口，
+    //    将外置工具栏精准插入 ownerHwnd 正上方、同时绝不越过更高的置顶贴图/菜单。
+    if (ownerTopmost) {
         HWND cur = GetWindow(ownerHwnd, GW_HWNDPREV);
         int guard = 0;
         while (cur && guard++ < 128) {
@@ -1152,6 +1194,22 @@ HWND PinFloatingBarWindow::resolveInsertAfter(
             cur = GetWindow(cur, GW_HWNDPREV);
         }
         return HWND_TOPMOST;
+    }
+
+    // 3. 非置顶普通帯宿主（#204 电子相框）：严格锚定于普通帯中 ownerHwnd 正上方，绝不越过更高的普通应用窗或升回置顶帯
+    if (ownerValid) {
+        HWND cur = GetWindow(ownerHwnd, GW_HWNDPREV);
+        int guard = 0;
+        while (cur && guard++ < 128) {
+            if (cur != barHwnd &&
+                !PinBorderChromeWindow::instance().isChromeWindow(cur) &&
+                IsWindowVisible(cur) &&
+                !isTopmost(cur)) {
+                return cur;
+            }
+            cur = GetWindow(cur, GW_HWNDPREV);
+        }
+        return HWND_NOTOPMOST;
     }
 
     return HWND_TOPMOST;
@@ -1212,6 +1270,30 @@ LRESULT CALLBACK PinFloatingBarWindow::wndProc(HWND hwnd, UINT msg, WPARAM wPara
             }
             const float x = static_cast<float>(GET_X_LPARAM(lParam));
             const float y = static_cast<float>(GET_Y_LPARAM(lParam));
+
+            // 拖出文件手柄：按下并拖动超过 4px 阈值即立刻启动原生 OLE DoDragDrop
+            if (self->m_pressedIndex >= 0 && !self->m_dragStarted &&
+                static_cast<size_t>(self->m_pressedIndex) < self->m_laidOut.size() &&
+                self->m_laidOut[static_cast<size_t>(self->m_pressedIndex)].item.isDragTrigger &&
+                (wParam & MK_LBUTTON) != 0) {
+                const float dx = x - static_cast<float>(self->m_pressLocalPt.x);
+                const float dy = y - static_cast<float>(self->m_pressLocalPt.y);
+                const float threshold = (std::max)(4.0f, 4.0f * self->m_dpiScale);
+                if (dx * dx + dy * dy >= threshold * threshold) {
+                    const int cmdId = self->m_laidOut[static_cast<size_t>(self->m_pressedIndex)].item.commandId;
+                    self->m_dragStarted = true;
+                    self->m_pressedIndex = -1;
+                    if (GetCapture() == hwnd) {
+                        ReleaseCapture();
+                    }
+                    auto dragCb = self->m_onDragStart;
+                    if (dragCb) {
+                        dragCb(cmdId);
+                    }
+                    return 0;
+                }
+            }
+
             const int hit = self->hitTestItem(x, y);
             if (hit != self->m_hoveredIndex) {
                 self->m_hoveredIndex = hit;
@@ -1334,6 +1416,8 @@ LRESULT CALLBACK PinFloatingBarWindow::wndProc(HWND hwnd, UINT msg, WPARAM wPara
             const float x = static_cast<float>(GET_X_LPARAM(lParam));
             const float y = static_cast<float>(GET_Y_LPARAM(lParam));
             self->m_pressedIndex = self->hitTestItem(x, y);
+            self->m_pressLocalPt = POINT{static_cast<LONG>(x), static_cast<LONG>(y)};
+            self->m_dragStarted = false;
             if (self->m_pressedIndex >= 0) {
                 SetCapture(hwnd);
             }
@@ -1342,10 +1426,11 @@ LRESULT CALLBACK PinFloatingBarWindow::wndProc(HWND hwnd, UINT msg, WPARAM wPara
 
         case WM_LBUTTONUP: {
             const int pressed = std::exchange(self->m_pressedIndex, -1);
+            const bool wasDragging = std::exchange(self->m_dragStarted, false);
             if (GetCapture() == hwnd) {
                 ReleaseCapture();
             }
-            if (pressed >= 0 && static_cast<size_t>(pressed) < self->m_laidOut.size()) {
+            if (!wasDragging && pressed >= 0 && static_cast<size_t>(pressed) < self->m_laidOut.size()) {
                 const float x = static_cast<float>(GET_X_LPARAM(lParam));
                 const float y = static_cast<float>(GET_Y_LPARAM(lParam));
                 if (self->hitTestItem(x, y) == pressed) {
@@ -1368,6 +1453,7 @@ LRESULT CALLBACK PinFloatingBarWindow::wndProc(HWND hwnd, UINT msg, WPARAM wPara
         case WM_CANCELMODE:
         case WM_CAPTURECHANGED: {
             self->m_pressedIndex = -1;
+            self->m_dragStarted = false;
             return 0;
         }
 

@@ -58,6 +58,7 @@
 #include "core/hotkey/HotkeyPolicy.h"
 #include "core/hotkey/KeyboardHook.h"
 #include "core/hotkey/MouseHook.h"
+#include "core/translate/LlmCompletionClient.h"
 #include "core/mouse/MouseStreamCore.h"
 #include "core/mouse/MouseViewportManager.h"
 #include "core/mouse/MouseFeedbackOverlayBase.h"
@@ -72,11 +73,15 @@
 #include "core/plugin/PluginManager.h"
 #include "core/stats/PerformanceMonitor.h"
 #include "core/stats/StatsManager.h"
+#include "core/text/ChineseScriptConverter.h"
 #include "core/update/UpdateChecker.h"
+#include "core/update/DownloadPolicy.h"
+#include "core/i18n/RegionPreferences.h"
 #include "core/utils/DpiUtils.h"
 #include "core/utils/ThemeUtils.h"
 #include "core/utils/OutOfProcessFileDialog.h"
 #include "core/utils/QuickLookSelectionProvider.h"
+#include "core/utils/QuickLookCompatPipeServer.h"
 #include "core/utils/WindowContextResolver.h"
 #include "core/utils/ScreenWindowPicker.h"
 #include "core/utils/WinUtils.h"
@@ -122,6 +127,8 @@ using tools3000::gesture::HotCorner;
 using tools3000::gesture::HotCornerEngine;
 
 #include "test_core.inc"
+#include "test_backup_v2.inc"
+#include "test_chinese_script_converter.inc"
 
 TEST(ScreenWindowPickerTest, FiltersAllTools3000SuiteProcessesCaseInsensitively) {
     EXPECT_TRUE(ScreenWindowPicker::isTools3000SuiteProcess(L"Tools3000.exe"));

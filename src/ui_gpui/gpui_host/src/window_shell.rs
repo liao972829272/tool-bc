@@ -16,21 +16,24 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 use tools3000_win32_shell::{
-    apply_dwm_popup_surface_backdrop, apply_dwm_surface_backdrop, apply_window_rect_two_stage,
-    force_foreground_window, force_hide_hwnd, is_any_mouse_button_down, is_cursor_outside_hwnd,
-    probe_windows_gpu_environment, set_window_topmost, window_dpi_scale, GpuAdapterClass,
-    GpuEnvironmentReport, RenderFallbackPolicy,
+    apply_dwm_popup_surface_backdrop, apply_dwm_popup_surface_backdrop_force,
+    apply_dwm_surface_backdrop, apply_dwm_surface_backdrop_force, apply_window_rect_two_stage,
+    cleanup_dwm_backdrop_cache, force_foreground_window, force_hide_hwnd, is_any_mouse_button_down,
+    is_cursor_outside_hwnd, probe_windows_gpu_environment, set_window_topmost, window_dpi_scale,
+    GpuAdapterClass, GpuEnvironmentReport, RenderFallbackPolicy,
 };
 use crate::theme_bridge::{
     current_surface_material, desired_gpui_background_appearance,
     desired_gpui_popup_background_appearance, SurfaceMaterial,
 };
+use crate::typography::{current_ui_scale_factor, sync_ui_scale_for_monitor};
+use tools3000_design_tokens::ui_scale::clamp_user_scale;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, ShowWindow,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, ShowWindowAsync,
     WindowFromPoint, GA_ROOT, SM_REMOTESESSION, SW_SHOWNOACTIVATE,
 };
 
@@ -184,6 +187,25 @@ pub fn sync_own_window_backdrop_by_title(
     false
 }
 
+/// 强制为单个主应用窗句柄全量重刷 Win11 DWM 沉浸暗色与表面材质（忽略旧 HWND 缓存）
+pub fn sync_own_window_backdrop_by_title_force(
+    expected_title: &str,
+    dark: bool,
+    material: SurfaceMaterial,
+) -> bool {
+    if let Some(hwnd) = find_own_window_by_title(expected_title) {
+        return apply_dwm_surface_backdrop_force(hwnd, dark, material.dwm_mode());
+    }
+    false
+}
+
+/// 清除指定自有窗口对应的 DWM 句柄状态缓存（窗口关闭前调用，防止句柄号复用污染新窗）
+pub fn cleanup_own_window_backdrop_cache_by_title(expected_title: &str) {
+    if let Some(hwnd) = find_own_window_by_title(expected_title) {
+        cleanup_dwm_backdrop_cache(hwnd);
+    }
+}
+
 /// 为单个全窗悬浮弹窗（托盘右键菜单 / 超级面板）应用 Win11 硬件圆角与官方 DWM 材质同步
 pub fn sync_own_popup_backdrop_by_title(
     expected_title: &str,
@@ -192,6 +214,18 @@ pub fn sync_own_popup_backdrop_by_title(
 ) -> bool {
     if let Some(hwnd) = find_own_window_by_title(expected_title) {
         return apply_dwm_popup_surface_backdrop(hwnd, dark, material.dwm_mode());
+    }
+    false
+}
+
+/// 强制为单个全窗悬浮弹窗全量重刷 Win11 硬件圆角与 DWM 材质（忽略旧 HWND 缓存）
+pub fn sync_own_popup_backdrop_by_title_force(
+    expected_title: &str,
+    dark: bool,
+    material: SurfaceMaterial,
+) -> bool {
+    if let Some(hwnd) = find_own_window_by_title(expected_title) {
+        return apply_dwm_popup_surface_backdrop_force(hwnd, dark, material.dwm_mode());
     }
     false
 }
@@ -259,12 +293,15 @@ pub fn fit_quicklook_window_on_cursor_monitor(
             let _ = GetCursorPos(&mut pt);
             MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
         };
+        let ui_scale = sync_ui_scale_for_hmonitor(hmon) as f64;
         let (_dev, rc_work, scale) = query_monitor_work_and_scale(hmon);
         let work_w = (rc_work.right - rc_work.left).max(640);
         let work_h = (rc_work.bottom - rc_work.top).max(440);
         let margin = (20.0 * scale).round() as i32;
-        let phys_w = ((width_dip as f64 * scale).round() as i32).clamp(520, (work_w - margin * 2).max(520));
-        let phys_h = ((height_dip as f64 * scale).round() as i32).clamp(360, (work_h - margin * 2).max(360));
+        let eff_w_dip = (width_dip as f64) * ui_scale;
+        let eff_h_dip = (height_dip as f64) * ui_scale;
+        let phys_w = ((eff_w_dip * scale).round() as i32).clamp(520, (work_w - margin * 2).max(520));
+        let phys_h = ((eff_h_dip * scale).round() as i32).clamp(360, (work_h - margin * 2).max(360));
 
         let (x, y) = if keep_center {
             let mut cur = RECT::default();
@@ -342,10 +379,24 @@ pub fn hide_own_window_by_title(expected_title: &str) -> bool {
     false
 }
 
+/// 按标题查找自有 GPUI 窗口（供电源监听在亮屏时无损恢复）
+pub(crate) fn find_own_window_by_title_pub(expected_title: &str) -> Option<HWND> {
+    find_own_window_by_title(expected_title)
+}
+
 /// 判断自有 GPUI 窗口当前是否处于可见态
 pub fn is_own_window_visible(expected_title: &str) -> bool {
     find_own_window_by_title(expected_title)
         .map(|h| unsafe { IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() })
+        .unwrap_or(false)
+}
+
+/// 判断自有 GPUI 窗口当前是否处于可见且非最小化态（供后台轮询在隐藏/最小化时跳过磁盘探测）
+pub fn is_own_window_visible_and_unminimized(expected_title: &str) -> bool {
+    find_own_window_by_title(expected_title)
+        .map(|h| unsafe {
+            IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()
+        })
         .unwrap_or(false)
 }
 
@@ -362,25 +413,29 @@ pub fn resize_and_center_own_window_dip(
         return false;
     };
     let scale = (window_dpi_scale(hwnd) as f64).max(1.0);
-    let phys_w = (width_dip as f64 * scale).round() as i32;
-    let phys_h = (height_dip as f64 * scale).round() as i32;
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    let (wl, wt, wr, wb) = unsafe {
+    let (wl, wt, wr, wb, ui_scale) = unsafe {
         let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let ui_scale = sync_ui_scale_for_hmonitor(hmon) as f64;
         if GetMonitorInfoW(hmon, &mut mi).as_bool() {
             (
                 mi.rcWork.left,
                 mi.rcWork.top,
                 mi.rcWork.right,
                 mi.rcWork.bottom,
+                ui_scale,
             )
         } else {
-            (0, 0, 1920, 1040)
+            (0, 0, 1920, 1040, ui_scale)
         }
     };
+    let max_w = (wr - wl).max(480);
+    let max_h = (wb - wt).max(360);
+    let phys_w = ((width_dip as f64 * ui_scale * scale).round() as i32).clamp(480.min(max_w), max_w);
+    let phys_h = ((height_dip as f64 * ui_scale * scale).round() as i32).clamp(360.min(max_h), max_h);
     let x = wl + ((wr - wl - phys_w) / 2).max(0);
     let y = wt + ((wb - wt - phys_h) / 2).max(0);
     apply_window_rect_two_stage(hwnd, x, y, phys_w, phys_h, false, false);
@@ -412,9 +467,9 @@ pub fn enter_compact_topmost_window(
         if !IsWindow(hwnd).as_bool() {
             return None;
         }
-        // 若此前处于最大化，先恢复正常窗以便安全收缩
+        // 若此前处于最大化，异步恢复正常窗以便安全收缩，严防同步 ShowWindow 重入 WndProc
         if windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool() {
-            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+            let _ = ShowWindowAsync(
                 hwnd,
                 windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
             );
@@ -436,17 +491,20 @@ pub fn enter_compact_topmost_window(
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let (wl, wt, wr, wb) = {
+        let (wl, wt, wr, wb, ui_scale) = {
             let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let ui_scale = sync_ui_scale_for_hmonitor(hmon) as f64;
             if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom)
+                (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom, ui_scale)
             } else {
-                (0, 0, 1920, 1040)
+                (0, 0, 1920, 1040, ui_scale)
             }
         };
         let margin = (14.0 * scale).round() as i32;
-        let phys_w = (compact_width_dip as f64 * scale).round() as i32;
-        let phys_h = ((compact_height_dip as f64 * scale).round() as i32).min(wb - wt - margin * 2);
+        let max_w = (wr - wl - margin * 2).max(320);
+        let max_h = (wb - wt - margin * 2).max(320);
+        let phys_w = ((compact_width_dip as f64 * ui_scale * scale).round() as i32).min(max_w);
+        let phys_h = ((compact_height_dip as f64 * ui_scale * scale).round() as i32).min(max_h);
 
         // 优先贴靠当前窗口右缘，避免用户眼睛大幅跳转
         let anchor_right = saved.map(|r| r.left + r.width).unwrap_or(wr - margin);
@@ -498,15 +556,21 @@ pub fn place_bottom_right_toast_window(
         (0, 0, 1920, 1040)
     };
     let scale = (window_dpi_scale(hwnd) as f64).max(1.0);
-    let phys_w = (width_dip as f64 * scale).round() as i32;
-    let phys_h = (height_dip as f64 * scale).round() as i32;
+    let ui_scale = unsafe {
+        use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+        sync_ui_scale_for_hmonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) as f64
+    };
     let margin = (18.0 * scale).round() as i32;
+    let max_w = (wr - wl - margin * 2).max(240);
+    let max_h = (wb - wt - margin * 2).max(140);
+    let phys_w = ((width_dip as f64 * ui_scale * scale).round() as i32).min(max_w);
+    let phys_h = ((height_dip as f64 * ui_scale * scale).round() as i32).min(max_h);
     let x = (wr - phys_w - margin).max(wl + margin);
     let y = (wb - phys_h - margin).max(wt + margin);
     apply_window_rect_two_stage(hwnd, x, y, phys_w, phys_h, true, true);
     set_window_topmost(hwnd, true);
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
     }
     true
 }
@@ -525,9 +589,11 @@ pub fn compute_popup_anchor_rect_phys(
     prefer_above: bool,
 ) -> (i32, i32, i32, i32) {
     let s = scale.max(1.0);
-    let phys_w = (width_dip as f64 * s).round() as i32;
-    let phys_h = (height_dip as f64 * s).round() as i32;
     let margin = (8.0 * s).round() as i32;
+    let max_w = (work_right - work_left - margin * 2).max(200);
+    let max_h = (work_bottom - work_top - margin * 2).max(160);
+    let phys_w = ((width_dip as f64 * s).round() as i32).min(max_w);
+    let phys_h = ((height_dip as f64 * s).round() as i32).min(max_h);
 
     let mut x = anchor_x - phys_w / 2;
     let mut y = if prefer_above {
@@ -549,7 +615,92 @@ pub fn compute_popup_anchor_rect_phys(
     (x, y, phys_w, phys_h)
 }
 
+/// 解析弹窗锚点物理坐标：仅当 `(0, 0)` 表示未显式指定时读取当前光标位置，保留多屏负坐标
+fn resolve_popup_anchor_point(anchor_x: i32, anchor_y: i32) -> (i32, i32) {
+    if anchor_x == 0 && anchor_y == 0 {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt).is_ok() } {
+            return (pt.x, pt.y);
+        }
+    }
+    (anchor_x, anchor_y)
+}
+
+/// 单一事实源：查询锚点（`(0, 0)` 时自动取当前光标）所在显示器的真实工作区物理边界与 DPI 缩放比
+/// - 兼容多屏负坐标，杜绝退回主屏 `SPI_GETWORKAREA` 或硬编码 `1.0` 缩放比。
+pub fn cursor_or_point_monitor_work_and_scale(anchor_x: i32, anchor_y: i32) -> (i32, i32, i32, i32, f64) {
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+    let (ax, ay) = resolve_popup_anchor_point(anchor_x, anchor_y);
+    let hmon = unsafe { MonitorFromPoint(POINT { x: ax, y: ay }, MONITOR_DEFAULTTONEAREST) };
+    if !hmon.0.is_null() {
+        let (_dev, rc_work, scale) = query_monitor_work_and_scale(hmon);
+        let eff_scale = if scale.is_finite() && scale >= 1.0 {
+            scale
+        } else {
+            1.0
+        };
+        if rc_work.right > rc_work.left && rc_work.bottom > rc_work.top {
+            return (rc_work.left, rc_work.top, rc_work.right, rc_work.bottom, eff_scale);
+        }
+    }
+    let mut rc = RECT::default();
+    if unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
+            windows::Win32::UI::WindowsAndMessaging::SPI_GETWORKAREA,
+            0,
+            Some(&mut rc as *mut RECT as *mut _),
+            windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    } && rc.right > rc.left
+        && rc.bottom > rc.top
+    {
+        (rc.left, rc.top, rc.right, rc.bottom, 1.0)
+    } else {
+        (0, 0, 1920, 1040, 1.0)
+    }
+}
+
+/// 纯函数：按锚点、目标工作区、逻辑宽高、DPI 缩放比与 UI 缩放倍率计算建窗瞬间的逻辑 DIP 初始坐标
+/// - 当传入 `scale <= 0.0` 或非有限值时安全回退为 `1.0`，绝不产生 `NaN`/`Inf` 或越界坐标。
+pub fn compute_popup_origin_dip_with_scale(
+    anchor_x: i32,
+    anchor_y: i32,
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    width_dip: f32,
+    height_dip: f32,
+    scale: f64,
+    ui_scale: f32,
+    prefer_above: bool,
+) -> (f32, f32) {
+    let eff_scale = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let eff_ui = clamp_user_scale(ui_scale);
+    let eff_w_dip = (width_dip * eff_ui).round();
+    let eff_h_dip = (height_dip * eff_ui).round();
+    let (px_x, px_y, _, _) = compute_popup_anchor_rect_phys(
+        anchor_x,
+        anchor_y,
+        work_left,
+        work_top,
+        work_right,
+        work_bottom,
+        eff_w_dip,
+        eff_h_dip,
+        eff_scale,
+        prefer_above,
+    );
+    ((px_x as f64 / eff_scale) as f32, (px_y as f64 / eff_scale) as f32)
+}
+
 /// 预计算悬浮弹窗在建窗瞬间的逻辑 DIP 初始坐标 `(origin_x_dip, origin_y_dip)`，避免先居中再搬家
+/// - 若工作区为空或 `scale <= 0.0`（或非有限值），自动查询锚点所在显示器的真实工作区与 DPI。
 pub fn predict_popup_origin_dip(
     anchor_x: i32,
     anchor_y: i32,
@@ -562,37 +713,36 @@ pub fn predict_popup_origin_dip(
     scale: f64,
     prefer_above: bool,
 ) -> Option<(f32, f32)> {
-    let (mut ax, mut ay) = (anchor_x, anchor_y);
-    if ax == 0 && ay == 0 {
-        let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt).is_ok() } {
-            ax = pt.x;
-            ay = pt.y;
-        }
-    }
-    let (wl, wt, wr, wb) = if work_right > work_left && work_bottom > work_top {
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+    let (ax, ay) = resolve_popup_anchor_point(anchor_x, anchor_y);
+    let (mon_wl, mon_wt, mon_wr, mon_wb, mon_scale) = cursor_or_point_monitor_work_and_scale(ax, ay);
+    let has_valid_work = work_right > work_left && work_bottom > work_top;
+    let (wl, wt, wr, wb) = if has_valid_work {
         (work_left, work_top, work_right, work_bottom)
     } else {
-        let mut rc = RECT::default();
-        if unsafe {
-            windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
-                windows::Win32::UI::WindowsAndMessaging::SPI_GETWORKAREA,
-                0,
-                Some(&mut rc as *mut RECT as *mut _),
-                windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-            .is_ok()
-        } {
-            (rc.left, rc.top, rc.right, rc.bottom)
-        } else {
-            return None;
-        }
+        (mon_wl, mon_wt, mon_wr, mon_wb)
     };
-    let s = scale.max(1.0);
-    let (px_x, px_y, _, _) = compute_popup_anchor_rect_phys(
-        ax, ay, wl, wt, wr, wb, width_dip, height_dip, s, prefer_above,
-    );
-    Some(((px_x as f64 / s) as f32, (px_y as f64 / s) as f32))
+    let eff_scale = if has_valid_work && scale.is_finite() && scale > 0.0 {
+        scale.clamp(1.0, 4.0)
+    } else {
+        mon_scale.clamp(1.0, 4.0)
+    };
+    let ui_scale = unsafe {
+        sync_ui_scale_for_hmonitor(MonitorFromPoint(POINT { x: ax, y: ay }, MONITOR_DEFAULTTONEAREST))
+    };
+    Some(compute_popup_origin_dip_with_scale(
+        ax,
+        ay,
+        wl,
+        wt,
+        wr,
+        wb,
+        width_dip,
+        height_dip,
+        eff_scale,
+        ui_scale,
+        prefer_above,
+    ))
 }
 
 /// 按锚点与工作区边界精确落位无边框悬浮弹窗（托盘/超级面板）并一次性原地显现置顶激活
@@ -609,38 +759,37 @@ pub fn place_and_focus_popup_window(
     scale: f64,
     prefer_above: bool,
 ) -> bool {
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
     let Some(hwnd) = find_own_window_by_title(expected_title) else {
         return false;
     };
-    let (mut anchor_x, mut anchor_y) = (anchor_x, anchor_y);
-    if anchor_x == 0 && anchor_y == 0 {
-        let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt).is_ok() } {
-            anchor_x = pt.x;
-            anchor_y = pt.y;
-        }
-    }
-    let (work_left, work_top, work_right, work_bottom) = if work_right > work_left && work_bottom > work_top {
+    let (anchor_x, anchor_y) = resolve_popup_anchor_point(anchor_x, anchor_y);
+    let (mon_wl, mon_wt, mon_wr, mon_wb, mon_scale) =
+        cursor_or_point_monitor_work_and_scale(anchor_x, anchor_y);
+    let has_valid_work = work_right > work_left && work_bottom > work_top;
+    let (work_left, work_top, work_right, work_bottom) = if has_valid_work {
         (work_left, work_top, work_right, work_bottom)
     } else {
-        let mut rc = RECT::default();
-        if unsafe {
-            windows::Win32::UI::WindowsAndMessaging::SystemParametersInfoW(
-                windows::Win32::UI::WindowsAndMessaging::SPI_GETWORKAREA,
-                0,
-                Some(&mut rc as *mut RECT as *mut _),
-                windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-            .is_ok()
-        } {
-            (rc.left, rc.top, rc.right, rc.bottom)
-        } else {
-            (0, 0, 1920, 1040)
-        }
+        (mon_wl, mon_wt, mon_wr, mon_wb)
     };
 
     let live_dpi_scale = window_dpi_scale(hwnd) as f64;
-    let s = scale.max(live_dpi_scale).max(1.0);
+    // 优先采用锚点所在目标显示器的真实 DPI（避免跨屏复用旧 HWND 时被来源屏 DPI 放大）
+    let s = if mon_scale.is_finite() && mon_scale >= 1.0 {
+        mon_scale.clamp(1.0, 4.0)
+    } else if has_valid_work && scale.is_finite() && scale >= 1.0 {
+        scale.clamp(1.0, 4.0)
+    } else {
+        live_dpi_scale.max(1.0)
+    };
+    let ui_scale = unsafe {
+        sync_ui_scale_for_hmonitor(MonitorFromPoint(
+            POINT { x: anchor_x, y: anchor_y },
+            MONITOR_DEFAULTTONEAREST,
+        ))
+    };
+    let eff_w_dip = (width_dip * ui_scale).round();
+    let eff_h_dip = (height_dip * ui_scale).round();
     let (x, y, phys_w, phys_h) = compute_popup_anchor_rect_phys(
         anchor_x,
         anchor_y,
@@ -648,8 +797,8 @@ pub fn place_and_focus_popup_window(
         work_top,
         work_right,
         work_bottom,
-        width_dip,
-        height_dip,
+        eff_w_dip,
+        eff_h_dip,
         s,
         prefer_above,
     );
@@ -684,24 +833,27 @@ pub fn resize_popup_keeping_bottom_anchor_dip(
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let (wl, wt, wr, wb) = {
+        let (wl, wt, wr, wb, ui_scale) = {
             let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let ui_scale = sync_ui_scale_for_hmonitor(hmon) as f64;
             if GetMonitorInfoW(hmon, &mut mi).as_bool() {
                 (
                     mi.rcWork.left,
                     mi.rcWork.top,
                     mi.rcWork.right,
                     mi.rcWork.bottom,
+                    ui_scale,
                 )
             } else {
-                (0, 0, 1920, 1040)
+                (0, 0, 1920, 1040, ui_scale)
             }
         };
 
         let margin = (8.0 * scale).round() as i32;
+        let max_w = (wr - wl - margin * 2).max(240);
         let max_h = (wb - wt - margin * 2).max(260);
-        let target_w = (width_dip as f64 * scale).round() as i32;
-        let target_h = ((height_dip as f64 * scale).round() as i32).clamp(240, max_h);
+        let target_w = ((width_dip as f64 * ui_scale * scale).round() as i32).min(max_w);
+        let target_h = ((height_dip as f64 * ui_scale * scale).round() as i32).clamp(240, max_h);
 
         let cur_w = rc.right - rc.left;
         let cur_h = rc.bottom - rc.top;
@@ -781,6 +933,26 @@ pub fn should_auto_dismiss_popup(expected_title: &str, invoker_dock_hwnd: i64) -
     false
 }
 
+/// 纯函数：将标准窗口逻辑宽高按当前 UI 缩放倍率同比放大，并严格经当前显示器工作区安全钳制（绝不越屏）
+pub fn compute_scaled_window_size_dip(
+    base_w: f32,
+    base_h: f32,
+    min_w: f32,
+    min_h: f32,
+    work_w_dip: f32,
+    work_h_dip: f32,
+    ui_scale: f32,
+) -> (f32, f32) {
+    let s = clamp_user_scale(ui_scale);
+    let safe_max_w = (work_w_dip - 32.0).max(320.0);
+    let safe_max_h = (work_h_dip - 32.0).max(240.0);
+    let eff_min_w = min_w.min(safe_max_w);
+    let eff_min_h = min_h.min(safe_max_h);
+    let w = (base_w * s).round().clamp(eff_min_w, safe_max_w);
+    let h = (base_h * s).round().clamp(eff_min_h, safe_max_h);
+    (w, h)
+}
+
 /// 构造支持原生 Windows 8 向缩放 + Aero Snap + 自定义沉浸式 TitleBar 的标准应用窗选项
 pub fn build_app_window_options(
     title: &str,
@@ -790,14 +962,34 @@ pub fn build_app_window_options(
     min_height_px: f32,
     cx: &App,
 ) -> WindowOptions {
-    let win_size = size(px(width_px), px(height_px));
+    let (eff_w, eff_h) = unsafe {
+        use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let ui_scale = sync_ui_scale_for_hmonitor(hmon);
+        let (_dev, rc_work, scale) = query_monitor_work_and_scale(hmon);
+        let eff_scale = scale.clamp(1.0, 4.0);
+        let work_w_dip = ((rc_work.right - rc_work.left).max(640) as f64 / eff_scale) as f32;
+        let work_h_dip = ((rc_work.bottom - rc_work.top).max(480) as f64 / eff_scale) as f32;
+        compute_scaled_window_size_dip(
+            width_px,
+            height_px,
+            min_width_px,
+            min_height_px,
+            work_w_dip,
+            work_h_dip,
+            ui_scale,
+        )
+    };
+    let win_size = size(px(eff_w), px(eff_h));
     let bounds = WindowBounds::Windowed(Bounds::centered(None, win_size, cx));
     let mut titlebar = TitleBar::title_bar_options();
     titlebar.title = Some(title.to_string().into());
     WindowOptions {
         titlebar: Some(titlebar),
         window_bounds: Some(bounds),
-        window_min_size: Some(size(px(min_width_px), px(min_height_px))),
+        window_min_size: Some(size(px(min_width_px.min(eff_w)), px(min_height_px.min(eff_h)))),
         is_resizable: true,
         is_minimizable: true,
         is_movable: true,
@@ -809,21 +1001,33 @@ pub fn build_app_window_options(
     }
 }
 
-/// 按当前显示器可用工作区逻辑尺寸自适应计算搜索窗首次默认尺寸（黄金比例，后续完全跟随用户记忆）：
+/// 按当前显示器可用工作区逻辑尺寸与全局 UI 缩放倍率自适应计算搜索窗首次默认尺寸（绝不越屏）：
 /// - 兼顾 1366×768 轻薄本、1080p@100%/125%、2.5K@150% 与 4K@200% 超宽屏；
 /// - 始终保留工作区四周呼吸边距，绝不超屏或过于局促。
-pub fn compute_adaptive_search_initial_size_dip(work_w_dip: f32, work_h_dip: f32) -> (f32, f32) {
+pub fn compute_adaptive_search_initial_size_dip_scaled(
+    work_w_dip: f32,
+    work_h_dip: f32,
+    ui_scale: f32,
+) -> (f32, f32) {
+    let s = clamp_user_scale(ui_scale);
     let safe_w = work_w_dip.max(680.0);
     let safe_h = work_h_dip.max(480.0);
     let max_w = (safe_w - 48.0).max(640.0);
     let max_h = (safe_h - 48.0).max(440.0);
-    let ideal_w = (safe_w * 0.68).clamp(860.0, 1220.0).min(max_w);
-    let ideal_h = (safe_h * 0.72).clamp(580.0, 760.0).min(max_h);
-    (ideal_w.round(), ideal_h.round())
+    let base_w = (safe_w * 0.68).clamp(860.0, 1220.0);
+    let base_h = (safe_h * 0.72).clamp(580.0, 760.0);
+    let ideal_w = (base_w * s).round().clamp(640.0, max_w);
+    let ideal_h = (base_h * s).round().clamp(440.0, max_h);
+    (ideal_w, ideal_h)
+}
+
+#[cfg(test)]
+pub fn compute_adaptive_search_initial_size_dip(work_w_dip: f32, work_h_dip: f32) -> (f32, f32) {
+    compute_adaptive_search_initial_size_dip_scaled(work_w_dip, work_h_dip, 1.0)
 }
 
 /// 构造轻量悬浮搜索窗选项（支持 8 向调整尺寸 + 置顶聚焦 + 无原生绿标题栏 + 5 档材质透底）：
-/// - 首次打开按当前鼠标所在显示器工作区自适应黄金尺寸；
+/// - 首次打开按当前鼠标所在显示器工作区自适应黄金尺寸（含 UI 缩放倍率自适应与工作区安全钳制）；
 /// - 后续直接以记忆的精准坐标与尺寸 + `show: false` 静默创建，经 `restore_search_window_placement_on_cursor_monitor`
 ///   1:1 落位后再原地显现，彻底杜绝「先在屏幕正中央闪现、再跳回记忆位置」或冷启失焦覆盖记忆位置！
 pub fn build_search_window_options(title: &str, width_px: f32, height_px: f32, cx: &App) -> WindowOptions {
@@ -833,12 +1037,13 @@ pub fn build_search_window_options(title: &str, width_px: f32, height_px: f32, c
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let ui_scale = sync_ui_scale_for_hmonitor(hmon);
         let (device, rc_work, scale) = query_monitor_work_and_scale(hmon);
         let work_w = rc_work.right - rc_work.left;
         let work_h = rc_work.bottom - rc_work.top;
         if work_w >= 640 && work_h >= 440 {
             let eff_scale = scale.clamp(1.0, 4.0);
-            let (x_phys, y_phys, phys_w, phys_h, _maximized) = resolve_search_target_rect_phys(
+            let (x_phys, y_phys, phys_w, phys_h, _maximized) = resolve_search_target_rect_phys_scaled(
                 saved.as_ref(),
                 &device,
                 rc_work.left,
@@ -846,6 +1051,7 @@ pub fn build_search_window_options(title: &str, width_px: f32, height_px: f32, c
                 rc_work.right,
                 rc_work.bottom,
                 eff_scale,
+                ui_scale,
             );
             let ox = (x_phys as f64 / eff_scale).round() as f32;
             let oy = (y_phys as f64 / eff_scale).round() as f32;
@@ -856,7 +1062,12 @@ pub fn build_search_window_options(title: &str, width_px: f32, height_px: f32, c
             let (eff_w, eff_h) = saved
                 .as_ref()
                 .map(|p| (p.width_dip.clamp(640.0, 2400.0), p.height_dip.clamp(440.0, 1600.0)))
-                .unwrap_or((width_px, height_px));
+                .unwrap_or_else(|| {
+                    (
+                        (width_px * ui_scale).round().clamp(640.0, 2400.0),
+                        (height_px * ui_scale).round().clamp(440.0, 1600.0),
+                    )
+                });
             WindowBounds::Windowed(Bounds::centered(None, size(px(eff_w), px(eff_h)), cx))
         }
     };
@@ -990,8 +1201,108 @@ impl SearchWindowPlacement {
     }
 }
 
-/// 构造设置中心窗口选项：默认采用舒展挺拔的 1120x820 黄金比例（自动夹紧目标屏工作区不越界），
-/// 并优先复用用户上次手动缩放后持久化的逻辑宽高，杜绝冷启瞬间尺寸跳变！
+/// 纯函数：计算设置中心目标物理矩形（支持同屏 1:1 复原、跨屏按比例落位、首次按 UI 缩放同比放大并严格工作区安全钳制居中）
+pub fn resolve_settings_target_rect_phys_scaled(
+    saved: Option<&SearchWindowPlacement>,
+    target_monitor_device: &str,
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    target_scale: f64,
+    default_w_dip: f32,
+    default_h_dip: f32,
+    min_w_dip: f32,
+    min_h_dip: f32,
+    ui_scale: f32,
+) -> (i32, i32, i32, i32, bool) {
+    let scale = target_scale.clamp(1.0, 4.0);
+    let user_scale = clamp_user_scale(ui_scale);
+    let work_w = (work_right - work_left).max(640);
+    let work_h = (work_bottom - work_top).max(480);
+    let margin = (20.0 * scale).round() as i32;
+    let max_w = (work_w - margin * 2).max(640).min(work_w);
+    let max_h = (work_h - margin * 2).max(480).min(work_h);
+
+    let (w_dip, h_dip, maximized) = match saved {
+        Some(p) => (
+            p.width_dip.clamp(min_w_dip, 2400.0),
+            p.height_dip.clamp(min_h_dip, 1600.0),
+            p.maximized,
+        ),
+        None => (
+            (default_w_dip * user_scale).round().clamp(min_w_dip, 2400.0),
+            (default_h_dip * user_scale).round().clamp(min_h_dip, 1600.0),
+            false,
+        ),
+    };
+
+    let min_phys_w = ((min_w_dip as f64 * scale).round() as i32).min(max_w);
+    let min_phys_h = ((min_h_dip as f64 * scale).round() as i32).min(max_h);
+    let phys_w = ((w_dip as f64 * scale).round() as i32).clamp(min_phys_w, max_w);
+    let phys_h = ((h_dip as f64 * scale).round() as i32).clamp(min_phys_h, max_h);
+    let slack_x = (work_w - phys_w).max(0);
+    let slack_y = (work_h - phys_h).max(0);
+
+    let (raw_x, raw_y) = match saved {
+        Some(p)
+            if p.has_abs_pos
+                && !p.last_monitor_device.is_empty()
+                && p.last_monitor_device == target_monitor_device =>
+        {
+            (p.abs_left_px, p.abs_top_px)
+        }
+        Some(p) => (
+            work_left + ((slack_x as f64) * (p.rel_x.clamp(0.0, 1.0) as f64)).round() as i32,
+            work_top + ((slack_y as f64) * (p.rel_y.clamp(0.0, 1.0) as f64)).round() as i32,
+        ),
+        None => (work_left + slack_x / 2, work_top + slack_y / 2),
+    };
+
+    let min_x = work_left;
+    let max_x = (work_right - phys_w).max(min_x);
+    let min_y = work_top;
+    let max_y = (work_bottom - phys_h).max(min_y);
+    let x = raw_x.clamp(min_x, max_x);
+    let y = raw_y.clamp(min_y, max_y);
+    (x, y, phys_w, phys_h, maximized)
+}
+
+/// 纯函数：计算设置中心目标物理矩形（默认 1.0 倍率兼容入口，供确定性几何单测复用）
+#[cfg(test)]
+pub fn resolve_settings_target_rect_phys(
+    saved: Option<&SearchWindowPlacement>,
+    target_monitor_device: &str,
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    target_scale: f64,
+    default_w_dip: f32,
+    default_h_dip: f32,
+    min_w_dip: f32,
+    min_h_dip: f32,
+) -> (i32, i32, i32, i32, bool) {
+    resolve_settings_target_rect_phys_scaled(
+        saved,
+        target_monitor_device,
+        work_left,
+        work_top,
+        work_right,
+        work_bottom,
+        target_scale,
+        default_w_dip,
+        default_h_dip,
+        min_w_dip,
+        min_h_dip,
+        1.0,
+    )
+}
+
+/// 构造设置中心窗口选项（零跳动核心：直接以记忆的精准坐标与尺寸 + `show: false` 隐身构建）：
+/// - 首次无记录时按舒展挺拔的 1120x820 × UI 缩放倍率居中于当前鼠标所在屏并经工作区安全钳制；
+/// - 关闭后再次打开直接以原位置与尺寸隐身构建，待两阶段跨 DPI 落位 + 强制 DWM 同步 + 首帧渲染就绪后原地揭幕，
+///   彻底消灭「先在屏幕正中央闪现、再瞬间跳回上次位置」以及浅色 DWM 闪帧！
 pub fn build_settings_window_options(
     title: &str,
     default_w: f32,
@@ -1000,34 +1311,72 @@ pub fn build_settings_window_options(
     min_h: f32,
     cx: &App,
 ) -> WindowOptions {
-    let (mut eff_w, mut eff_h) = SearchWindowPlacement::load_from_file(
+    let saved = SearchWindowPlacement::load_from_file(
         SETTINGS_PLACEMENT_FILE_NAME,
         default_w,
         default_h,
         min_w,
         min_h,
-    )
-    .map(|p| (p.width_dip.clamp(min_w, 2400.0), p.height_dip.clamp(min_h, 1600.0)))
-    .unwrap_or((default_w, default_h));
-
-    // 安全夹紧当前主屏可用工作区（确保 1080p @ 125%/150% DPI 小屏也完整可见不裁顶底）
-    unsafe {
+    );
+    let bounds = unsafe {
         use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let (_dev, rc_work, scale) = query_monitor_work_and_scale(hmon);
-        let work_w_dip = ((rc_work.right - rc_work.left) as f64 / scale.max(1.0)) as f32;
-        let work_h_dip = ((rc_work.bottom - rc_work.top) as f64 / scale.max(1.0)) as f32;
-        if work_w_dip > min_w + 40.0 {
-            eff_w = eff_w.min(work_w_dip - 40.0).max(min_w);
+        let ui_scale = sync_ui_scale_for_hmonitor(hmon);
+        let (device, rc_work, scale) = query_monitor_work_and_scale(hmon);
+        let work_w = rc_work.right - rc_work.left;
+        let work_h = rc_work.bottom - rc_work.top;
+        if work_w >= 640 && work_h >= 480 {
+            let eff_scale = scale.clamp(1.0, 4.0);
+            let (x_phys, y_phys, phys_w, phys_h, _maximized) = resolve_settings_target_rect_phys_scaled(
+                saved.as_ref(),
+                &device,
+                rc_work.left,
+                rc_work.top,
+                rc_work.right,
+                rc_work.bottom,
+                eff_scale,
+                default_w,
+                default_h,
+                min_w,
+                min_h,
+                ui_scale,
+            );
+            let ox = (x_phys as f64 / eff_scale).round() as f32;
+            let oy = (y_phys as f64 / eff_scale).round() as f32;
+            let ow = (phys_w as f64 / eff_scale).round() as f32;
+            let oh = (phys_h as f64 / eff_scale).round() as f32;
+            WindowBounds::Windowed(Bounds::new(point(px(ox), px(oy)), size(px(ow), px(oh))))
+        } else {
+            let (eff_w, eff_h) = saved
+                .as_ref()
+                .map(|p| (p.width_dip.clamp(min_w, 2400.0), p.height_dip.clamp(min_h, 1600.0)))
+                .unwrap_or_else(|| {
+                    (
+                        (default_w * ui_scale).round().clamp(min_w, 2400.0),
+                        (default_h * ui_scale).round().clamp(min_h, 1600.0),
+                    )
+                });
+            WindowBounds::Windowed(Bounds::centered(None, size(px(eff_w), px(eff_h)), cx))
         }
-        if work_h_dip > min_h + 40.0 {
-            eff_h = eff_h.min(work_h_dip - 40.0).max(min_h);
-        }
-    }
+    };
 
-    build_app_window_options(title, eff_w, eff_h, min_w, min_h, cx)
+    let mut titlebar = TitleBar::title_bar_options();
+    titlebar.title = Some(title.to_string().into());
+    WindowOptions {
+        titlebar: Some(titlebar),
+        window_bounds: Some(bounds),
+        window_min_size: Some(size(px(min_w), px(min_h))),
+        is_resizable: true,
+        is_minimizable: true,
+        is_movable: true,
+        focus: true,
+        show: false,
+        kind: WindowKind::Normal,
+        window_background: desired_gpui_background_appearance(current_surface_material()),
+        ..TitleBar::window_options()
+    }
 }
 
 /// 持久化设置中心窗口的位置、尺寸、所属显示器与相对比例（独立落盘 settings_window_placement.json）
@@ -1035,52 +1384,55 @@ pub fn save_settings_window_placement(expected_title: &str) {
     save_named_window_placement(expected_title, SETTINGS_PLACEMENT_FILE_NAME, 820.0, 580.0);
 }
 
-/// 恢复设置中心窗口上次保存的位置与尺寸（若首次打开则保留屏幕居中 1120x820）
-pub fn restore_settings_window_placement(expected_title: &str) -> bool {
-    let Some(saved) = SearchWindowPlacement::load_from_file(
+/// 在隐藏态精准落位设置中心窗口至目标显示器（支持 1:1 原坐标复原与跨屏 DPI 缩放），
+/// 返回 `(restored, want_maximized)`，避免在隐藏态提前调用 `ShowWindow(SW_SHOWMAXIMIZED)` 引发二次跳动。
+pub fn restore_settings_window_placement_and_check_maximized(expected_title: &str) -> (bool, bool) {
+    let saved = SearchWindowPlacement::load_from_file(
         SETTINGS_PLACEMENT_FILE_NAME,
         DEFAULT_SETTINGS_WIDTH_DIP,
         DEFAULT_SETTINGS_HEIGHT_DIP,
         820.0,
         580.0,
-    ) else {
-        return false;
-    };
+    );
     use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
-    use windows::Win32::UI::WindowsAndMessaging::{IsZoomed, SW_RESTORE, SW_SHOWMAXIMIZED};
+    use windows::Win32::UI::WindowsAndMessaging::{IsZoomed, SW_RESTORE};
     let Some(hwnd) = find_own_window_by_title(expected_title) else {
-        return false;
+        return (false, false);
     };
-    unsafe {
+    let want_maximized = unsafe {
         if !IsWindow(hwnd).as_bool() {
-            return false;
+            return (false, false);
         }
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let ui_scale = sync_ui_scale_for_hmonitor(hmon);
         let (device, rc_work, scale) = query_monitor_work_and_scale(hmon);
-        let (x, y, phys_w, phys_h, maximized) = resolve_search_target_rect_phys(
-            Some(&saved),
+        let (x, y, phys_w, phys_h, maximized) = resolve_settings_target_rect_phys_scaled(
+            saved.as_ref(),
             &device,
             rc_work.left,
             rc_work.top,
             rc_work.right,
             rc_work.bottom,
             scale,
+            DEFAULT_SETTINGS_WIDTH_DIP,
+            DEFAULT_SETTINGS_HEIGHT_DIP,
+            820.0,
+            580.0,
+            ui_scale,
         );
         if IsZoomed(hwnd).as_bool() && !maximized {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
-        apply_window_rect_two_stage(hwnd, x, y, phys_w, phys_h, false, false);
-        if maximized {
-            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
-        }
-    }
-    true
+        apply_window_rect_two_stage(hwnd, x, y, phys_w, phys_h, false, true);
+        maximized
+    };
+    (saved.is_some(), want_maximized)
 }
 
-/// 纯几何目标矩形计算（跨多显示器 + 混合 DPI + 拔屏兜底，完整单元测试覆盖）
-pub fn resolve_search_target_rect_phys(
+/// 纯几何目标矩形计算（跨多显示器 + 混合 DPI + 拔屏兜底 + UI 缩放自适应，完整单元测试覆盖）
+pub fn resolve_search_target_rect_phys_scaled(
     saved: Option<&SearchWindowPlacement>,
     target_monitor_device: &str,
     work_left: i32,
@@ -1088,6 +1440,7 @@ pub fn resolve_search_target_rect_phys(
     work_right: i32,
     work_bottom: i32,
     target_scale: f64,
+    ui_scale: f32,
 ) -> (i32, i32, i32, i32, bool) {
     let scale = target_scale.clamp(1.0, 4.0);
     let work_w = (work_right - work_left).max(640);
@@ -1105,7 +1458,8 @@ pub fn resolve_search_target_rect_phys(
             p.maximized,
         ),
         None => {
-            let (aw, ah) = compute_adaptive_search_initial_size_dip(work_w_dip, work_h_dip);
+            let (aw, ah) =
+                compute_adaptive_search_initial_size_dip_scaled(work_w_dip, work_h_dip, ui_scale);
             (aw, ah, false)
         }
     };
@@ -1140,6 +1494,29 @@ pub fn resolve_search_target_rect_phys(
     let x = raw_x.clamp(min_x, max_x);
     let y = raw_y.clamp(min_y, max_y);
     (x, y, phys_w, phys_h, maximized)
+}
+
+/// 纯几何目标矩形计算（默认 1.0 倍率兼容入口，供确定性几何单测复用）
+#[cfg(test)]
+pub fn resolve_search_target_rect_phys(
+    saved: Option<&SearchWindowPlacement>,
+    target_monitor_device: &str,
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    target_scale: f64,
+) -> (i32, i32, i32, i32, bool) {
+    resolve_search_target_rect_phys_scaled(
+        saved,
+        target_monitor_device,
+        work_left,
+        work_top,
+        work_right,
+        work_bottom,
+        target_scale,
+        1.0,
+    )
 }
 
 #[link(name = "shcore")]
@@ -1210,6 +1587,82 @@ fn query_monitor_work_and_scale(
         1.0
     };
     (device, rc_work, scale)
+}
+
+/// 查询指定 `HMONITOR` 的真实物理像素宽高与 DPI 缩放倍率（免疫 DPI 逻辑虚拟化，供高分屏自动缩放使用）
+fn query_monitor_physical_resolution_and_dpi(
+    hmon: windows::Win32::Graphics::Gdi::HMONITOR,
+) -> (i32, i32, f32) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO,
+        MONITORINFOEXW,
+    };
+    let mut dpi_x: u32 = 96;
+    let mut dpi_y: u32 = 96;
+    let hr = unsafe { GetDpiForMonitor(hmon.0, 0, &mut dpi_x, &mut dpi_y) };
+    let dpi_scale = if hr == 0 && dpi_x >= 96 {
+        (dpi_x as f32 / 96.0).clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    let ok = unsafe {
+        GetMonitorInfoW(hmon, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool()
+    };
+    if ok {
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let got_dev = unsafe {
+            EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm)
+                .as_bool()
+        };
+        if got_dev && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0 {
+            return (dm.dmPelsWidth as i32, dm.dmPelsHeight as i32, dpi_scale);
+        }
+        let rw = (mi.monitorInfo.rcMonitor.right - mi.monitorInfo.rcMonitor.left).max(0);
+        let rh = (mi.monitorInfo.rcMonitor.bottom - mi.monitorInfo.rcMonitor.top).max(0);
+        if rw > 0 && rh > 0 {
+            return (rw, rh, dpi_scale);
+        }
+    }
+    (1920, 1080, dpi_scale)
+}
+
+/// 按指定 `HMONITOR` 同步全局 UI 缩放倍率并返回当前生效倍率 (`0.85..=1.50`)
+pub fn sync_ui_scale_for_hmonitor(hmon: windows::Win32::Graphics::Gdi::HMONITOR) -> f32 {
+    if hmon.0.is_null() {
+        return current_ui_scale_factor();
+    }
+    let (phys_w, phys_h, dpi_scale) = query_monitor_physical_resolution_and_dpi(hmon);
+    sync_ui_scale_for_monitor(phys_w, phys_h, dpi_scale)
+}
+
+/// 按当前鼠标光标所在显示器同步全局 UI 缩放倍率并返回最新倍率 (`0.85..=1.50`)
+pub fn sync_ui_scale_for_cursor_monitor() -> f32 {
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        sync_ui_scale_for_hmonitor(hmon)
+    }
+}
+
+/// 按自有窗口标题所在显示器同步全局 UI 缩放倍率；若倍率发生变化返回 `true`（供跨屏拖动即时热刷新）
+pub fn sync_ui_scale_for_window_title(expected_title: &str) -> bool {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    let Some(hwnd) = find_own_window_by_title(expected_title) else {
+        return false;
+    };
+    let prev_bits = current_ui_scale_factor().to_bits();
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let next_factor = sync_ui_scale_for_hmonitor(hmon);
+    next_factor.to_bits() != prev_bits
 }
 
 /// 持久化当前搜索窗口的位置、尺寸、所属显示器与相对比例（在移动/缩放/隐藏/关闭时调用）
@@ -1289,7 +1742,7 @@ fn save_named_window_placement(expected_title: &str, file_name: &str, min_w: f64
 /// 返回 `(restored, want_maximized)`，避免在隐藏态过早调用 `ShowWindowAsync(SW_SHOWMAXIMIZED)` 引发二次闪烁。
 pub fn restore_search_window_placement_and_check_maximized(expected_title: &str) -> (bool, bool) {
     use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
-    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_RESTORE};
+    use windows::Win32::UI::WindowsAndMessaging::{IsZoomed, SW_RESTORE};
     let Some(hwnd) = find_own_window_by_title(expected_title) else {
         return (false, false);
     };
@@ -1297,17 +1750,18 @@ pub fn restore_search_window_placement_and_check_maximized(expected_title: &str)
         if !IsWindow(hwnd).as_bool() {
             return (false, false);
         }
-        // 多虚拟桌面守护：若窗口仍挂在旧虚拟桌面上，先隐藏再显现即可自动迁移至当前活动虚拟桌面，绝不强切桌面！
+        // 多虚拟桌面守护：若窗口仍挂在旧虚拟桌面上，先异步隐藏再显现即可自动迁移至当前活动虚拟桌面，绝不强切桌面，也不重入 WndProc
         if IsWindowVisible(hwnd).as_bool() && !is_hwnd_on_current_virtual_desktop(hwnd) {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            force_hide_hwnd(hwnd);
         }
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let ui_scale = sync_ui_scale_for_hmonitor(hmon);
         let (device, rc_work, scale) = query_monitor_work_and_scale(hmon);
         let saved = SearchWindowPlacement::load_from_default_path();
-        let (x, y, phys_w, phys_h, maximized) = resolve_search_target_rect_phys(
+        let (x, y, phys_w, phys_h, maximized) = resolve_search_target_rect_phys_scaled(
             saved.as_ref(),
             &device,
             rc_work.left,
@@ -1315,10 +1769,11 @@ pub fn restore_search_window_placement_and_check_maximized(expected_title: &str)
             rc_work.right,
             rc_work.bottom,
             scale,
+            ui_scale,
         );
 
-        if windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool() && !maximized {
-            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd, SW_RESTORE);
+        if IsZoomed(hwnd).as_bool() && !maximized {
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
         apply_window_rect_two_stage(hwnd, x, y, phys_w, phys_h, false, true);
         maximized
@@ -1503,27 +1958,41 @@ pub fn primary_monitor_physical_resolution() -> (u32, u32) {
     }
 }
 
-/// 构造无边框置顶悬浮弹窗选项（托盘右键菜单 / 上下文超级面板 / 提醒卡）：
+/// 构造无边框置顶悬浮弹窗选项（绑定锚点所在目标显示器 `display_id` 与同一显示器 `ui_scale`）：
 /// 强制以 `show: false` + 预计算目标锚点坐标隐藏创建，由落位函数在精准坐标处一次性原地显现，
-/// 彻底消灭「先在屏幕正中央闪现、再瞬间跳去托盘旁」的视觉割裂！
-pub fn build_floating_popup_options_at(
+/// 同时确保 GPUI `check_given_bounds` 在高分屏/副屏负坐标下 100% 校验通过、绝不回退巨型默认窗口。
+pub fn build_floating_popup_options_for_anchor(
     title: &str,
     width_px: f32,
     height_px: f32,
+    anchor_x: i32,
+    anchor_y: i32,
     initial_origin_dip: Option<(f32, f32)>,
     cx: &App,
 ) -> WindowOptions {
-    let win_size = size(px(width_px), px(height_px));
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+    let (ax, ay) = resolve_popup_anchor_point(anchor_x, anchor_y);
+    let hmon = unsafe { MonitorFromPoint(POINT { x: ax, y: ay }, MONITOR_DEFAULTTONEAREST) };
+    let ui_scale = sync_ui_scale_for_hmonitor(hmon);
+    let display_id = if hmon.0.is_null() {
+        None
+    } else {
+        Some(gpui_kit::DisplayId::new(hmon.0 as u64))
+    };
+    let eff_w = (width_px * ui_scale).round().max(180.0);
+    let eff_h = (height_px * ui_scale).round().max(120.0);
+    let win_size = size(px(eff_w), px(eff_h));
     let bounds = if let Some((ox, oy)) = initial_origin_dip {
         WindowBounds::Windowed(Bounds::new(point(px(ox), px(oy)), win_size))
     } else {
-        WindowBounds::Windowed(Bounds::centered(None, win_size, cx))
+        WindowBounds::Windowed(Bounds::centered(display_id, win_size, cx))
     };
     let mut titlebar = TitleBar::title_bar_options();
     titlebar.title = Some(title.to_string().into());
     WindowOptions {
         titlebar: Some(titlebar),
         window_bounds: Some(bounds),
+        display_id,
         is_resizable: false,
         is_minimizable: false,
         is_movable: false,
@@ -1535,6 +2004,19 @@ pub fn build_floating_popup_options_at(
     }
 }
 
+/// 构造无边框置顶悬浮弹窗选项（托盘右键菜单 / 上下文超级面板 / 提醒卡）：
+/// 强制以 `show: false` + 预计算目标锚点坐标隐藏创建，由落位函数在精准坐标处一次性原地显现，
+/// 彻底消灭「先在屏幕正中央闪现、再瞬间跳去托盘旁」的视觉割裂！
+pub fn build_floating_popup_options_at(
+    title: &str,
+    width_px: f32,
+    height_px: f32,
+    initial_origin_dip: Option<(f32, f32)>,
+    cx: &App,
+) -> WindowOptions {
+    build_floating_popup_options_for_anchor(title, width_px, height_px, 0, 0, initial_origin_dip, cx)
+}
+
 pub fn build_floating_popup_options(
     title: &str,
     width_px: f32,
@@ -1544,21 +2026,186 @@ pub fn build_floating_popup_options(
     build_floating_popup_options_at(title, width_px, height_px, None, cx)
 }
 
-/// 构造支持 Win11 硬件 5 档表面材质（云母轻透 / 深层云母 / 磨砂亚克力 / 纯净瓷纸 / 护眼暖纸）
-/// 的全窗悬浮 PopUp 配置（用于托盘右键菜单与超级面板）：
-/// - Win11 硬件材质主机：使用 `MicaBackdrop` 预乘透明清屏 + `DWMWCP_ROUND` 硬件圆角裁切，
-///   避免 `Transparent` 触发旧版 `SetWindowCompositionAttribute` 与 `DWMWA_SYSTEMBACKDROP_TYPE` 冲突；
-/// - Win10 / 虚拟机 / RDP 降级主机：自动回退 `Transparent` 走软件圆角实体壳。
-pub fn build_material_popup_options_at(
+/// 构造支持 Win11 硬件 5 档表面材质且严格绑定锚点所在目标显示器的悬浮 PopUp 配置
+pub fn build_material_popup_options_for_anchor(
     title: &str,
     width_px: f32,
     height_px: f32,
+    anchor_x: i32,
+    anchor_y: i32,
     initial_origin_dip: Option<(f32, f32)>,
     cx: &App,
 ) -> WindowOptions {
-    let mut opts = build_floating_popup_options_at(title, width_px, height_px, initial_origin_dip, cx);
+    let mut opts = build_floating_popup_options_for_anchor(
+        title,
+        width_px,
+        height_px,
+        anchor_x,
+        anchor_y,
+        initial_origin_dip,
+        cx,
+    );
     opts.window_background = desired_gpui_popup_background_appearance();
     opts
+}
+
+/// 探测当前进程是否以 Windows 管理员提权运行（用于识别 UIPI 跨权限拖放隔离）
+pub fn is_current_process_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::OpenProcessToken;
+
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    }
+}
+
+/// 为处于管理员提权状态的 GPUI 窗口挂载 UIPI 穿透文件拖放桥（WM_DROPFILES）：
+/// - 非管理员态：100% 保留 GPUI 原生 OLE `.on_drop::<ExternalPaths>` 零干扰；
+/// - 管理员提权态：Windows UIPI 默认拦截普通桌面/资源管理器向高权限窗发起的 OLE Drag&Drop；
+///   此处自动撤销高权限 OLE IDropTarget (`RevokeDragDrop`)，显式放行 `WM_DROPFILES` /
+///   `WM_COPYDATA` / `WM_COPYGLOBALDATA(0x0049)` 并挂载 `DragAcceptFiles` + 子类化接收器，
+///   保障从桌面/资源管理器直接拖入 `.exe` / `.lnk` / 文件夹 100% 穿透生效且原样保留 `.lnk`。
+pub fn install_elevated_uipi_drop_bridge<F>(expected_title: &str, on_drop: F) -> bool
+where
+    F: Fn(Vec<std::path::PathBuf>) + Send + Sync + 'static,
+{
+    if !is_current_process_elevated() {
+        return false;
+    }
+    let Some(hwnd) = find_own_window_by_title(expected_title) else {
+        return false;
+    };
+    if hwnd.0.is_null() || !unsafe { IsWindow(hwnd).as_bool() } {
+        return false;
+    }
+
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use windows::core::PCSTR;
+    use windows::Win32::Foundation::{LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows::Win32::UI::Shell::{
+        DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, RemoveWindowSubclass,
+        SetWindowSubclass, HDROP,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ChangeWindowMessageFilterEx, CHANGEFILTERSTRUCT, MSGFLT_ALLOW, WM_COPYDATA, WM_DROPFILES,
+        WM_NCDESTROY,
+    };
+
+    const ELEVATED_DROP_SUBCLASS_ID: usize = 0x5433_4B44;
+    const WM_COPYGLOBALDATA_CODE: u32 = 0x0049;
+
+    type DropCb = Arc<dyn Fn(Vec<std::path::PathBuf>) + Send + Sync + 'static>;
+    static CALLBACKS: OnceLock<Mutex<HashMap<isize, DropCb>>> = OnceLock::new();
+
+    unsafe extern "system" fn elevated_drop_subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _uid: usize,
+        _ref_data: usize,
+    ) -> LRESULT {
+        let raw = hwnd.0 as isize;
+        if msg == WM_DROPFILES {
+            let hdrop = HDROP(wparam.0 as *mut std::ffi::c_void);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; (len as usize) + 1];
+                let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                if copied > 0 {
+                    let s = String::from_utf16_lossy(&buf[..copied as usize]);
+                    if !s.trim().is_empty() {
+                        paths.push(std::path::PathBuf::from(s));
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if !paths.is_empty() {
+                if let Some(cb) = CALLBACKS
+                    .get()
+                    .and_then(|m| m.lock().ok())
+                    .and_then(|g| g.get(&raw).cloned())
+                {
+                    cb(paths);
+                }
+            }
+            return LRESULT(0);
+        }
+        if msg == WM_NCDESTROY {
+            if let Some(m) = CALLBACKS.get() {
+                if let Ok(mut g) = m.lock() {
+                    g.remove(&raw);
+                }
+            }
+            let _ = RemoveWindowSubclass(
+                hwnd,
+                Some(elevated_drop_subclass_proc),
+                ELEVATED_DROP_SUBCLASS_ID,
+            );
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    let raw = hwnd.0 as isize;
+    let map = CALLBACKS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut g) = map.lock() {
+        g.insert(raw, Arc::new(on_drop));
+    }
+
+    unsafe {
+        // 撤销 GPUI 原生注册的高权限 OLE IDropTarget，确保系统切换至已放行 UIPI 的 WM_DROPFILES 通道
+        if let Ok(ole32) = GetModuleHandleA(PCSTR(b"ole32.dll\0".as_ptr())) {
+            if let Some(proc_fn) = GetProcAddress(ole32, PCSTR(b"RevokeDragDrop\0".as_ptr())) {
+                let revoke: unsafe extern "system" fn(HWND) -> i32 = std::mem::transmute(proc_fn);
+                let _ = revoke(hwnd);
+            }
+        }
+        let mut cfs = CHANGEFILTERSTRUCT {
+            cbSize: std::mem::size_of::<CHANGEFILTERSTRUCT>() as u32,
+            ..Default::default()
+        };
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, Some(&mut cfs));
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, Some(&mut cfs));
+        let _ = ChangeWindowMessageFilterEx(
+            hwnd,
+            WM_COPYGLOBALDATA_CODE,
+            MSGFLT_ALLOW,
+            Some(&mut cfs),
+        );
+        DragAcceptFiles(hwnd, true);
+        SetWindowSubclass(
+            hwnd,
+            Some(elevated_drop_subclass_proc),
+            ELEVATED_DROP_SUBCLASS_ID,
+            0,
+        )
+        .as_bool()
+    }
 }
 
 #[cfg(test)]
@@ -1655,5 +2302,157 @@ mod tests {
         // 极窄小屏 800x540 -> 安全夹紧留边不越界
         let (w4, h4) = compute_adaptive_search_initial_size_dip(800.0, 540.0);
         assert!(w4 <= 752.0 && h4 <= 492.0 && w4 >= 640.0 && h4 >= 440.0);
+    }
+
+    #[test]
+    fn settings_window_placement_centers_initially_and_restores_without_jump() {
+        // 1. 首次无记忆：严格在目标屏居中（而非搜索窗偏上的 28%）
+        let (x0, y0, w0, h0, m0) = resolve_settings_target_rect_phys(
+            None,
+            "\\\\.\\DISPLAY1",
+            0,
+            0,
+            2560,
+            1392,
+            1.5,
+            DEFAULT_SETTINGS_WIDTH_DIP,
+            DEFAULT_SETTINGS_HEIGHT_DIP,
+            820.0,
+            580.0,
+        );
+        assert!(!m0);
+        assert_eq!(w0, 1680); // 1120 * 1.5
+        assert_eq!(h0, 1230); // 820 * 1.5
+        assert_eq!(x0, (2560 - 1680) / 2);
+        assert_eq!(y0, (1392 - 1230) / 2);
+
+        // 2. 同屏关闭重开：1:1 像素零漂移原坐标复原
+        let saved = SearchWindowPlacement {
+            version: 1,
+            width_dip: 1040.0,
+            height_dip: 740.0,
+            rel_x: 0.15,
+            rel_y: 0.22,
+            last_monitor_device: "\\\\.\\DISPLAY1".to_string(),
+            abs_left_px: 188,
+            abs_top_px: 96,
+            has_abs_pos: true,
+            maximized: false,
+        };
+        let (x1, y1, w1, h1, m1) = resolve_settings_target_rect_phys(
+            Some(&saved),
+            "\\\\.\\DISPLAY1",
+            0,
+            0,
+            2560,
+            1392,
+            1.5,
+            DEFAULT_SETTINGS_WIDTH_DIP,
+            DEFAULT_SETTINGS_HEIGHT_DIP,
+            820.0,
+            580.0,
+        );
+        assert_eq!((x1, y1, w1, h1, m1), (188, 96, 1560, 1110, false));
+    }
+
+    #[test]
+    fn scaled_window_sizes_expand_on_hidpi_and_clamp_safely_within_work_area() {
+        // 1. 标准应用窗 (To Do / QuickLook / 翻译工作台)：2.5K@150% (1706x1018 DIP) 下按 1.12x 同比放大
+        let (tw, th) = compute_scaled_window_size_dip(1120.0, 720.0, 330.0, 420.0, 1706.0, 1018.0, 1.12);
+        assert_eq!(tw, (1120.0 * 1.12_f32).round());
+        assert_eq!(th, (720.0 * 1.12_f32).round());
+        assert!(tw <= 1706.0 - 32.0 && th <= 1018.0 - 32.0);
+
+        // 2. 窄屏 1366x728 即便用户手动设置 150% 缩放也绝不越屏
+        let (nw, nh) = compute_scaled_window_size_dip(1120.0, 820.0, 820.0, 580.0, 1366.0, 728.0, 1.50);
+        assert!(nw <= 1366.0 - 32.0 && nh <= 728.0 - 32.0);
+
+        // 3. 搜索命令面板在 2.5K@150% 自动 1.12x 时宽敞舒展，且窄屏 150% 安全钳制
+        let (sw1, sh1) = compute_adaptive_search_initial_size_dip_scaled(1706.0, 1018.0, 1.12);
+        let (sw_base, sh_base) = compute_adaptive_search_initial_size_dip(1706.0, 1018.0);
+        assert!(sw1 > sw_base && sh1 > sh_base);
+        assert!(sw1 <= 1706.0 - 48.0 && sh1 <= 1018.0 - 48.0);
+
+        let (sw_small, sh_small) = compute_adaptive_search_initial_size_dip_scaled(1366.0, 728.0, 1.50);
+        assert!(sw_small <= 1366.0 - 48.0 && sh_small <= 728.0 - 48.0);
+
+        // 4. 设置中心首次打开在 4K@200% (1920x1050 DIP -> 3840x2100 phys) 1.12x 时同比放大并严格居中于工作区
+        let (sx, sy, sw_phys, sh_phys, smax) = resolve_settings_target_rect_phys_scaled(
+            None,
+            "\\\\.\\DISPLAY1",
+            0,
+            0,
+            3840,
+            2100,
+            2.0,
+            DEFAULT_SETTINGS_WIDTH_DIP,
+            DEFAULT_SETTINGS_HEIGHT_DIP,
+            820.0,
+            580.0,
+            1.12,
+        );
+        assert!(!smax);
+        assert_eq!(sw_phys, ((1120.0 * 1.12_f32).round() * 2.0) as i32);
+        assert_eq!(sh_phys, ((820.0 * 1.12_f32).round() * 2.0) as i32);
+        assert!(sx >= 0 && sx + sw_phys <= 3840);
+        assert!(sy >= 0 && sy + sh_phys <= 2100);
+
+        // 5. 搜索面板首次打开 1.25x 物理尺寸不越出工作区
+        let (qx, qy, qw_phys, qh_phys, _) = resolve_search_target_rect_phys_scaled(
+            None,
+            "\\\\.\\DISPLAY1",
+            0,
+            0,
+            2560,
+            1392,
+            1.5,
+            1.25,
+        );
+        assert!(qx >= 0 && qx + qw_phys <= 2560);
+        assert!(qy >= 0 && qy + qh_phys <= 1392);
+    }
+
+    #[test]
+    fn superpanel_origin_dip_stays_within_bounds_at_150_dpi_and_negative_secondary_monitor() {
+        // 1. 复现并断言根治：3456x2160 @ 150% DPI（工作区高 2088px），光标在右下角 (3100, 1800)
+        //    使用真实 scale=1.5 计算时，逻辑矩形中心点乘回 1.5 严格落在工作区内（绝不触发 GPUI default_bounds 巨窗）
+        let (ox, oy) = compute_popup_origin_dip_with_scale(
+            3100, 1800, 0, 0, 3456, 2088, 392.0, 430.0, 1.5, 1.0, false,
+        );
+        let center_phys_x = ((ox + 392.0 / 2.0) * 1.5) as i32;
+        let center_phys_y = ((oy + 430.0 / 2.0) * 1.5) as i32;
+        assert!(
+            (0..3456).contains(&center_phys_x),
+            "超级面板中心 X={center_phys_x} 越界 (ox={ox})"
+        );
+        assert!(
+            (0..2088).contains(&center_phys_y),
+            "超级面板中心 Y={center_phys_y} 越界 (oy={oy})"
+        );
+        // 且整窗物理边界完全钳制在工作区内
+        assert!(ox >= 0.0 && (ox + 392.0) * 1.5 <= 3456.0);
+        assert!(oy >= 0.0 && (oy + 430.0) * 1.5 <= 2088.0);
+
+        // 对照验证旧 Bug：若错误硬编码 scale=1.0，乘回真实 DPI 1.5 后必定越出 3456x2088 屏幕
+        let (bad_ox, bad_oy) = compute_popup_origin_dip_with_scale(
+            3100, 1800, 0, 0, 3456, 2088, 392.0, 430.0, 1.0, 1.0, false,
+        );
+        assert!(((bad_ox + 392.0 / 2.0) * 1.5) as i32 >= 3456);
+        assert!(bad_oy >= 0.0);
+
+        // 2. 多屏负坐标副屏：(-1920, 0, 0, 1040) @ 100% DPI，光标 (-100, 950)
+        let (sx, sy) = compute_popup_origin_dip_with_scale(
+            -100, 950, -1920, 0, 0, 1040, 392.0, 430.0, 1.0, 1.0, false,
+        );
+        assert!(sx >= -1920.0 && sx + 392.0 <= 0.0);
+        assert!(sy >= 0.0 && sy + 430.0 <= 1040.0);
+
+        // 3. 无效 scale（0.0 / 负数 / NaN）兜底不崩溃、不产生 NaN/Inf
+        for bad_scale in [0.0_f64, -1.5_f64, f64::NAN] {
+            let (fx, fy) = compute_popup_origin_dip_with_scale(
+                1000, 600, 0, 0, 1920, 1040, 392.0, 430.0, bad_scale, 1.0, false,
+            );
+            assert!(fx.is_finite() && fy.is_finite());
+        }
     }
 }

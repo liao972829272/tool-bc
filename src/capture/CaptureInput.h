@@ -12,6 +12,8 @@
 
 namespace tools3000::capture {
 
+enum class ScrollMode;
+
 class CaptureInput {
 public:
     void initialize(HWND hwnd, CaptureState& state, CaptureRenderer& renderer,
@@ -28,7 +30,8 @@ public:
 
     void openDropdownMenu(DropdownType type, const D2D1_RECT_F& anchorRect);
     void commitDropdownSelection(DropdownType type, int id);
-    void executeToolbarCommand(const ToolbarButton& button);
+    void executeToolbarCommand(const ToolbarButton& button, bool pointerClick = false);
+    void launchScrollCaptureWithMode(ScrollMode mode);
     void updateHoverCursor(POINT point);
     bool applyHistoryRegionSelection(HWND hwnd, bool stepNewer);
     bool applyExplicitRegionSelection(HWND hwnd, const RECT& rawScreenRect, const std::string& labelUtf8 = {});
@@ -48,6 +51,14 @@ private:
     
     ToolbarButton* hitTestToolbar(POINT point);
     void rebuildToolbarButtons(const D2D1_RECT_F& selectionRect);
+    void beginToolbarButtonPress(HWND hwnd, const ToolbarButton& button, int buttonIndex,
+                                 bool isSubmenu, bool openShapeModeDropdown);
+    void completeToolbarButtonPress(HWND hwnd, POINT releasePt);
+    void cancelToolbarButtonPress();
+    bool applyToolbarInPlaceToggle(bool restoreAll, std::string_view hideCustomId = {});
+    void handleToolbarMiddleClick(POINT mpt);
+    bool handleToolbarPanelClick(POINT point, bool release);
+    void handleToolbarRightClick(HWND hwnd, POINT rpt);
     void pickCustomColor();
     
     void setCurrentTool(MarkupTool tool);
@@ -61,6 +72,11 @@ private:
     void beginMarkup(POINT point);
     void updateMarkup(POINT point);
     void finishMarkup(POINT point);
+    void applyEraserStrokeStep(POINT screenPt);
+    void applyExactSelectionDimensions(HWND hwnd, int targetW, int targetH);
+    void beginSizeInlineEdit(HWND hwnd);
+    void commitSizeInlineEdit(HWND hwnd);
+    void cancelSizeInlineEdit();
     void finalizeMultiPointLine(bool commit);
     void commitPendingMarkupForDelivery();
     void triggerQuickSave();
@@ -98,9 +114,16 @@ private:
     void updateHoverMenuStateOnMouseMove(HWND hwnd, POINT pt, bool isAnyDragActive);
     void handleHoverMenuTimer(HWND hwnd);
     void cancelHoverMenuTimers(HWND hwnd) noexcept;
+    void syncDpiToCurrentSelectionMonitor(HWND hwnd, bool resetToolbarAnchor);
     D2D1_RECT_F currentSelectionRect() const;
 
     LRESULT handleMouseMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    bool handleCollageMessage(HWND hwnd, UINT msg, WPARAM key, LPARAM pos);
+    bool updateCollageHoverCursor(POINT point);
+    void handleCollageKeyTransition(UINT msg, WPARAM wParam);
+    bool collageCtrlPressed(WPARAM flags) const;
+    bool tryStartCollageFromPointer(POINT point, WPARAM wParam);
+    void startCollage(const POINT* dragOrigin);
     LRESULT handleKeyAndWheelMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     HWND m_hwnd = nullptr;
@@ -111,6 +134,8 @@ private:
     WindowElementDetector m_elementDetector;
     HWND m_lastDetectedTopHwnd = nullptr;
     HMONITOR m_lastDpiMonitor = nullptr;
+    HMONITOR m_collageCursorMonitor = nullptr;
+    HCURSOR m_collageCrosshair = nullptr; // borrowed from the F1 cursor cache
     POINT m_lastDetectScreenPt{INT_MIN, INT_MIN};
     bool m_hasAsyncRefinedActive = false;
     bool m_awaitingCrossWindowFirstAsync = false;

@@ -2,10 +2,12 @@
 // CaptureInputKeyboard.cpp — 截图键盘快捷键、IME 输入法、滚轮与渲染定时器消息子模块
 // ─────────────────────────────────────────────────────────────────────────────
 
+#include "capture/CaptureBindings.h"
 #include <algorithm>
 #include "core/i18n/UiI18n.h"
 #include <windowsx.h>
 #include "capture/CaptureInputInternal.h"
+#include "capture/NumberBadgeMetrics.h"
 #include "capture/CaptureOverlay.h"
 #include "capture/CaptureHistory.h"
 #include "capture/CaptureRegionHistory.h"
@@ -104,12 +106,12 @@ bool CaptureInput::applyExplicitRegionSelection(
     }
 
     if (HMONITOR hMon = MonitorFromRect(&screenRect, MONITOR_DEFAULTTONEAREST)) {
-        const UINT dpiX = tools3000::core::dpi::effectiveDpiForMonitor(hMon);
-        const float newScale = tools3000::core::dpi::scaleForDpi(dpiX);
+        const float newScale = tools3000::core::WinUtils::getUiScaleForMonitor(hMon);
         if (std::abs(newScale - m_state->dpiScale) >= 0.01f) {
             m_state->dpiScale = newScale;
             if (!m_renderer->updateDpiScale(newScale)) {
-                LOG_WARN("Failed to update capture overlay DPI resources for explicit region: dpi={}", dpiX);
+                LOG_WARN("Failed to update capture overlay DPI resources for explicit region: dpi={}",
+                         static_cast<UINT>(std::lround(newScale * 96.0f)));
             }
         }
     }
@@ -315,6 +317,30 @@ LRESULT CaptureInput::handleKeyAndWheelMessage(HWND hwnd, UINT msg, WPARAM wPara
         }
 
         case WM_CHAR: {
+            if (this && m_state->sizeInlineEdit.active) {
+                const wchar_t ch = static_cast<wchar_t>(wParam);
+                auto& edit = m_state->sizeInlineEdit;
+                if (ch >= L'0' && ch <= L'9') {
+                    std::wstring& buf = edit.editingHeight ? edit.heightBuf : edit.widthBuf;
+                    if (edit.replaceOnFirstDigit) {
+                        buf.clear();
+                        edit.replaceOnFirstDigit = false;
+                    }
+                    if (buf.size() < 5u) {
+                        buf.push_back(ch);
+                    }
+                    edit.lastInputTick = GetTickCount();
+                    m_renderer->invalidate();
+                } else if (ch == L'x' || ch == L'X' || ch == L'*' || ch == L'\u00D7' || ch == L' ' || ch == L',') {
+                    if (!edit.editingHeight) {
+                        edit.editingHeight = true;
+                        edit.replaceOnFirstDigit = true;
+                        edit.lastInputTick = GetTickCount();
+                        m_renderer->invalidate();
+                    }
+                }
+                return 0;
+            }
             if (this && m_state->activeElement && m_state->activeElement->tool == MarkupTool::Text && m_state->activeElement->isEditing) {
                 wchar_t ch = static_cast<wchar_t>(wParam);
                 if (ch == 0x08 || ch == 0x7F) { // Backspace / Ctrl+Backspace
@@ -848,6 +874,57 @@ LRESULT CaptureInput::handleKeyAndWheelMessage(HWND hwnd, UINT msg, WPARAM wPara
                         tools3000::core::ConfigManager::instance().set<double>(
                             "/capture/markup/text/fontSize", static_cast<double>(newLogical));
                     }
+                } else if (effectiveTool == MarkupTool::Eraser) {
+                    const int step = (zDelta > 0) ? 2 : -2;
+                    m_state->eraserRadius = std::clamp(m_state->eraserRadius + step, 8, 60);
+                    if (m_state->stylePopover.type == StylePopoverType::EraserStyle) {
+                        m_state->stylePopover.sliderValue = m_state->eraserRadius;
+                    }
+                    if (showWheelToast) {
+                        showWheelFeedbackToast(
+                            (tools3000::core::trWCstrFor(zh, L"橡皮擦半径: ", L"Eraser Radius: ")) +
+                            std::to_wstring(m_state->eraserRadius) + L" px");
+                    }
+                } else if (m_state->effectFreehandMode &&
+                           (effectiveTool == MarkupTool::Mosaic ||
+                            effectiveTool == MarkupTool::Blur ||
+                            effectiveTool == MarkupTool::Inpaint)) {
+                    const int step = (zDelta > 0) ? 2 : -2;
+                    m_state->effectBrushWidth = std::clamp(m_state->effectBrushWidth + step, 8, 64);
+                    if (m_state->stylePopover.type == StylePopoverType::EffectBrushStyle) {
+                        m_state->stylePopover.sliderValue = m_state->effectBrushWidth;
+                    }
+                    if (m_state->activeElement && m_state->activeElement->isFreehandMask &&
+                        (m_state->activeElement->tool == MarkupTool::Mosaic ||
+                         m_state->activeElement->tool == MarkupTool::Blur ||
+                         m_state->activeElement->tool == MarkupTool::Inpaint)) {
+                        pushCoalescedElementUndo(*m_state, 450);
+                        m_state->activeElement->thickness = static_cast<float>(m_state->effectBrushWidth);
+                        m_state->markup.invalidateFilterAndUnderlayCache();
+                    }
+                    if (showWheelToast) {
+                        showWheelFeedbackToast(
+                            (tools3000::core::trWCstrFor(zh, L"涂抹笔刷: ", L"Brush Width: ")) +
+                            std::to_wstring(m_state->effectBrushWidth) + L" px");
+                    }
+                } else if (effectiveTool == MarkupTool::Number) {
+                    const float curThick = (m_state->activeElement && m_state->activeElement->tool == MarkupTool::Number)
+                        ? m_state->activeElement->thickness : static_cast<float>(m_state->currentStrokeWidth);
+                    const float curExplicit = (m_state->activeElement && m_state->activeElement->tool == MarkupTool::Number)
+                        ? m_state->activeElement->numberSizeScale : m_state->currentNumberSizeScale;
+                    const float nextScale = stepNumberSizeScale(resolveNumberSizeScale(curThick, curExplicit), delta);
+                    m_state->currentNumberSizeScale = nextScale;
+                    m_state->currentStrokeWidth = std::clamp(static_cast<int>(std::lround((nextScale - 0.76f) / 0.08f)), 1, 28);
+                    m_state->saveCurrentToToolFamily(effectiveTool);
+                    if (m_state->activeElement && m_state->activeElement->tool == MarkupTool::Number) {
+                        pushCoalescedElementUndo(*m_state, 450);
+                        m_state->activeElement->numberSizeScale = nextScale;
+                        m_state->activeElement->thickness = static_cast<float>(m_state->currentStrokeWidth);
+                    }
+                    if (showWheelToast) {
+                        showWheelFeedbackToast(
+                            (tools3000::core::trWCstrFor(zh, L"序号大小: ", L"Step Size: ")) + formatNumberSizeLabel(nextScale));
+                    }
                 } else {
                     const int maxW = (m_state->sliderPopup.type == SliderPopupType::MosaicBlockSize ||
                                       effectiveTool == MarkupTool::Mosaic ||
@@ -962,7 +1039,60 @@ LRESULT CaptureInput::handleKeyAndWheelMessage(HWND hwnd, UINT msg, WPARAM wPara
             CaptureShortcutPolicy::updateShiftTapOnKeyDown(
                 m_state->shiftTapCandidate, wParam, isAutoRepeat, ctrl, alt);
 
+            if (wParam == VK_ESCAPE && m_state->toolbarCustomizer.visible) {
+                m_state->toolbarCustomizer.resetPopover();
+                m_renderer->invalidate();
+                updateHoverCursor(m_state->currentCursor);
+                return 0;
+            }
             const auto keyCtx = CaptureShortcutPolicy::snapshotFromState(*m_state);
+            // 原地精确尺寸输入模式优先接管键盘，Esc 仅退出尺寸输入而绝不取消整个截图
+            if (m_state->sizeInlineEdit.active) {
+                auto& edit = m_state->sizeInlineEdit;
+                if (wParam == VK_ESCAPE) {
+                    cancelSizeInlineEdit();
+                    return 0;
+                }
+                if (wParam == VK_RETURN) {
+                    commitSizeInlineEdit(hwnd);
+                    return 0;
+                }
+                if (wParam == VK_TAB) {
+                    edit.editingHeight = !edit.editingHeight;
+                    edit.replaceOnFirstDigit = true;
+                    edit.lastInputTick = GetTickCount();
+                    m_renderer->invalidate();
+                    return 0;
+                }
+                if (wParam == VK_LEFT) {
+                    edit.editingHeight = false;
+                    edit.replaceOnFirstDigit = false;
+                    edit.lastInputTick = GetTickCount();
+                    m_renderer->invalidate();
+                    return 0;
+                }
+                if (wParam == VK_RIGHT) {
+                    edit.editingHeight = true;
+                    edit.replaceOnFirstDigit = false;
+                    edit.lastInputTick = GetTickCount();
+                    m_renderer->invalidate();
+                    return 0;
+                }
+                if (wParam == VK_BACK) {
+                    std::wstring& buf = edit.editingHeight ? edit.heightBuf : edit.widthBuf;
+                    edit.replaceOnFirstDigit = false;
+                    if (!buf.empty()) {
+                        buf.pop_back();
+                    } else if (edit.editingHeight) {
+                        edit.editingHeight = false;
+                    }
+                    edit.lastInputTick = GetTickCount();
+                    m_renderer->invalidate();
+                    return 0;
+                }
+                // 其余按键在精确尺寸编辑态下拦截，避免误触发 R/M/E/Space 等全局工具快捷键
+                return 0;
+            }
             if (m_state->isDrawingMultiPointLine && !ctrl && !alt) {
                 if (wParam == VK_BACK || wParam == VK_DELETE) {
                     if (MultiPointLinePolicy::popLastVertex(*m_state)) {
@@ -1047,11 +1177,32 @@ LRESULT CaptureInput::handleKeyAndWheelMessage(HWND hwnd, UINT msg, WPARAM wPara
                     return 0;
                 }
             }
+            // '?' (Shift+/) 一键在「极简核心提示条 / 完整快捷键速查表」之间平滑切换，
+            // 优先于 '/' 历史回放，且忽略长按自动连发以防闪烁抖动。
+            if (!ctrl && !alt && !win && shift && wParam == VK_OEM_2 &&
+                keyCtx.overlayState != OverlayState::Idle &&
+                !keyCtx.editingText &&
+                !m_state->historyMode) {
+                if (!isAutoRepeat && m_state->options.showShortcutHints) {
+                    if (!ShortcutHintOverlay::instance().isVisible()) {
+                        syncShortcutHintContext();
+                    }
+                    ShortcutHintOverlay::instance().toggleExpanded();
+                    m_state->toolbarLayoutValid = false;
+                    m_renderer->invalidate();
+                }
+                return 0;
+            }
             const auto actionShortcuts = loadCaptureActionShortcutsFromConfig();
+            const bool bindable = hasSelection && keyCtx.mode==OverlayMode::Screenshot &&
+                !keyCtx.editingText && !keyCtx.historyMode && !m_state->isMarking &&
+                !m_state->isManipulating && !m_state->isDrawingMultiPointLine &&
+                m_state->dropdownMenu.type==DropdownType::None;
+            const auto* bound = bindable ? bindings::match(bindings::Scope::Shot,wParam,ctrl,shift,alt,win) : nullptr;
             const bool matchesSelectedCoreAction =
                 hasSelection && (keyCtx.mode == OverlayMode::Screenshot) &&
                 !keyCtx.editingText && !m_state->historyMode &&
-                (actionShortcuts.pin.matches(wParam, ctrl, shift, alt, win) ||
+                (bound || actionShortcuts.pin.matches(wParam, ctrl, shift, alt, win) ||
                  actionShortcuts.ocr.matches(wParam, ctrl, shift, alt, win) ||
                  actionShortcuts.translate.matches(wParam, ctrl, shift, alt, win) ||
                  (!m_state->isLongImageMode() && actionShortcuts.scrollCapture.matches(wParam, ctrl, shift, alt, win)));
@@ -1085,8 +1236,31 @@ LRESULT CaptureInput::handleKeyAndWheelMessage(HWND hwnd, UINT msg, WPARAM wPara
                     return 0;
                 }
             }
-            const auto decision = CaptureShortcutPolicy::resolveKeyDown(
+            auto decision = CaptureShortcutPolicy::resolveKeyDown(
                 keyCtx, wParam, ctrl, shift, alt, actionShortcuts, win);
+            if (bound) {
+                const auto id = bound->id;
+                // Legacy configurable actions already use the context-aware policy.
+                if (id=="record" || id=="collage") {
+                    ToolbarButton button{};
+                    if (!isAutoRepeat && !m_state->isLongImageMode() && captureToolForId(*m_state,id,button)
+                        && isToolbarButtonEnabled(button,*m_state)) executeToolbarCommand(button);
+                    return 0;
+                }
+                if (id=="eraser") {
+                    if (!isAutoRepeat) toggleOrSetTool(MarkupTool::Eraser);
+                    return 0;
+                }
+                if (id!="pin" && id!="ocr" && id!="qrcode" && id!="translate" && id!="scroll" &&
+                    bindings::get(id).canonical!=bound->initial) {
+                    // Resolve the command through the original guards without synthesizing keyboard events.
+                    const auto builtin = parseCaptureActionShortcut(bound->initial);
+                    decision = CaptureShortcutPolicy::resolveKeyDown(keyCtx,builtin.vk,builtin.ctrl,
+                        builtin.shift,builtin.alt,CaptureActionShortcuts{},builtin.win);
+                }
+            } else if (bindable && bindings::replacesDefault(wParam,ctrl,shift,alt,win)) {
+                return 0;
+            }
 
             switch (decision.action) {
                 case CaptureShortcutAction::None:
@@ -1397,6 +1571,16 @@ LRESULT CaptureInput::handleKeyAndWheelMessage(HWND hwnd, UINT msg, WPARAM wPara
                             tools3000::core::ConfigManager::instance().set<double>(
                                 "/capture/markup/text/fontSize", static_cast<double>(newLogical));
                         }
+                    } else if (m_state->activeElement && m_state->activeElement->tool == MarkupTool::Number) {
+                        const float nextScale = stepNumberSizeScale(
+                            resolveNumberSizeScale(m_state->activeElement->thickness, m_state->activeElement->numberSizeScale),
+                            decision.intDelta);
+                        pushCoalescedElementUndo(*m_state, 450);
+                        m_state->currentNumberSizeScale = nextScale;
+                        m_state->activeElement->numberSizeScale = nextScale;
+                        m_state->currentStrokeWidth = std::clamp(static_cast<int>(std::lround((nextScale - 0.76f) / 0.08f)), 1, 28);
+                        m_state->activeElement->thickness = static_cast<float>(m_state->currentStrokeWidth);
+                        m_renderer->markMarkupDirty();
                     } else {
                         m_state->currentStrokeWidth = std::clamp(m_state->currentStrokeWidth + decision.intDelta, 1, 60);
                         if (m_state->activeElement) {

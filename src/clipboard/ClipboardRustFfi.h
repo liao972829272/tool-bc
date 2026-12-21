@@ -39,6 +39,8 @@ int32_t t3k_clip_toggle_pin(uint64_t id);
 int32_t t3k_clip_delete_item(uint64_t id);
 uint32_t t3k_clip_delete_items_batch(const uint64_t* ids, uint32_t count, int32_t skip_pinned);
 int32_t t3k_clip_update_item_text(uint64_t id, const char* new_text_utf8);
+int32_t t3k_clip_set_item_note(uint64_t id, const char* note_utf8);
+uint32_t t3k_clip_set_note_by_hash(const char* content_hash_utf8, const char* note_utf8);
 
 char* t3k_clip_list_groups_json();
 char* t3k_clip_create_group(const char* name_utf8);
@@ -50,6 +52,25 @@ uint32_t t3k_clip_clear_history(int32_t keep_pinned);
 uint32_t t3k_clip_prune(uint32_t max_items, uint32_t max_days);
 char* t3k_clip_stats_json();
 void t3k_clip_free_string(char* ptr);
+
+char* t3k_clipboard_export_filtered_json(
+    int32_t include_text,
+    int32_t include_color,
+    int32_t include_image,
+    int32_t include_file,
+    uint64_t max_image_bytes,
+    uint64_t max_total_image_bytes,
+    uint32_t max_items);
+
+int32_t t3k_clipboard_import_filtered_json(
+    const char* payload_json_utf8,
+    int32_t include_text,
+    int32_t include_color,
+    int32_t include_image,
+    int32_t include_file,
+    char** out_error_utf8);
+
+void t3k_clipboard_free_string(char* ptr);
 
 }  // extern "C"
 

@@ -1980,6 +1980,48 @@ TEST(CinemaZoomEngineContractTest, ZoomLevelClampingAndWheelStep) {
     EXPECT_FLOAT_EQ(CinemaZoomEngine::stepZoomWheel(1.25f, -WHEEL_DELTA), 1.25f);
 }
 
+TEST(CinemaZoomEngineContractTest, Issue164VisibleViewportAndZoomLaserQuickDrawPolicy) {
+    using tools3000::ui::CinemaZoomEngine;
+    using tools3000::ui::ScreenAnnotatorOverlay;
+
+    // 1. 放大态实时可见逻辑视口矩形精确计算
+    const RECT vp2x = CinemaZoomEngine::computeZoomVisibleViewportRect(480, 270, 2.0f, 1920, 1080);
+    EXPECT_EQ(vp2x.left, 480);
+    EXPECT_EQ(vp2x.top, 270);
+    EXPECT_EQ(vp2x.right, 1440);
+    EXPECT_EQ(vp2x.bottom, 810);
+
+    const RECT vp4x = CinemaZoomEngine::computeZoomVisibleViewportRect(100, 50, 4.0f, 1920, 1080);
+    EXPECT_EQ(vp4x.right - vp4x.left, 480);
+    EXPECT_EQ(vp4x.bottom - vp4x.top, 270);
+
+    // 2. 落笔跟焦锁镜开关往返幂等
+    auto& zoom = CinemaZoomEngine::instance();
+    EXPECT_FALSE(zoom.isFollowCursorPaused());
+    zoom.setFollowCursorPaused(true);
+    EXPECT_TRUE(zoom.isFollowCursorPaused());
+    zoom.setFollowCursorPaused(false);
+    EXPECT_FALSE(zoom.isFollowCursorPaused());
+
+    // 3. 瞬态激光画圈驻留 2500ms + 350ms 平滑淡出不透明度曲线
+    EXPECT_FLOAT_EQ(ScreenAnnotatorOverlay::computeZoomLaserStrokeOpacity(0, 2500, 350), 1.0f);
+    EXPECT_FLOAT_EQ(ScreenAnnotatorOverlay::computeZoomLaserStrokeOpacity(2500, 2500, 350), 1.0f);
+    const float midFade = ScreenAnnotatorOverlay::computeZoomLaserStrokeOpacity(2675, 2500, 350);
+    EXPECT_GT(midFade, 0.05f);
+    EXPECT_LT(midFade, 0.95f);
+    EXPECT_FLOAT_EQ(ScreenAnnotatorOverlay::computeZoomLaserStrokeOpacity(2850, 2500, 350), 0.0f);
+    EXPECT_FLOAT_EQ(ScreenAnnotatorOverlay::computeZoomLaserStrokeOpacity(5000, 2500, 350), 0.0f);
+
+    // 4. 放大倍率反向线宽补偿（倍率越高逻辑线宽越精致，避免 3x 放大后显得粗笨）
+    const float w1x = ScreenAnnotatorOverlay::computeZoomCompensatedStrokeWidth(5.0f, 1.0f);
+    const float w2x = ScreenAnnotatorOverlay::computeZoomCompensatedStrokeWidth(5.0f, 2.0f);
+    const float w4x = ScreenAnnotatorOverlay::computeZoomCompensatedStrokeWidth(5.0f, 4.0f);
+    EXPECT_FLOAT_EQ(w1x, 5.0f);
+    EXPECT_LT(w2x, w1x);
+    EXPECT_LT(w4x, w2x);
+    EXPECT_GE(w4x, 1.6f);
+}
+
 TEST(KeyboardRemapperTest, DefaultOffAndKeyComboParsing) {
     using namespace tools3000::keyboard_remapper;
 
@@ -3289,9 +3331,14 @@ TEST(SlintClipboardUiDllFfiContractTest, LoadsAllExportsAndGuardsNullInputsWitho
 #endif
         std::filesystem::path cur = exeDir;
         for (int depth = 0; depth < 6; ++depth) {
-            const auto relCand = cur / L"src" / L"clipboard_ui" / L"target" / kTriple / L"release" / L"Tools3000_ClipboardUi.dll";
-            if (std::filesystem::is_regular_file(relCand, ec)) {
-                dllPath = relCand;
+            const auto rootRelCand = cur / L"target" / L"release" / L"Tools3000_ClipboardUi.dll";
+            if (std::filesystem::is_regular_file(rootRelCand, ec)) {
+                dllPath = rootRelCand;
+                break;
+            }
+            const auto rootTripleCand = cur / L"target" / kTriple / L"release" / L"Tools3000_ClipboardUi.dll";
+            if (std::filesystem::is_regular_file(rootTripleCand, ec)) {
+                dllPath = rootTripleCand;
                 break;
             }
             if (!cur.has_parent_path() || cur.parent_path() == cur) break;
@@ -3358,9 +3405,14 @@ TEST(SlintClipboardUiLiveWindowContractTest, DispatchesSameThreadDragTriggerAndI
 #endif
         std::filesystem::path cur = exeDir;
         for (int depth = 0; depth < 6; ++depth) {
-            const auto relCand = cur / L"src" / L"clipboard_ui" / L"target" / kTriple / L"release" / L"Tools3000_ClipboardUi.dll";
-            if (std::filesystem::is_regular_file(relCand, ec)) {
-                dllPath = relCand;
+            const auto rootRelCand = cur / L"target" / L"release" / L"Tools3000_ClipboardUi.dll";
+            if (std::filesystem::is_regular_file(rootRelCand, ec)) {
+                dllPath = rootRelCand;
+                break;
+            }
+            const auto rootTripleCand = cur / L"target" / kTriple / L"release" / L"Tools3000_ClipboardUi.dll";
+            if (std::filesystem::is_regular_file(rootTripleCand, ec)) {
+                dllPath = rootTripleCand;
                 break;
             }
             if (!cur.has_parent_path() || cur.parent_path() == cur) break;
@@ -3411,6 +3463,24 @@ TEST(SlintClipboardUiLiveWindowContractTest, DispatchesSameThreadDragTriggerAndI
     const int fixedH1 = (std::min)(workH - 120, 710);
     const int fixedX1 = workArea.left + 72;
     const int fixedY1 = workArea.top + 56;
+
+    // 测试隔离护栏：将系统物理光标暂泊至测试窗口之外（workArea 左上角，严格避开 fixedX1/fixedY1 与 fixedX2/fixedY2），
+    // 防止 GitHub Actions 1024x768 默认居中光标或开发者闲置光标恰好落入活窗内时，Win32k 在 SetCapture/重绘期
+    // 自动向窗口注入无 MK_LBUTTON 标志的物理 WM_MOUSEMOVE，误触生产态指针抓手自愈看门狗；退出时自动无痕复原。
+    struct ScopedCursorPark {
+        POINT saved{};
+        bool hasSaved = false;
+        ScopedCursorPark(int parkX, int parkY) {
+            hasSaved = GetCursorPos(&saved) != FALSE;
+            SetCursorPos(parkX, parkY);
+            Sleep(10);
+        }
+        ~ScopedCursorPark() {
+            if (hasSaved) {
+                SetCursorPos(saved.x, saved.y);
+            }
+        }
+    } cursorPark(workArea.left, workArea.top);
 
     const std::string showJson = nlohmann::json{
         {"rect", {{"left", fixedX1}, {"top", fixedY1}, {"right", fixedX1 + fixedW1}, {"bottom", fixedY1 + fixedH1}}},
@@ -3812,5 +3882,347 @@ TEST(TodoReminderServiceTest, ParsesTimestampsAndReplaysWalRemindersCleanly) {
     EXPECT_EQ(due[1].taskId, "t_wal");
     EXPECT_GT(nextFutureMs, nowMs);
 
+    std::filesystem::remove_all(tmpDir, ec);
+}
+
+// #277 防回退：无焦点剪贴板悬停滚轮策略矩阵（高精度增量保留、负坐标副屏安全、修饰键/手势让位）
+TEST(ClipboardPopupPolicyTest, HoverWheelForwardPolicyAndPayloadEncodingContractsHold) {
+    using tools3000::ui::ClipboardPopupPolicy;
+
+    // 1. 可见 + 有效句柄 + 非缩放/非拖拽 + 未获焦 + 光标在弹窗内且无遮挡 + 无冲突修饰键/手势键 -> 必须转发
+    EXPECT_TRUE(ClipboardPopupPolicy::shouldForwardHoverWheelToPopup(
+        true, true, false, false, false, true, false, false));
+
+    // 2. 弹窗本身已是前台活动窗 -> 让 Windows 原生派发，绝不重复消费
+    EXPECT_FALSE(ClipboardPopupPolicy::shouldForwardHoverWheelToPopup(
+        true, true, false, false, true, true, false, false));
+
+    // 3. 隐藏、无句柄、缩放拖移、OLE 原生拖拽、光标在窗外或被遮挡 -> 绝不误吞
+    EXPECT_FALSE(ClipboardPopupPolicy::shouldForwardHoverWheelToPopup(
+        false, true, false, false, false, true, false, false));
+    EXPECT_FALSE(ClipboardPopupPolicy::shouldForwardHoverWheelToPopup(
+        true, false, false, false, false, true, false, false));
+    EXPECT_FALSE(ClipboardPopupPolicy::shouldForwardHoverWheelToPopup(
+        true, true, true, false, false, true, false, false));
+    EXPECT_FALSE(ClipboardPopupPolicy::shouldForwardHoverWheelToPopup(
+        true, true, false, true, false, true, false, false));
+    EXPECT_FALSE(ClipboardPopupPolicy::shouldForwardHoverWheelToPopup(
+        true, true, false, false, false, false, false, false));
+
+    // 4. 按住 Ctrl/Alt/Win 或鼠标右/中/侧键 -> 优先让位给缩放/WindowKit 调透明度/摇杆手势
+    EXPECT_FALSE(ClipboardPopupPolicy::shouldForwardHoverWheelToPopup(
+        true, true, false, false, false, true, true, false));
+    EXPECT_FALSE(ClipboardPopupPolicy::shouldForwardHoverWheelToPopup(
+        true, true, false, false, false, true, false, true));
+
+    // 5. WPARAM 保留原始高精度分数滚轮增量（如触控板/无极滚轮 -30 / +15），并精准携带 Shift / 左键标志
+    const DWORD fineDown = static_cast<DWORD>(static_cast<uint16_t>(static_cast<int16_t>(-30))) << 16;
+    const WPARAM wpFine = ClipboardPopupPolicy::buildWheelForwardWParam(fineDown, true, false);
+    EXPECT_EQ(static_cast<short>(HIWORD(wpFine)), -30);
+    EXPECT_EQ(LOWORD(wpFine), static_cast<WORD>(MK_SHIFT));
+
+    const DWORD detentUp = static_cast<DWORD>(static_cast<uint16_t>(static_cast<int16_t>(120))) << 16;
+    const WPARAM wpDetent = ClipboardPopupPolicy::buildWheelForwardWParam(detentUp, false, true);
+    EXPECT_EQ(static_cast<short>(HIWORD(wpDetent)), 120);
+    EXPECT_EQ(LOWORD(wpDetent), static_cast<WORD>(MK_LBUTTON));
+
+    // 6. LPARAM 完整支持主屏左侧/上方副屏负坐标无损往返
+    const POINT negPt{-1280, -360};
+    const LPARAM lpNeg = ClipboardPopupPolicy::buildWheelForwardLParam(negPt);
+    EXPECT_EQ(static_cast<int>(static_cast<int16_t>(LOWORD(lpNeg))), -1280);
+    EXPECT_EQ(static_cast<int>(static_cast<int16_t>(HIWORD(lpNeg))), -360);
+}
+
+// #277 防回退：MouseHook 独立悬停滚轮拦截槽不受手势暂停与全屏让位连坐，且绝不触发于 WM_MOUSEMOVE 热路径
+TEST(MouseHookOverlayWheelTest, IndependentFromGesturePauseAndFullscreenSuspend) {
+    auto& hook = tools3000::core::MouseHook::instance();
+    const bool prevPaused = hook.isPaused();
+    const bool prevFullscreen = hook.isFullscreenSuspended();
+
+    struct CleanupGuard {
+        tools3000::core::MouseHook& h;
+        bool p;
+        bool f;
+        ~CleanupGuard() {
+            h.setOverlayWheelInterceptor(nullptr);
+            h.setPaused(p);
+            h.setFullscreenSuspended(f);
+        }
+    } guard{hook, prevPaused, prevFullscreen};
+
+    hook.setPaused(true);
+    hook.setFullscreenSuspended(true);
+
+    int wheelCalls = 0;
+    WPARAM lastMsg = 0;
+    short lastDelta = 0;
+    hook.setOverlayWheelInterceptor([&](int, WPARAM wParam, const MSLLHOOKSTRUCT& data) -> bool {
+        ++wheelCalls;
+        lastMsg = wParam;
+        lastDelta = static_cast<short>(HIWORD(data.mouseData));
+        return true;
+    });
+
+    // WM_MOUSEMOVE 热路径绝不触发滚轮拦截槽
+    MSLLHOOKSTRUCT moveData{};
+    moveData.pt = POINT{100, 200};
+    EXPECT_FALSE(hook.injectRawEventForTesting(HC_ACTION, WM_MOUSEMOVE, moveData));
+    EXPECT_EQ(wheelCalls, 0);
+
+    // 即使手势暂停且处于全屏让位，WM_MOUSEWHEEL 与 WM_MOUSEHWHEEL 依然精准直达并消费
+    MSLLHOOKSTRUCT vWheel{};
+    vWheel.pt = POINT{320, 480};
+    vWheel.mouseData = static_cast<DWORD>(static_cast<uint16_t>(static_cast<int16_t>(-120))) << 16;
+    EXPECT_TRUE(hook.injectRawEventForTesting(HC_ACTION, WM_MOUSEWHEEL, vWheel));
+    EXPECT_EQ(wheelCalls, 1);
+    EXPECT_EQ(lastMsg, static_cast<WPARAM>(WM_MOUSEWHEEL));
+    EXPECT_EQ(lastDelta, -120);
+
+    MSLLHOOKSTRUCT hWheel{};
+    hWheel.pt = POINT{-400, 120};
+    hWheel.mouseData = static_cast<DWORD>(static_cast<uint16_t>(static_cast<int16_t>(60))) << 16;
+    EXPECT_TRUE(hook.injectRawEventForTesting(HC_ACTION, WM_MOUSEHWHEEL, hWheel));
+    EXPECT_EQ(wheelCalls, 2);
+    EXPECT_EQ(lastMsg, static_cast<WPARAM>(WM_MOUSEHWHEEL));
+    EXPECT_EQ(lastDelta, 60);
+
+    // 卸载拦截槽后即刻放行
+    hook.setOverlayWheelInterceptor(nullptr);
+    EXPECT_FALSE(hook.injectRawEventForTesting(HC_ACTION, WM_MOUSEWHEEL, vWheel));
+    EXPECT_EQ(wheelCalls, 2);
+}
+
+#include "ui/ClipboardHoverPreviewWindow.h"
+
+TEST(ClipboardAdaptivePaneAndViewerContractTest, SingleAndSplitWidthsResizeSafelyAndRespectViewerToggle) {
+    using namespace tools3000::ui;
+
+    // 1. 单/双栏形态判定与独立宽度解析 (#159)
+    EXPECT_FALSE(ClipboardPopupPolicy::isEffectiveSinglePaneMode(true, false));
+    EXPECT_TRUE(ClipboardPopupPolicy::isEffectiveSinglePaneMode(false, false));
+    EXPECT_TRUE(ClipboardPopupPolicy::isEffectiveSinglePaneMode(true, true));
+
+    EXPECT_EQ(ClipboardPopupPolicy::effectiveWidthDipForMode(true, false, 420, 780), 780);
+    EXPECT_EQ(ClipboardPopupPolicy::effectiveWidthDipForMode(false, false, 420, 780), 420);
+    EXPECT_EQ(ClipboardPopupPolicy::effectiveWidthDipForMode(true, true, 420, 780), 420);
+    // 边界钳制
+    EXPECT_EQ(ClipboardPopupPolicy::effectiveWidthDipForMode(false, false, 120, 780), 380);
+    EXPECT_EQ(ClipboardPopupPolicy::effectiveWidthDipForMode(true, false, 420, 320), 560);
+
+    // 2. 切换单/双栏平滑伸缩窗口：默认固定左边缘，右缘超界自动优雅向左回退 (#159)
+    const RECT work1080p{0, 0, 1920, 1040};
+    const RECT curMid{200, 180, 960, 740}; // 760x560 @ 96 DPI
+    const RECT shrunk = ClipboardPopupPolicy::computeModeResizeRect(curMid, work1080p, 96u, 420);
+    EXPECT_EQ(shrunk.left, 200);
+    EXPECT_EQ(shrunk.top, 180);
+    EXPECT_EQ(shrunk.right - shrunk.left, 420);
+    EXPECT_EQ(shrunk.bottom - shrunk.top, 560);
+
+    // 靠右边缘的单栏展开双栏时，向左回退贴齐工作区右缘，永不掉出屏幕
+    const RECT curNearRight{1480, 180, 1900, 740}; // 420px wide near right edge
+    const RECT expanded = ClipboardPopupPolicy::computeModeResizeRect(curNearRight, work1080p, 96u, 760);
+    EXPECT_EQ(expanded.right, 1920);
+    EXPECT_EQ(expanded.left, 1160);
+    EXPECT_EQ(expanded.top, 180);
+
+    // 3. 严格尊重内置 Picasa 看图器启用开关 (#160)
+    EXPECT_FALSE(ClipboardPopupPolicy::shouldUseBuiltinPicasaViewer(false, true));
+    EXPECT_FALSE(ClipboardPopupPolicy::shouldUseBuiltinPicasaViewer(true, false));
+    EXPECT_TRUE(ClipboardPopupPolicy::shouldUseBuiltinPicasaViewer(true, true));
+
+    // 4. 悬停放大预览模式门控 (#160)
+    EXPECT_FALSE(ClipboardPopupPolicy::shouldShowHoverPreview("off", false, true));
+    EXPECT_FALSE(ClipboardPopupPolicy::shouldShowHoverPreview("single_only", true, false));
+    EXPECT_TRUE(ClipboardPopupPolicy::shouldShowHoverPreview("single_only", false, false));
+    EXPECT_TRUE(ClipboardPopupPolicy::shouldShowHoverPreview("single_only", true, true));
+    EXPECT_TRUE(ClipboardPopupPolicy::shouldShowHoverPreview("always", true, false));
+}
+
+TEST(ClipboardHoverPreviewPolicyTest, TriModalImageLayoutAndOffPopupDockingPreventClipping) {
+    using namespace tools3000::ui;
+
+    // 1. 小图 (240x160 <= 700x540)：必须 1:1 原尺寸居中，绝不暴力拉伸模糊
+    const auto smallLayout = ClipboardHoverPreviewPolicy::solveImageLayout(240, 160, 700, 540);
+    EXPECT_EQ(smallLayout.kind, HoverImageLayoutKind::SmallNative);
+    EXPECT_EQ(smallLayout.dstW, 240);
+    EXPECT_EQ(smallLayout.dstH, 160);
+    EXPECT_EQ(smallLayout.zoomPercent, 100);
+
+    // 2. 常规 4K 大图 (3840x2160)：等比 contain 缩放并报告精准缩放比
+    const auto bigLayout = ClipboardHoverPreviewPolicy::solveImageLayout(3840, 2160, 700, 540);
+    EXPECT_EQ(bigLayout.kind, HoverImageLayoutKind::StandardContain);
+    EXPECT_EQ(bigLayout.dstW, 700);
+    EXPECT_NEAR(bigLayout.dstH, 394, 1);
+    EXPECT_NEAR(bigLayout.zoomPercent, 18, 1);
+
+    // 3. 超长竖图 (1080x6400, aspect=5.92 > 2.2)：必须 Fit-Width Top-Crop 首屏清晰裁切，避免缩成细牙签
+    const auto longLayout = ClipboardHoverPreviewPolicy::solveImageLayout(1080, 6400, 700, 540);
+    EXPECT_EQ(longLayout.kind, HoverImageLayoutKind::LongVerticalTopCrop);
+    EXPECT_EQ(longLayout.dstW, 700);
+    EXPECT_EQ(longLayout.dstH, 540);
+    EXPECT_EQ(longLayout.srcCropW, 1080);
+    EXPECT_LT(longLayout.srcCropH, 1000); // 仅取顶部可读首屏而非全图 6400px
+
+    // 4. 窗外智能停靠：右侧宽裕时优先停靠右侧；右侧不足时自动翻左侧，始终留在工作区内
+    const RECT work{0, 0, 1920, 1040};
+    const RECT popupLeft{100, 200, 520, 760};
+    const RECT dockRight = ClipboardHoverPreviewPolicy::computeDockRect(popupLeft, work, 380, 500, 420, 10, 8);
+    EXPECT_GE(dockRight.left, popupLeft.right + 10);
+    EXPECT_LE(dockRight.right, work.right - 8);
+    EXPECT_GE(dockRight.top, work.top + 8);
+    EXPECT_LE(dockRight.bottom, work.bottom - 8);
+
+    const RECT popupRight{1450, 200, 1870, 760};
+    const RECT dockLeft = ClipboardHoverPreviewPolicy::computeDockRect(popupRight, work, 380, 500, 420, 10, 8);
+    EXPECT_LE(dockLeft.right, popupRight.left - 10);
+    EXPECT_GE(dockLeft.left, work.left + 8);
+
+    // 5. 条目资格判定（图片/文件/长文本触发，短文本与纯色不打扰）
+    EXPECT_TRUE(ClipboardHoverPreviewPolicy::shouldTriggerHoverPreviewForItem("image", "", 0, 800, 600));
+    EXPECT_TRUE(ClipboardHoverPreviewPolicy::shouldTriggerHoverPreviewForItem("files", "", 3, 0, 0));
+    EXPECT_FALSE(ClipboardHoverPreviewPolicy::shouldTriggerHoverPreviewForItem("text", "hello world", 0, 0, 0));
+    EXPECT_TRUE(ClipboardHoverPreviewPolicy::shouldTriggerHoverPreviewForItem("text", "line1\nline2\nline3", 0, 0, 0));
+    EXPECT_TRUE(ClipboardHoverPreviewPolicy::shouldTriggerHoverPreviewForItem("text", std::string(160, 'A'), 0, 0, 0));
+    EXPECT_FALSE(ClipboardHoverPreviewPolicy::shouldTriggerHoverPreviewForItem("color", "#8B5CF6", 0, 0, 0));
+
+    // 6. 动态视口最大图片预览框求解（突破旧版 700x540 硬上限，按显示器剩余净宽自适应，带鱼屏温和封顶，窄侧优雅降级）
+    const RECT wideWork{0, 0, 2560, 1400};
+    const RECT leftPopup{80, 140, 500, 920}; // 右侧余量 ~2042px，受 0.72 * 2560 = 1843px 温和封顶
+    const auto wideBox = ClipboardHoverPreviewPolicy::computeDynamicImageMaxBox(leftPopup, wideWork, 1.0f, 1.0f);
+    EXPECT_FALSE(wideBox.usedNarrowFallback);
+    EXPECT_GT(wideBox.maxBoxW, 1200);
+    EXPECT_LE(wideBox.maxBoxW, 1843);
+    EXPECT_GT(wideBox.maxBoxH, 1050);
+
+    // 窄侧降级：剪贴板拉到极宽（100..2460），两侧余量均 < 320px，触发优雅降级防挤成细条
+    const RECT ultraWidePopup{100, 140, 2460, 920};
+    const auto fallbackBox = ClipboardHoverPreviewPolicy::computeDynamicImageMaxBox(ultraWidePopup, wideWork, 1.0f, 1.0f);
+    EXPECT_TRUE(fallbackBox.usedNarrowFallback);
+    EXPECT_GT(fallbackBox.maxBoxW, 700);
+
+    // 7. 打开原图策略：严格按 Windows 系统默认关联程序优先，仅无系统默认时回退内置 Picasa
+    EXPECT_EQ(
+        ClipboardPopupPolicy::resolveImageOpenStrategy(true, true),
+        ClipboardPopupPolicy::ImageOpenStrategy::SystemDefault);
+    EXPECT_EQ(
+        ClipboardPopupPolicy::resolveImageOpenStrategy(false, true),
+        ClipboardPopupPolicy::ImageOpenStrategy::BuiltinPicasaFallback);
+    EXPECT_EQ(
+        ClipboardPopupPolicy::resolveImageOpenStrategy(false, false),
+        ClipboardPopupPolicy::ImageOpenStrategy::SystemDefault);
+}
+
+#include "ui/HungHostRecoveryPolicy.h"
+
+TEST(HungHostRecoveryPolicyTest, RevealCommandClassificationCoversInteractiveCommandsOnly) {
+    using tools3000::ui::isInteractiveWindowRevealCommand;
+
+    EXPECT_TRUE(isInteractiveWindowRevealCommand("show"));
+    EXPECT_TRUE(isInteractiveWindowRevealCommand("toggle"));
+    EXPECT_TRUE(isInteractiveWindowRevealCommand("focusSearch"));
+
+    EXPECT_FALSE(isInteractiveWindowRevealCommand("hide"));
+    EXPECT_FALSE(isInteractiveWindowRevealCommand("ping"));
+    EXPECT_FALSE(isInteractiveWindowRevealCommand("shutdown"));
+    EXPECT_FALSE(isInteractiveWindowRevealCommand("setTheme"));
+    EXPECT_FALSE(isInteractiveWindowRevealCommand("SHOW"));
+    EXPECT_FALSE(isInteractiveWindowRevealCommand(""));
+}
+
+TEST(HungHostRecoveryPolicyTest, StartupGraceAndRecoveryCooldownPreventFlapping) {
+    using namespace tools3000::ui;
+
+    HungHostRecoveryPolicy policy;
+    EXPECT_EQ(policy.startupGraceMs(), kStartupGraceMs);
+    EXPECT_EQ(policy.recoveryCooldownMs(), kRecoveryCooldownMs);
+    EXPECT_FALSE(policy.hasRecoveredOnce());
+
+    // 未连接、未记录建连时刻、时钟回拨或处于 3000ms 启动宽限期内均禁止探活
+    EXPECT_FALSE(policy.canProbeNow(false, 10000, 20000));
+    EXPECT_FALSE(policy.canProbeNow(true, 0, 20000));
+    EXPECT_FALSE(policy.canProbeNow(true, 10000, 9999));
+    EXPECT_FALSE(policy.canProbeNow(true, 10000, 10000));
+    EXPECT_FALSE(policy.canProbeNow(true, 10000, 12999));
+    EXPECT_TRUE(policy.canProbeNow(true, 10000, 13000));
+    EXPECT_TRUE(policy.canProbeNow(true, 10000, 25000));
+
+    // 首次自愈不受冷却阻断；触发后 15 秒内严格节流，满 15 秒放行下一次
+    EXPECT_TRUE(policy.shouldAttemptRecovery(13000));
+    policy.recordRecoveryAttempt(13000);
+    EXPECT_TRUE(policy.hasRecoveredOnce());
+    EXPECT_EQ(policy.lastRecoveryTickMs(), 13000u);
+
+    EXPECT_FALSE(policy.shouldAttemptRecovery(12999));
+    EXPECT_FALSE(policy.shouldAttemptRecovery(13000));
+    EXPECT_FALSE(policy.shouldAttemptRecovery(20000));
+    EXPECT_FALSE(policy.shouldAttemptRecovery(27999));
+    EXPECT_TRUE(policy.shouldAttemptRecovery(28000));
+    EXPECT_TRUE(policy.shouldAttemptRecovery(50000));
+
+    // 停机 reset() 后清空历史自愈节流态
+    policy.reset();
+    EXPECT_FALSE(policy.hasRecoveredOnce());
+    EXPECT_EQ(policy.lastRecoveryTickMs(), 0u);
+    EXPECT_TRUE(policy.shouldAttemptRecovery(100));
+}
+
+TEST(HungHostRecoveryPolicyTest, ProbeSafelyHandlesZeroPidAndHealthyCurrentProcessWindow) {
+    using tools3000::ui::probeProcessHasHungTopWindow;
+
+    EXPECT_FALSE(probeProcessHasHungTopWindow(0));
+    EXPECT_FALSE(probeProcessHasHungTopWindow(GetCurrentProcessId()));
+}
+
+TEST(ClipboardPopupPolicyTest, NoActivateF2ResolvesEditNoteWithInteractiveFocus) {
+    using tools3000::ui::ClipboardPopupPolicy;
+
+    const auto f2Cmd = ClipboardPopupPolicy::resolveOverlayNavCommand(
+        VK_F2, /*ctrl=*/false, /*alt=*/false, /*shift=*/false, /*win=*/false, /*pinned=*/false);
+    ASSERT_TRUE(f2Cmd.valid());
+    EXPECT_STREQ(f2Cmd.navKey, "EditNote");
+    EXPECT_TRUE(f2Cmd.needInteractiveFocus);
+    EXPECT_FALSE(f2Cmd.suppressAltMenu);
+
+    // 钉住模式下同样响应 F2 备注
+    const auto f2Pinned = ClipboardPopupPolicy::resolveOverlayNavCommand(
+        VK_F2, false, false, false, false, true);
+    ASSERT_TRUE(f2Pinned.valid());
+    EXPECT_STREQ(f2Pinned.navKey, "EditNote");
+
+    // 组合修饰键不误触 F2 备注
+    EXPECT_FALSE(ClipboardPopupPolicy::resolveOverlayNavCommand(VK_F2, true, false, false, false, false).valid());
+    EXPECT_FALSE(ClipboardPopupPolicy::resolveOverlayNavCommand(VK_F2, false, true, false, false, false).valid());
+}
+
+#include "ui/ExplorerTypeToSearchBridge.h"
+
+TEST(ExplorerTypeToSearchBridgeHotReloadTest, DefaultsOffAndHotReloadsImmediatelyOnMergePatch) {
+    using tools3000::core::ConfigManager;
+    using tools3000::ui::ExplorerTypeToSearchBridge;
+
+    const auto tmpDir = std::filesystem::temp_directory_path() /
+                        (L"t3k_explorer_type_hotreload_" + std::to_wstring(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    std::filesystem::create_directories(tmpDir, ec);
+
+    auto& cfg = ConfigManager::instance();
+    ASSERT_TRUE(cfg.initialize(tmpDir, "config.json"));
+
+    auto& bridge = ExplorerTypeToSearchBridge::instance();
+    bridge.uninstall();
+    bridge.install(true);
+    // 1. 默认必须严格关闭，绝不破坏 Windows 资源管理器原生首字母定位
+    EXPECT_FALSE(bridge.isSettingEnabled());
+
+    // 2. 经由与 search.saveSettings 相同的 mergePatch 路径热开启 -> 0ms 立即生效
+    ASSERT_TRUE(cfg.mergePatch({{"search", {{"explorerTypeToSearch", true}}}}));
+    EXPECT_TRUE(bridge.isSettingEnabled());
+
+    // 3. 经由 mergePatch 路径热关闭 -> 必须立刻关闭（防回退：禁止需要重启才生效）
+    ASSERT_TRUE(cfg.mergePatch({{"search", {{"explorerTypeToSearch", false}}}}));
+    EXPECT_FALSE(bridge.isSettingEnabled());
+
+    bridge.uninstall();
     std::filesystem::remove_all(tmpDir, ec);
 }

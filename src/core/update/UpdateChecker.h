@@ -58,8 +58,25 @@ struct EnvInsightSnapshot {
     bool elevated = false;
 };
 
-/// 槽 3（/v1/mod）内置模块目录修订号单一事实源（随新增模块/子模块递增，供服务端分母精准统计零稀释）
-inline constexpr int kBuiltinModuleCatalogRev = 3;
+/// 槽 3（/v1/mod）内置模块目录修订号单一事实源（随新增模块/子模块/子功能递增，供服务端分母精准统计零稀释）
+inline constexpr int kBuiltinModuleCatalogRev = 4;
+
+/// 更新包下载源并发探测结果（用于双源竞速选源与单元测试）
+struct DownloadSourceProbe {
+    std::string url;
+    bool isMirror = false;
+    bool ok = false;
+    uint32_t statusCode = 0;
+    uint64_t contentLength = 0;
+    int64_t latencyMs = 0;
+    uint64_t bytesPerSecond = 0;
+};
+
+/// 有序更新包下载候选条目
+struct DownloadCandidate {
+    std::string url;
+    bool isMirror = false;
+};
 
 /// 槽 3（/v1/mod）稳态内置模块与引擎粗桶快照（满 72h 生效，不含版本/硬件/OS）
 struct ModInsightSnapshot {
@@ -137,7 +154,7 @@ public:
 
     static const char* currentVersion() noexcept;
     static constexpr int64_t SteadyStateMinAgeSeconds = 72LL * 3600LL;
-    static constexpr int BuiltinModuleCatalogRev = 3;
+    static constexpr int BuiltinModuleCatalogRev = kBuiltinModuleCatalogRev;
     static UtcCalendarBuckets computeUtcCalendarBuckets(int64_t unixSeconds);
     static bool parseServerUtcBucketsHeader(std::string_view headerValue, UtcCalendarBuckets& outBuckets);
     static std::string classifyWindowsOsClass(
@@ -206,7 +223,17 @@ public:
     static bool shouldRunAutomaticCheck(
         int64_t nowUnix,
         int64_t lastAttemptUnix,
-        int64_t lastSuccessUnix) noexcept;
+        int64_t lastSuccessUnix,
+        std::string_view currentVersion = {},
+        std::string_view lastAttemptVersion = {}) noexcept;
+    /// 判断已有 readyToInstall 暂存包面对新一轮后台检查结果时，是否应原样保留旧就绪包（防断网或同版检查破坏就绪态）
+    static bool shouldPreserveStagedReadyPackage(
+        std::string_view stagedStatus,
+        std::string_view stagedVersion,
+        std::string_view stagedFilePath,
+        std::string_view incomingStatus,
+        std::string_view incomingVersion,
+        bool incomingHasUpdate);
     /// 强校验边缘网关响应（防域名到期停放页或第三方抢注伪造 JSON，未通过时自动静默回退 GitHub 官方源）
     static bool isTrustedGatewayReleasePayload(std::string_view jsonBody);
     static bool isPreReleaseVersion(std::string_view version) noexcept;
@@ -222,6 +249,21 @@ public:
         std::string_view previousVersion,
         std::string_view currentVersion);
     static bool isTrustedReleaseDownloadUrl(std::string_view url) noexcept;
+    static bool isTrustedMirrorDownloadUrl(std::string_view url) noexcept;
+    static std::string buildCandidateMirrorDownloadUrl(
+        std::string_view releaseTag,
+        std::string_view assetName);
+    static std::vector<DownloadCandidate> rankDownloadCandidates(
+        std::string_view officialUrl,
+        std::string_view mirrorUrl,
+        bool mirrorEnabled,
+        const std::vector<DownloadSourceProbe>& probes = {});
+    static bool verifyDownloadedAssetIntegrity(
+        const std::filesystem::path& filePath,
+        std::string_view assetName,
+        std::string_view expectedSha256Hex,
+        bool requireAuthenticodeForExe,
+        std::string& outFailReason);
     static std::string parseReleaseTagFromRedirectLocation(std::string_view location);
     static std::string parseLatestVersionFromScoopManifest(std::string_view manifestJson);
     static std::string buildStandardReleaseAssetName(std::string_view version, bool portableMode, bool arm64);
@@ -257,6 +299,7 @@ private:
         std::string releaseNotes;
         std::string assetName;
         std::string downloadUrl;
+        std::string mirrorDownloadUrl;
         std::string checksumUrl;
         uint64_t assetSize = 0;
         uint64_t downloadedBytes = 0;
@@ -270,10 +313,10 @@ private:
     UpdateChecker(const UpdateChecker&) = delete;
     UpdateChecker& operator=(const UpdateChecker&) = delete;
 
-    void workerMain(std::stop_token stopToken, bool autoDownloadIfAvailable);
+    void workerMain(std::stop_token stopToken, bool autoDownloadIfAvailable, bool isForcedCheck);
     void sendDecoupledMonthlyInsights(std::stop_token stopToken, const UtcCalendarBuckets& todayBuckets);
-    void downloadWorkerMain(std::stop_token stopToken, bool isAutoTriggered);
-    bool startDownloadInternal(bool isAutoTriggered);
+    void downloadWorkerMain(std::stop_token stopToken, bool isAutoTriggered, bool shadowSupersede);
+    bool startDownloadInternal(bool isAutoTriggered, bool shadowSupersede = false);
     void broadcastStateLocked(bool emitLegacyResult, bool emitToast);
 
     std::mutex m_workerMutex;
@@ -284,6 +327,7 @@ private:
     void* m_activeRequest = nullptr;
     void* m_activeDownloadRequest = nullptr;
     UpdateStateSnapshot m_state;
+    std::optional<UpdateStateSnapshot> m_shadowPendingRelease;
     bool m_pendingUpgradeChangelog = false;
     std::string m_changelogPreviousVersion;
     std::function<void()> m_exitForUpdateCallback;

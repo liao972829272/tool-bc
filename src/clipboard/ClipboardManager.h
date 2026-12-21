@@ -15,6 +15,7 @@
 #define TOOLS3000_CLIPBOARD_CLIPBOARDMANAGER_H
 
 #include "clipboard/PasteQueueEngine.h"
+#include "core/backup/ConfigBackupTypes.h"
 
 #include <windows.h>
 #include <nlohmann/json.hpp>
@@ -69,9 +70,15 @@ struct ClipboardSettings {
     bool showPreviewPane = true;
     /// 一键简洁模式（默认关闭；开启后隐藏分类栏、分组栏、预览栏与底栏提示，仅留搜索框与纯列表）
     bool minimalMode = false;
+    /// 卡片悬停窗外放大预览策略 (#160): "off" | "single_only" (推荐默认，仅单栏/极简模式) | "always"
+    std::string hoverPreviewMode = "single_only";
     /// 窗口位置模式: "follow_mouse" (跟随光标所在显示器居中) | "remember_last" (记住上次位置与大小) | "fixed" (固定位置与大小)
     std::string windowPositionMode = "follow_mouse";
     int windowWidthDip = 760;
+    /// 单栏/极简模式独立记忆宽度 (DIP, 380..1200, 默认 420，#159)
+    int singlePaneWidthDip = 420;
+    /// 双栏预览模式独立记忆宽度 (DIP, 560..2400, 默认 760，#159)
+    int splitPaneWidthDip = 760;
     int windowHeightDip = 560;
     bool hasFixedAnchor = false;
     int fixedX = 0;
@@ -148,6 +155,8 @@ public:
     bool deleteItem(uint64_t id);
     uint32_t deleteItems(const std::vector<uint64_t>& ids, bool skipPinned = false);
     bool updateItemText(uint64_t id, const std::string& newTextUtf8);
+    bool setItemNote(uint64_t id, const std::string& noteUtf8, bool broadcastSync = true);
+    uint32_t setNoteByContentHash(const std::string& contentHash, const std::string& noteUtf8);
     uint32_t clearHistory(bool keepPinned);
     nlohmann::json getStats() const;
 
@@ -159,11 +168,14 @@ public:
     uint32_t setItemsGroup(const std::vector<uint64_t>& ids, const std::string& groupId);
 
     /// 将历史条目写回系统剪贴板，并可选向 targetHwnd 无感发送 Ctrl+V 粘贴（非纯文本模式原样保留 HTML/RTF 富文本）
-    bool activateItem(uint64_t id, bool plainTextOnly, bool autoPaste, HWND targetHwnd = nullptr);
+    /// @param recoveredFromFocusLoss true 表示本剪贴板窗口刚持有前台焦点并切回目标，需为浏览器/Electron 等多进程应用留出回稳缓冲
+    bool activateItem(uint64_t id, bool plainTextOnly, bool autoPaste,
+                      HWND targetHwnd = nullptr, bool recoveredFromFocusLoss = false);
 
     /// 按选定顺序合并多条文本记录写回系统剪贴板并可选无感贴出
     bool activateItemsBatch(const std::vector<uint64_t>& ids, const std::string& separator,
-                            bool autoPaste, HWND targetHwnd = nullptr);
+                            bool autoPaste, HWND targetHwnd = nullptr,
+                            bool recoveredFromFocusLoss = false);
 
     // ── 粘贴队列（顺序接力粘贴 / Paste Queue）统一引擎接口 ──
     static constexpr ULONG_PTR kInternalKeyboardInjectedTag = 0x54334B42u; ///< "T3KB" 通用内部合成按键防自回环签名
@@ -204,6 +216,19 @@ public:
     /// 注册同进程目标窗口焦点恢复回调（避免反向依赖 UI 层）
     void setTargetFocusRestorer(std::function<void(HWND)> cb);
 
+    /// 按统一 BackupScope 导出剪贴板快照 JSON（由 ConfigBackupService 通过 DIP 回调调用）
+    bool exportClipboardBackupJson(
+        const tools3000::core::backup::BackupScope& scope,
+        nlohmann::json& outJson,
+        std::string& outError) const;
+
+    /// 按统一 BackupScope 过滤并幂等去重合并导入剪贴板快照 JSON
+    bool importClipboardBackupJson(
+        const tools3000::core::backup::BackupScope& scope,
+        const nlohmann::json& payloadJson,
+        int& outImportedCount,
+        std::string& outError);
+
     /// 登记来源应用的可执行文件路径并提取/缓存其友好名称与彩色原生图标（线程安全，供后台采集与测试调用）
     bool recordSourceAppMetadataForPath(const std::string& processExeName, const std::wstring& exePath);
 
@@ -221,6 +246,14 @@ public:
     static bool isClipboardPopupHwnd(HWND hwnd) noexcept;
 
     // ── 纯静态隐私策略、来源应用名称归一化与窗口目标校验工具函数（支持离线单元测试） ──
+    /// 归一化剪贴板卡片悬停预览策略: "off" | "single_only" | "always"
+    static std::string normalizeHoverPreviewMode(std::string_view raw) {
+        if (raw == "off" || raw == "always" || raw == "single_only") {
+            return std::string(raw);
+        }
+        return "single_only";
+    }
+
     static std::string normalizeListDensity(std::string_view raw);
     static bool isExcludedProcessName(std::string_view processExeName, std::string_view excludedAppsCsv);
     static bool allowsLocalHistoryException(std::string_view ownerExe, const ClipboardSettings& settings);
@@ -247,6 +280,20 @@ public:
     static HWND normalizeValidTargetHwnd(HWND candidate, HWND selfHwnd) noexcept;
     static HWND findFallbackTargetWindowBelow(HWND selfHwnd) noexcept;
     static bool isTargetForegroundActive(HWND targetHwnd) noexcept;
+
+    /// Issue #153：根据目标进程家族与是否同进程分流失焦切回后的焦点回稳缓冲毫秒数
+    static DWORD resolvePostFocusSettleDelayMs(std::string_view targetExe, bool sameProcess) noexcept;
+
+    /// Issue #153：构造软释放残留修饰键 + Ctrl+V 的 SendInput 键序；
+    /// 软释放 VK_MENU 前强制前置 0xFC (VK_NONAME) Down+Up 中和脉冲，杜绝激活 Chrome/Edge 菜单栏并吞掉 Ctrl+V
+    static std::vector<INPUT> buildCtrlVPasteInputs(
+        bool releaseAlt,
+        bool releaseShift,
+        bool releaseLWin,
+        bool releaseRWin);
+
+    /// Discussion #226：生成批量粘贴 promoteOnPaste 置顶时的逆序 touch 列表，使浮顶后严格保持原相对顺序
+    static std::vector<uint64_t> buildBatchPromoteTouchOrder(const std::vector<uint64_t>& includedIds);
 
     /// 剪贴板监听采集决策（单一事实源：在不触发源进程延迟渲染副作用的前提下精准分流）
     enum class ClipboardCaptureDecision {
@@ -324,6 +371,7 @@ private:
 
     static LRESULT CALLBACK listenerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     void ensureListenerRegistered(bool shouldListen);
+    void registerNoteSyncListener();
     bool loadStoreOnCurrentThread(bool useBackgroundIo);
     void handleClipboardUpdateDebounced();
     void enqueueTask(PendingCaptureTask&& task);
@@ -338,7 +386,7 @@ private:
     bool writeFilesToSystemClipboard(const std::vector<std::wstring>& files);
     bool writePngImageToSystemClipboard(const std::filesystem::path& pngPath);
     std::filesystem::path resolveSafeBlobFile(const std::string& relName) const;
-    void sendCtrlVPasteAsync(HWND targetHwnd);
+    void sendCtrlVPasteAsync(HWND targetHwnd, bool recoveredFromFocusLoss = false);
     bool writeQueueItemToSystemClipboard(const PasteQueueItem& item, bool plainTextOnly);
     bool sendSynthesizedComboToTarget(HWND targetHwnd, WORD keyVk, bool withCtrl, bool suppressAltMenu);
     void ensureQueueDeliveryWorkerLocked();

@@ -37,6 +37,7 @@ pub struct ShowPayload {
     pub lock_bounds: bool,
     pub split_ratio: f32,
     pub show_epoch: u64,
+    pub ui_scale: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -47,6 +48,7 @@ pub struct AppearancePayload {
     pub font_family: String,  // "auto" | "system" | "yahei" | "noto-sans-sc"
     pub language_tag: String,
     pub is_rtl: Option<bool>,
+    pub ui_scale: Option<f32>,
     pub custom_overrides: HashMap<String, String>,
 }
 
@@ -64,6 +66,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_hover_preview_mode() -> String {
+    "single_only".to_string()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SettingsPayload {
@@ -78,6 +84,8 @@ pub struct SettingsPayload {
     #[serde(default = "default_true")]
     pub show_preview_pane: bool,
     pub minimal_mode: bool,
+    #[serde(default = "default_hover_preview_mode")]
+    pub hover_preview_mode: String,
     pub window_position_mode: String,
     pub lock_window_bounds: bool,
     pub paste_queue_paste_hotkey: String,
@@ -99,6 +107,7 @@ impl Default for SettingsPayload {
             list_density: String::new(),
             show_preview_pane: true,
             minimal_mode: false,
+            hover_preview_mode: "single_only".to_string(),
             window_position_mode: String::new(),
             lock_window_bounds: false,
             paste_queue_paste_hotkey: String::new(),
@@ -118,6 +127,7 @@ pub struct ClipboardItemDto {
     pub text: Option<String>,
     pub has_rich_text: bool,
     pub group_id: String,
+    pub note: String,
     pub char_count: u64,
     pub line_count: u64,
     pub image_file: String,

@@ -14,6 +14,7 @@
 #define TOOLS3000_CORE_HOTKEY_HOTKEYMANAGER_H
 
 #include "core/utils/Export.h"
+#include "core/hotkey/HotkeyPolicy.h"
 
 #include <windows.h>
 #include <string>
@@ -41,11 +42,20 @@ inline ModKey operator|(ModKey a, ModKey b) {
     return static_cast<ModKey>(static_cast<UINT>(a) | static_cast<UINT>(b));
 }
 
+/// 全屏/游戏场景下的全局热键挂起粒度（分级放行，对标 Snipaste / ShareX / Discord）
+enum class FullscreenSuspendScope : int {
+    None = 0,               ///< 未挂起，全部全局热键正常激活
+    BareSingleKeysOnly = 1, ///< 带边框窗口化游戏 (Smart 模式)：仅挂起非豁免裸单键 (如 F1/F3) 与双击修饰键，保留全部带修饰键组合键
+    SmartFullscreen = 2,    ///< 真全屏/无边框全屏游戏 (Smart 模式)：保留带修饰键的截图/录屏/贴图族热键与全部豁免热键；挂起裸单键与非截图类普通全局热键
+    StrictAll = 3,          ///< 严格全屏挂起 (StrictAll 模式)：挂起全部非豁免全局热键（用户显式豁免热键仍放行）
+};
+
 /// 快捷键定义
 struct TOOLS3000CORE_API HotkeyDef {
-    ModKey modifiers = ModKey::None;
-    UINT virtualKey  = 0;            // VK_xxx 虚拟键码（双击修饰键时为 0）
-    bool doubleTap   = false;        // true 表示双击单一修饰键 (Double+Ctrl / Double+Alt / Double+Shift)
+    ModKey modifiers    = ModKey::None;
+    UINT virtualKey     = 0;            // VK_xxx 虚拟键码（双击修饰键时为 0）
+    bool doubleTap      = false;        // true 表示双击单一修饰键 (Double+Ctrl / Double+Alt / Double+Shift)
+    uint8_t modSideMask = 0;            // 可选左右修饰键侧别掩码（复用 kModSideBitLCtrl..kModSideBitRWin；某组两位全 0 表示任意侧）
 
     /// 是否为合法的修饰键双击热键
     bool isDoubleTap() const noexcept;
@@ -53,14 +63,26 @@ struct TOOLS3000CORE_API HotkeyDef {
     /// 是否为空（未绑定）
     bool isEmpty() const noexcept;
 
-    /// 人类可读的字符串表示 (如 "Ctrl+Shift+A" 或 "Double+Ctrl")
+    /// 返回归一化后的左右修饰键侧别掩码（未启用组清零、双位全 1 归一为 0=Any）
+    uint8_t normalizedModSideMask() const noexcept;
+
+    /// 是否携带有效的单侧修饰键约束（true 时必须走 WH_KEYBOARD_LL 钩子）
+    bool hasSideConstraint() const noexcept;
+
+    /// 校验 8 位有效物理修饰键位图是否精确匹配本热键的修饰组及左右侧别约束
+    bool matchesPhysicalModBits(uint8_t effectivePhysBits) const noexcept;
+
+    /// 人类可读的字符串表示 (如 "Ctrl+Shift+A"、"LAlt+Space" 或 "Double+Ctrl")
     std::string toString() const;
 
-    /// 从字符串解析 (如 "Ctrl+Shift+A" / "Double+Ctrl" / "Ctrl+Ctrl")
+    /// 从字符串解析 (支持 "Ctrl+Shift+A" / "LAlt+Space" / "RCtrl+Shift+A" / "Double+LAlt" / "Ctrl+Ctrl")
     static std::optional<HotkeyDef> fromString(const std::string& str);
 
     /// 检查快捷键是否符合四级安全矩阵标准（杜绝打字劫持灾难）
     bool isSafe() const;
+
+    /// 评估快捷键安全分级（Safe / DangerousCommon / HardBlocked）
+    HotkeySafetyLevel safetyLevel() const noexcept;
 
     bool operator==(const HotkeyDef& other) const noexcept;
 };
@@ -93,6 +115,8 @@ struct HotkeyEntry {
     bool suspendedByPause = false;      // 是否因快捷键静默录制模式临时卸下
     bool suspendedByApp = false;        // 是否因当前前台应用命中避让规则临时卸下让位
     bool suspendedByCaptureModal = false; // 是否因截图模态遮罩激活临时挂起让位（保障截图内任意自定义键零劫持）
+    bool fullscreenExempt = false;      // 实时有效全屏豁免态（含插件/capture/autoBypassFullscreen 与用户单条豁免）
+    bool userFullscreenExempt = false;  // 用户显式单条全屏豁免态（持久化于 /hotkeys/fullscreenExempt）
     std::string scope = "global";       // 作用域语义: "global" | "recording" | "dialog"
     std::vector<std::string> excludedApps; // 该热键专属避让进程名单（小写进程名，如 ssms.exe）
 };
@@ -106,6 +130,9 @@ public:
 
     /// 判断是否为单功能键（F1~F24, PrintScreen, Pause 等）
     static bool isSingleFunctionKey(const HotkeyDef& def);
+
+    /// 评估快捷键安全分级（Safe / DangerousCommon / HardBlocked）
+    static HotkeySafetyLevel classifySafety(const HotkeyDef& def) noexcept;
 
     /// 初始化（需要传入消息窗口的 HWND）
     void initialize(HWND messageWindow);
@@ -164,9 +191,36 @@ public:
     void setPaused(bool paused);
     bool isPaused() const;
 
-    /// 全屏游戏智能静默：进入游戏时物理卸下 RegisterHotKey 与钩子热键（如将 F1 归还给 Dota 2），切出游戏后自动恢复
+    /// 全屏游戏智能静默：按粒度物理卸下需挂起的 RegisterHotKey 与钩子热键（如将 F1 归还给 Dota 2），保留分级放行与显式豁免热键
     void setFullscreenSuspended(bool suspended);
     bool isFullscreenSuspended() const;
+    void setFullscreenSuspendScope(FullscreenSuspendScope scope);
+    FullscreenSuspendScope fullscreenSuspendScope() const noexcept;
+
+    /// 全屏免打扰豁免热键表管理（例如关闭 /capture/autoBypassFullscreen 时实时豁免全部截图/录屏/贴图热键）
+    void setFullscreenExemptHotkeys(std::unordered_set<std::string> names);
+    void setHotkeyFullscreenExempt(const std::string& name, bool exempt);
+    bool isHotkeyFullscreenExempt(const std::string& name) const;
+    std::unordered_set<std::string> getFullscreenExemptHotkeys() const;
+
+    /// 用户显式单条全屏豁免表（持久化于 /hotkeys/fullscreenExempt，与插件级 autoBypassFullscreen 解耦互不覆盖）
+    void setUserFullscreenExemptHotkeys(std::unordered_set<std::string> names);
+    void setHotkeyUserFullscreenExempt(const std::string& name, bool exempt);
+    bool isHotkeyUserFullscreenExempt(const std::string& name) const;
+    std::unordered_set<std::string> getUserFullscreenExemptHotkeys() const;
+    /// 从 ConfigManager 读取并同步 /hotkeys/fullscreenExempt
+    void syncUserFullscreenExemptFromConfig();
+
+    /// 截图/录屏/贴图族热键名单单一事实源
+    static const std::vector<std::string>& captureFamilyHotkeyNames();
+    static bool isCaptureFamilyHotkeyName(std::string_view name) noexcept;
+
+    /// 纯策略判定：指定热键在当前全屏挂起粒度与豁免标记下是否应当物理挂起（支持离线单测）
+    static bool shouldSuspendEntryForFullscreen(
+        std::string_view name,
+        const HotkeyDef& def,
+        FullscreenSuspendScope scope,
+        bool isExempt) noexcept;
 
     /// 远控桌面智能让位：远控客户端获焦时物理卸下本地全局热键（如将 F1/Alt+Space 归还给远端主机），失焦后自动恢复
     void setRemoteSuspended(bool suspended);
@@ -187,11 +241,15 @@ public:
     /// 全局热键免打扰进程名单（命中时临时卸下所有全局热键并交还前台应用）
     void setGlobalExcludedApps(const std::vector<std::string>& apps);
     std::vector<std::string> getGlobalExcludedApps() const;
+    /// 从 ConfigManager 读取并同步 /hotkeys/globalExcludedApps
+    void syncGlobalExcludedAppsFromConfig();
 
     /// 单条热键专属避让进程名单（如 Translate Selection 避让 ssms.exe / emacs.exe）
     void setHotkeyExcludedApps(const std::string& name, const std::vector<std::string>& apps);
     std::vector<std::string> getHotkeyExcludedApps(const std::string& name) const;
     std::unordered_map<std::string, std::vector<std::string>> getAllPerHotkeyExcludedApps() const;
+    /// 从 ConfigManager 读取并同步 /hotkeys/perHotkeyExcludedApps
+    void syncPerHotkeyExcludedAppsFromConfig();
 
     /// 前台窗口切换通知（事件驱动，精准按单条热键增量卸下/重挂，不干扰无关热键）
     void updateForegroundProcess(const std::string& processName);
@@ -220,16 +278,21 @@ private:
         bool preferHook,
         bool& outUseHook);
     bool shouldSuspendForAppLocked(const std::string& name) const;
+    bool shouldSuspendForFullscreenLocked(const std::string& name, const HotkeyDef& def) const noexcept;
     bool shouldSuspendForCaptureModalLocked(const HotkeyEntry& entry) const noexcept;
+    void syncFullscreenSuspensionLocked();
     void syncAppExclusionsLocked();
     bool applyHotkeyFeatureEnabledLocked(const std::string& name, bool enabled);
     std::string checkExternalDoubleTapConflictLocked(const HotkeyDef& def) const;
+    HotkeyConflictInfo checkInternalConflictLocked(const HotkeyDef& def, const std::string& currentName) const;
 
     HWND m_hwnd = nullptr;
     std::atomic<DWORD> m_ownerThreadId{0};
     std::unordered_map<std::string, HotkeyEntry> m_hotkeys;  // name → entry
     std::unordered_map<int, std::string> m_idToName;         // id → name (反向查找)
     std::unordered_set<std::string> m_disabledFeatureHotkeys; // 主功能关闭态热键集合（先声明后注册亦生效）
+    std::unordered_set<std::string> m_fullscreenExemptHotkeys; // 插件/策略级全屏免打扰豁免集合（如关闭 autoBypassFullscreen）
+    std::unordered_set<std::string> m_userFullscreenExemptHotkeys; // 用户显式单条全屏豁免集合（/hotkeys/fullscreenExempt）
     std::vector<std::string> m_globalExcludedApps;
     std::unordered_map<std::string, std::vector<std::string>> m_perHotkeyExcludedApps;
     std::string m_activeForegroundProcessLower;
@@ -240,6 +303,7 @@ private:
     std::atomic<int> m_nextId{1};
     std::atomic<bool> m_paused{false};
     std::atomic<bool> m_fullscreenSuspended{false};
+    std::atomic<int> m_fullscreenSuspendScope{static_cast<int>(FullscreenSuspendScope::None)};
     std::atomic<bool> m_remoteSuspended{false};
     std::atomic<bool> m_captureModalSuspended{false};
 };

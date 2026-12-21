@@ -34,6 +34,7 @@ use crate::ui_primitives::{
 };
 use crate::window_shell::{
     hide_own_window_by_title, is_own_window_visible, should_auto_dismiss_popup,
+    sync_own_popup_backdrop_by_title,
 };
 
 pub const SUPERPANEL_WINDOW_TITLE: &str = "Tools3000 超级面板";
@@ -144,26 +145,30 @@ fn parse_action_item(v: &Value) -> Option<SuperPanelActionItem> {
     if id.is_empty() {
         return None;
     }
-    let label = v
+    let raw_label = v
         .get("label")
         .or_else(|| v.get("name"))
         .or_else(|| v.get("title"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&id)
-        .to_string();
-    let subtitle = v
+        .unwrap_or(&id);
+    let label = i18n::tr_zh_str(raw_label);
+    let raw_subtitle = v
         .get("subtitle")
         .or_else(|| v.get("description"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .unwrap_or("")
-        .to_string();
+        .unwrap_or("");
+    let subtitle = if raw_subtitle.is_empty() {
+        String::new()
+    } else {
+        i18n::tr_zh_str(raw_subtitle)
+    };
     let category = v
         .get("category")
         .and_then(Value::as_str)
-        .map(String::from)
+        .map(i18n::tr_zh_str)
         .unwrap_or_else(|| i18n::tr_zh_str("动作流"));
     let raw_icon = v.get("icon").and_then(Value::as_str).unwrap_or("");
     let icon = resolve_action_lucide_icon(raw_icon, &id, &category);
@@ -213,35 +218,47 @@ fn parse_context_summary(payload: &Value) -> SuperPanelContextSummary {
                 .map(|n| n as usize)
         })
         .unwrap_or(0);
-    let badge = payload
-        .get("contextBadge")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| {
-            if selected_file_count > 0 {
-                i18n::tr_zh_fmt_str(
-                    "已选 {{count}} 个文件",
-                    &[("count", &selected_file_count.to_string())],
-                )
-            } else {
-                match kind.as_str() {
-                    "selected_text" => i18n::tr_zh_str("已选中文本"),
-                    "url_text" => i18n::tr_zh_str("已识别网址"),
-                    "code_text" => i18n::tr_zh_str("代码片段"),
-                    "selected_files" => i18n::tr_zh_str("选中文件"),
-                    "clipboard_image" => i18n::tr_zh_str("剪贴板图片"),
-                    _ => i18n::tr_zh_str("上下文快捷动作"),
+    let badge = if kind == "selected_files" && selected_file_count > 0 {
+        i18n::tr_zh_fmt_str(
+            "已选 {{count}} 个文件",
+            &[("count", &selected_file_count.to_string())],
+        )
+    } else {
+        payload
+            .get("contextBadge")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(i18n::tr_zh_str)
+            .unwrap_or_else(|| {
+                if selected_file_count > 0 {
+                    i18n::tr_zh_fmt_str(
+                        "已选 {{count}} 个文件",
+                        &[("count", &selected_file_count.to_string())],
+                    )
+                } else {
+                    match kind.as_str() {
+                        "selected_text" => i18n::tr_zh_str("已选中文本"),
+                        "url_text" => i18n::tr_zh_str("已识别网址"),
+                        "code_text" => i18n::tr_zh_str("代码片段"),
+                        "selected_files" => i18n::tr_zh_str("选中文件"),
+                        "clipboard_image" => i18n::tr_zh_str("剪贴板图片"),
+                        _ => i18n::tr_zh_str("上下文快捷动作"),
+                    }
                 }
-            }
-        });
-    let preview = payload
+            })
+    };
+    let raw_preview = payload
         .get("contextPreview")
         .or_else(|| payload.get("selectedText"))
         .and_then(Value::as_str)
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
         .unwrap_or_default();
+    let preview = if raw_preview == "可直接悬浮贴图或提取文字" {
+        i18n::tr_zh_str("可直接悬浮贴图或提取文字")
+    } else {
+        raw_preview
+    };
 
     SuperPanelContextSummary {
         badge,
@@ -492,6 +509,7 @@ impl SuperPanelView {
         self.dark = dark;
         self.accent = accent;
         self.surface_material = material;
+        let _ = sync_own_popup_backdrop_by_title(SUPERPANEL_WINDOW_TITLE, dark, material);
         cx.notify();
     }
 
@@ -587,6 +605,7 @@ impl SuperPanelView {
 
 impl Render for SuperPanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::theme_bridge::sync_window_rem_size(window);
         let cur_locale = i18n::locale_code();
         if self.last_locale_code != cur_locale {
             self.last_locale_code = cur_locale;
@@ -625,8 +644,8 @@ impl Render for SuperPanelView {
         let panel = v_flex()
             .id("superpanel-shell")
             .size_full()
-            .rounded(px(if win11_hw_chrome { 8.0 } else { R_OVERLAY }))
-            .bg(pal.window_bg)
+            .rounded(crate::typography::spx(if win11_hw_chrome { 8.0 } else { R_OVERLAY }))
+            .bg(pal.floating_glass_bg)
             .when(!win11_hw_chrome, |el| {
                 el.border_1()
                     .border_color(pal.border_subtle)
@@ -639,28 +658,28 @@ impl Render for SuperPanelView {
                 v_flex()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(10.0))
-                    .pt(px(10.0))
-                    .pb(px(8.0))
-                    .gap(px(7.0))
+                    .px(crate::typography::spx(10.0))
+                    .pt(crate::typography::spx(10.0))
+                    .pb(crate::typography::spx(8.0))
+                    .gap(crate::typography::spx(7.0))
                     .bg(pal.titlebar_bg)
                     .child(
                         h_dir()
                             .w_full()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(crate::typography::spx(8.0))
                             .child(
                                 h_dir()
                                     .flex_1()
-                                    .gap(px(7.0))
+                                    .gap(crate::typography::spx(7.0))
                                     .items_center()
                                     .min_w_0()
                                     .overflow_hidden()
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .child(lucide_svg(ctx_icon, 14.0).text_color(pal.text_secondary)),
+                                            .child(lucide_svg(ctx_icon, crate::typography::scale_dim(14.0)).text_color(pal.text_secondary)),
                                     )
                                     .child(
                                         truncated_text_with_tooltip(
@@ -676,14 +695,14 @@ impl Render for SuperPanelView {
                                         row.child(
                                             div()
                                                 .flex_shrink_0()
-                                                .max_w(px(120.0))
-                                                .px(px(6.5))
-                                                .py(px(1.5))
-                                                .rounded(px(4.0))
+                                                .max_w(crate::typography::spx(120.0))
+                                                .px(crate::typography::spx(6.5))
+                                                .py(crate::typography::spx(1.5))
+                                                .rounded(crate::typography::spx(4.0))
                                                 .bg(pal.control_track)
                                                 .border_1()
                                                 .border_color(pal.border_hairline)
-                                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(pal.text_secondary)
                                                 .truncate()
@@ -694,7 +713,7 @@ impl Render for SuperPanelView {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.text_muted)
                                     .child(i18n::tr_zh_fmt(
@@ -717,9 +736,9 @@ impl Render for SuperPanelView {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .px(px(8.0))
-                                .py(px(5.0))
-                                .rounded(px(R_CONTROL))
+                                .px(crate::typography::spx(8.0))
+                                .py(crate::typography::spx(5.0))
+                                .rounded(crate::typography::spx(R_CONTROL))
                                 .bg(pal.surface_elevated)
                                 .border_1()
                                 .border_color(pal.border_hairline)
@@ -739,18 +758,18 @@ impl Render for SuperPanelView {
                     // 实时模糊过滤输入框（纯中性细边框）
                     .child(
                         h_dir()
-                            .h(px(32.0))
+                            .h(crate::typography::spx(32.0))
                             .items_center()
-                            .gap(px(7.0))
-                            .px(px(9.0))
-                            .rounded(px(R_CONTROL))
+                            .gap(crate::typography::spx(7.0))
+                            .px(crate::typography::spx(9.0))
+                            .rounded(crate::typography::spx(R_CONTROL))
                             .bg(pal.input_bg)
                             .border_1()
                             .border_color(pal.border_subtle)
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .child(lucide_svg("search", 14.0).text_color(pal.text_muted)),
+                                    .child(lucide_svg("search", crate::typography::scale_dim(14.0)).text_color(pal.text_muted)),
                             )
                             .child(
                                 div()
@@ -781,8 +800,8 @@ impl Render for SuperPanelView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .p(px(6.0))
-                    .gap(px(2.0))
+                    .p(crate::typography::spx(6.0))
+                    .gap(crate::typography::spx(2.0))
                     .when(filtered.is_empty(), |col| {
                         let empty_msg = if self.loading_fallback {
                             i18n::tr_zh("正在加载可用动作流...")
@@ -794,18 +813,18 @@ impl Render for SuperPanelView {
                                 .w_full()
                                 .min_w_0()
                                 .flex_1()
-                                .py(px(28.0))
-                                .px(px(12.0))
+                                .py(crate::typography::spx(28.0))
+                                .px(crate::typography::spx(12.0))
                                 .items_center()
                                 .justify_center()
-                                .gap(px(8.0))
-                                .child(lucide_svg("zap", 20.0).text_color(pal.text_muted))
+                                .gap(crate::typography::spx(8.0))
+                                .child(lucide_svg("zap", crate::typography::scale_dim(20.0)).text_color(pal.text_muted))
                                 .child(
                                     div()
                                         .w_full()
                                         .min_w_0()
                                         .text_center()
-                                        .text_size(px(crate::typography::TYPE_BODY))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                         .text_color(pal.text_secondary)
                                         .child(empty_msg),
                                 ),
@@ -820,11 +839,11 @@ impl Render for SuperPanelView {
                             .id(SharedString::from(format!("sp-act-{idx}")))
                             .relative()
                             .w_full()
-                            .min_h(px(if has_sub { 40.0 } else { 34.0 }))
-                            .px(px(9.0))
-                            .py(px(if has_sub { 5.0 } else { 4.0 }))
-                            .rounded(px(R_CONTROL))
-                            .gap(px(9.0))
+                            .min_h(crate::typography::spx(if has_sub { 40.0 } else { 34.0 }))
+                            .px(crate::typography::spx(9.0))
+                            .py(crate::typography::spx(if has_sub { 5.0 } else { 4.0 }))
+                            .rounded(crate::typography::spx(R_CONTROL))
+                            .gap(crate::typography::spx(9.0))
                             .items_center()
                             .cursor_pointer()
                             .bg(if selected {
@@ -849,16 +868,16 @@ impl Render for SuperPanelView {
                                         .absolute()
                                         .when(!rtl, |d| d.left(px(0.0)))
                                         .when(rtl, |d| d.right(px(0.0)))
-                                        .top(px(7.0))
-                                        .bottom(px(7.0))
-                                        .w(px(2.5))
+                                        .top(crate::typography::spx(7.0))
+                                        .bottom(crate::typography::spx(7.0))
+                                        .w(crate::typography::spx(2.5))
                                         .rounded(px(99.0))
                                         .bg(pal.accent),
                                 )
                             })
                             .child(
                                 div().flex_shrink_0().child(
-                                    lucide_svg(item.icon, 14.0).text_color(if selected {
+                                    lucide_svg(item.icon, crate::typography::scale_dim(14.0)).text_color(if selected {
                                         pal.text_primary
                                     } else {
                                         pal.text_secondary
@@ -871,7 +890,7 @@ impl Render for SuperPanelView {
                                     .min_w_0()
                                     .overflow_hidden()
                                     .items_start_dir()
-                                    .gap(px(1.5))
+                                    .gap(crate::typography::spx(1.5))
                                     .child(
                                         truncated_text_with_tooltip(
                                             SharedString::from(format!("sp-lbl-{idx}")),
@@ -906,10 +925,10 @@ impl Render for SuperPanelView {
                                     h_dir()
                                         .flex_shrink_0()
                                         .items_center()
-                                        .gap(px(4.0))
+                                        .gap(crate::typography::spx(4.0))
                                         .child(kbd_cap("Enter", pal))
                                         .child(
-                                            lucide_svg(icon_chevron_forward(), 12.0)
+                                            lucide_svg(icon_chevron_forward(), crate::typography::scale_dim(12.0))
                                                 .text_color(pal.text_muted),
                                         ),
                                 )
@@ -918,10 +937,10 @@ impl Render for SuperPanelView {
                                 row.child(
                                     div()
                                         .flex_shrink_0()
-                                        .max_w(px(110.0))
+                                        .max_w(crate::typography::spx(110.0))
                                         .truncate()
                                         .text_end_dir()
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(pal.text_muted)
                                         .child(i18n::tr_zh(&item.category)),
@@ -936,14 +955,14 @@ impl Render for SuperPanelView {
                     .flex_row_dir()
                     .flex_wrap()
                     .h_auto()
-                    .min_h(px(24.0))
-                    .py(px(3.0))
-                    .gap(px(8.0))
+                    .min_h(crate::typography::spx(24.0))
+                    .py(crate::typography::spx(3.0))
+                    .gap(crate::typography::spx(8.0))
                     .child(
                         div()
                             .min_w_0()
                             .text_start_dir()
-                            .text_size(px(crate::typography::TYPE_CAPTION))
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.text_muted)
                             .child(i18n::tr_zh_fmt(
@@ -955,7 +974,7 @@ impl Render for SuperPanelView {
                         div()
                             .flex_shrink_0()
                             .text_end_dir()
-                            .text_size(px(crate::typography::TYPE_CAPTION))
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.text_muted)
                             .child(i18n::tr_zh_fmt("{{esc}} 关闭", &[("esc", "Esc")])),

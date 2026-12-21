@@ -1,3 +1,4 @@
+#include "clipboard/ClipboardProcessPolicy.h"
 // ─────────────────────────────────────────────────────────────────────────────
 // ClipboardManager.cpp — 原生 Win32 事件驱动剪贴板监听与 Rust 持久化内核集成
 // ─────────────────────────────────────────────────────────────────────────────
@@ -15,6 +16,7 @@ extern "C" char* t3k_clip_query_json_v2(
 extern "C" int32_t t3k_clip_touch_item(void* handle, uint64_t id, uint64_t now_ms);
 extern "C" void t3k_clip_set_dedup_enabled(int32_t enabled);
 
+#include "core/backup/ConfigBackupService.h"
 #include "core/config/ConfigManager.h"
 #include "core/events/EventBus.h"
 #include "core/events/MainThreadDispatcher.h"
@@ -52,21 +54,8 @@ namespace {
 constexpr const wchar_t* kListenerWndClass = L"Tools3000_ClipboardListenerMsgOnly";
 constexpr size_t kMaxPendingQueueItems = 16;
 
-std::string toLowerAscii(std::string_view sv) {
-    std::string out(sv);
-    std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    return out;
-}
-
-std::string trimAscii(std::string_view sv) {
-    size_t s = 0;
-    while (s < sv.size() && std::isspace(static_cast<unsigned char>(sv[s]))) ++s;
-    size_t e = sv.size();
-    while (e > s && std::isspace(static_cast<unsigned char>(sv[e - 1]))) --e;
-    return std::string(sv.substr(s, e - s));
-}
+using process_policy::toLowerAscii;
+using process_policy::trimAscii;
 
 struct ProcessIdentity {
     std::string exeName;
@@ -780,25 +769,7 @@ ClipboardManager::~ClipboardManager() {
 }
 
 bool ClipboardManager::isExcludedProcessName(std::string_view processExeName, std::string_view excludedAppsCsv) {
-    const std::string procLow = toLowerAscii(trimAscii(processExeName));
-    if (procLow.empty()) return false;
-
-    size_t pos = 0;
-    while (pos <= excludedAppsCsv.size()) {
-        const size_t sep = excludedAppsCsv.find_first_of(",;\n\r", pos);
-        const std::string_view token = (sep == std::string_view::npos)
-            ? excludedAppsCsv.substr(pos)
-            : excludedAppsCsv.substr(pos, sep - pos);
-        const std::string pat = toLowerAscii(trimAscii(token));
-        if (!pat.empty()) {
-            if (procLow == pat) return true;
-            // 支持不写 .exe 后缀（如 "Bitwarden" 匹配 "bitwarden.exe"）
-            if (pat.find('.') == std::string::npos && procLow == (pat + ".exe")) return true;
-        }
-        if (sep == std::string_view::npos) break;
-        pos = sep + 1;
-    }
-    return false;
+    return process_policy::isExcludedProcessName(processExeName, excludedAppsCsv);
 }
 
 bool ClipboardManager::allowsLocalHistoryException(std::string_view ownerExe, const ClipboardSettings& settings) {
@@ -1146,6 +1117,7 @@ bool ClipboardManager::initialize(
     loaded.listDensity = normalizeListDensity(cfg.get<std::string>("/clipboard/listDensity", "comfortable"));
     loaded.showPreviewPane = cfg.get<bool>("/clipboard/showPreviewPane", true);
     loaded.minimalMode = cfg.get<bool>("/clipboard/minimalMode", false);
+    loaded.hoverPreviewMode = normalizeHoverPreviewMode(cfg.get<std::string>("/clipboard/hoverPreviewMode", "single_only"));
     loaded.windowPositionMode = cfg.get<std::string>("/clipboard/windowPositionMode", "follow_mouse");
     if (loaded.windowPositionMode != "follow_mouse" &&
         loaded.windowPositionMode != "remember_last" &&
@@ -1153,6 +1125,10 @@ bool ClipboardManager::initialize(
         loaded.windowPositionMode = "follow_mouse";
     }
     loaded.windowWidthDip = std::clamp(cfg.get<int>("/clipboard/windowWidthDip", 760), 380, 2400);
+    loaded.singlePaneWidthDip = std::clamp(cfg.get<int>("/clipboard/singlePaneWidthDip", 420), 380, 1200);
+    loaded.splitPaneWidthDip = std::clamp(
+        cfg.has("/clipboard/splitPaneWidthDip") ? cfg.get<int>("/clipboard/splitPaneWidthDip", 760) : loaded.windowWidthDip,
+        560, 2400);
     loaded.windowHeightDip = std::clamp(cfg.get<int>("/clipboard/windowHeightDip", 560), 360, 1600);
     loaded.hasFixedAnchor = cfg.get<bool>("/clipboard/hasFixedAnchor", false);
     loaded.fixedX = cfg.get<int>("/clipboard/fixedX", 0);
@@ -1225,7 +1201,13 @@ bool ClipboardManager::initialize(
                 if (m_internalBypassDepth.load(std::memory_order_acquire) > 0) {
                     return;
                 }
-                if (ev.sequenceNumber == 0 || ev.pngBytes.size() <= 24) {
+                if (ev.sequenceNumber == 0) {
+                    return;
+                }
+                // 无论用户是否启用图片历史记录、是否超体积或命中排除名单，先无条件登记进程内旁路序列号，
+                // 彻底避免 45ms 后本进程 WM_CLIPBOARDUPDATE 回头调用 OpenClipboard 与用户 Ctrl+V 发生锁争抢！
+                m_lastBypassedSeq.store(static_cast<DWORD>(ev.sequenceNumber), std::memory_order_release);
+                if (ev.pngBytes.size() <= 24) {
                     return;
                 }
                 const ClipboardSettings snap = getSettings();
@@ -1237,11 +1219,8 @@ bool ClipboardManager::initialize(
                     return;
                 }
                 if (isExcludedProcessName(ev.sourceApp, snap.excludedApps)) {
-                    m_lastBypassedSeq.store(static_cast<DWORD>(ev.sequenceNumber), std::memory_order_release);
                     return;
                 }
-
-                m_lastBypassedSeq.store(static_cast<DWORD>(ev.sequenceNumber), std::memory_order_release);
                 PendingCaptureTask task{};
                 task.kind = 1; // Image
                 task.rawPngBytes = ev.pngBytes;
@@ -1269,6 +1248,25 @@ bool ClipboardManager::initialize(
     m_enabled.store(loaded.enabled, std::memory_order_release);
     m_initialized.store(true, std::memory_order_release);
     ensureListenerRegistered(loaded.enabled);
+    registerNoteSyncListener();
+
+    // 6. 遵循依赖倒置原则 (DIP) 向 ConfigBackupService 注册剪贴板快照提供者（shutdown 时严格注销）
+    tools3000::core::backup::ClipboardBackupProvider backupProvider{};
+    backupProvider.exportSnapshot =
+        [this](const tools3000::core::backup::BackupScope& scope,
+               nlohmann::json& outPayload,
+               std::string& outError) -> bool {
+            return exportClipboardBackupJson(scope, outPayload, outError);
+        };
+    backupProvider.importSnapshot =
+        [this](const tools3000::core::backup::BackupScope& scope,
+               const nlohmann::json& payload,
+               int& outImportedCount,
+               std::string& outError) -> bool {
+            return importClipboardBackupJson(scope, payload, outImportedCount, outError);
+        };
+    tools3000::core::backup::ConfigBackupService::instance().setClipboardBackupProvider(
+        std::move(backupProvider));
 
     LOG_INFO("ClipboardManager: initialized (enabled={}, dataDir={})", loaded.enabled, dataDirUtf8);
     return true;
@@ -1278,6 +1276,8 @@ void ClipboardManager::shutdown() {
     if (!m_initialized.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    // 首要注销备份回调，彻底杜绝停机/析构后悬空 this 指针
+    tools3000::core::backup::ConfigBackupService::instance().setClipboardBackupProvider({});
     m_enabled.store(false, std::memory_order_release);
     if (m_internalImageSubId != 0) {
         tools3000::core::EventBus::instance().unsubscribe(m_internalImageSubId);
@@ -1377,12 +1377,15 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
     clamped.maxDays = std::clamp(clamped.maxDays, 0, 3650);
     clamped.maxImageMb = std::clamp(clamped.maxImageMb, 1, 64);
     clamped.listDensity = normalizeListDensity(clamped.listDensity);
+    clamped.hoverPreviewMode = normalizeHoverPreviewMode(clamped.hoverPreviewMode);
     if (clamped.windowPositionMode != "follow_mouse" &&
         clamped.windowPositionMode != "remember_last" &&
         clamped.windowPositionMode != "fixed") {
         clamped.windowPositionMode = "follow_mouse";
     }
     clamped.windowWidthDip = std::clamp(clamped.windowWidthDip, 380, 2400);
+    clamped.singlePaneWidthDip = std::clamp(clamped.singlePaneWidthDip, 380, 1200);
+    clamped.splitPaneWidthDip = std::clamp(clamped.splitPaneWidthDip, 560, 2400);
     clamped.windowHeightDip = std::clamp(clamped.windowHeightDip, 360, 1600);
     clamped.fixedRelX = std::clamp(clamped.fixedRelX, 0.0, 1.0);
     clamped.fixedRelY = std::clamp(clamped.fixedRelY, 0.0, 1.0);
@@ -1417,8 +1420,11 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
             {"listDensity", clamped.listDensity},
             {"showPreviewPane", clamped.showPreviewPane},
             {"minimalMode", clamped.minimalMode},
+            {"hoverPreviewMode", clamped.hoverPreviewMode},
             {"windowPositionMode", clamped.windowPositionMode},
             {"windowWidthDip", clamped.windowWidthDip},
+            {"singlePaneWidthDip", clamped.singlePaneWidthDip},
+            {"splitPaneWidthDip", clamped.splitPaneWidthDip},
             {"windowHeightDip", clamped.windowHeightDip},
             {"hasFixedAnchor", clamped.hasFixedAnchor},
             {"fixedX", clamped.fixedX},
@@ -1463,8 +1469,11 @@ bool ClipboardManager::updateSettings(const ClipboardSettings& next) {
             {"listDensity", clamped.listDensity},
             {"showPreviewPane", clamped.showPreviewPane},
             {"minimalMode", clamped.minimalMode},
+            {"hoverPreviewMode", clamped.hoverPreviewMode},
             {"windowPositionMode", clamped.windowPositionMode},
             {"windowWidthDip", clamped.windowWidthDip},
+            {"singlePaneWidthDip", clamped.singlePaneWidthDip},
+            {"splitPaneWidthDip", clamped.splitPaneWidthDip},
             {"windowHeightDip", clamped.windowHeightDip},
             {"hasFixedAnchor", clamped.hasFixedAnchor},
             {"fixedX", clamped.fixedX},
@@ -3294,7 +3303,111 @@ bool ClipboardManager::writePngImageToSystemClipboard(const std::filesystem::pat
     return anyOk;
 }
 
-void ClipboardManager::sendCtrlVPasteAsync(HWND targetHwnd) {
+DWORD ClipboardManager::resolvePostFocusSettleDelayMs(std::string_view targetExe, bool sameProcess) noexcept {
+    constexpr DWORD kSameProcessSettleMs = 35;
+    constexpr DWORD kMultiProcessBrowserSettleMs = 65;
+    constexpr DWORD kNativeAppSettleMs = 25;
+
+    if (sameProcess) {
+        return kSameProcessSettleMs;
+    }
+
+    // 提取可执行文件 basename（兼容完整路径与纯进程名，裁剪首尾空白）
+    const size_t slashPos = targetExe.find_last_of("\\/");
+    std::string_view base = (slashPos == std::string_view::npos)
+        ? targetExe
+        : targetExe.substr(slashPos + 1);
+    while (!base.empty() && (base.front() == ' ' || base.front() == '\t')) {
+        base.remove_prefix(1);
+    }
+    while (!base.empty() && (base.back() == ' ' || base.back() == '\t')) {
+        base.remove_suffix(1);
+    }
+    if (base.empty() || base.size() > 64) {
+        return kNativeAppSettleMs;
+    }
+
+    char lowerBuf[64]{};
+    for (size_t i = 0; i < base.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(base[i]);
+        lowerBuf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+    }
+    const std::string_view lower(lowerBuf, base.size());
+
+    // Chromium / Electron / Firefox 等多进程渲染架构在经历失焦再切回时，
+    // 需通过 Browser -> Renderer IPC 恢复 <textarea>/输入框光标焦点（尤其是 Windows Server 与复杂网页弹窗）。
+    static constexpr std::string_view kMultiProcessFocusSettleExes[] = {
+        "chrome.exe",
+        "msedge.exe",
+        "brave.exe",
+        "vivaldi.exe",
+        "opera.exe",
+        "arc.exe",
+        "firefox.exe",
+        "zen.exe",
+        "code.exe",
+        "electron.exe",
+        "wechat.exe",
+        "qq.exe",
+        "feishu.exe",
+        "dingtalk.exe",
+    };
+    for (const std::string_view exe : kMultiProcessFocusSettleExes) {
+        if (lower == exe) {
+            return kMultiProcessBrowserSettleMs;
+        }
+    }
+    return kNativeAppSettleMs;
+}
+
+std::vector<INPUT> ClipboardManager::buildCtrlVPasteInputs(
+    bool releaseAlt,
+    bool releaseShift,
+    bool releaseLWin,
+    bool releaseRWin) {
+    constexpr WORD kVkNoNameMask = 0xFCu;
+
+    std::vector<INPUT> inputs;
+    inputs.reserve(12);
+    auto appendKey = [&inputs](WORD vk, DWORD flags) {
+        INPUT in{};
+        in.type = INPUT_KEYBOARD;
+        in.ki.wVk = vk;
+        in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+        in.ki.dwFlags = flags;
+        in.ki.dwExtraInfo = kInternalKeyboardInjectedTag;
+        inputs.push_back(in);
+    };
+
+    if (releaseAlt) {
+        // Issue #153 防线 2：软释放残留 VK_MENU 之前必须前置 0xFC (VK_NONAME) Down+Up 中和脉冲，
+        // 彻底阻止合成的 VK_MENU KEYUP 在 Chrome/Edge 前台激活三点菜单栏并吞掉紧随其后的 Ctrl+V！
+        appendKey(kVkNoNameMask, 0);
+        appendKey(kVkNoNameMask, KEYEVENTF_KEYUP);
+        appendKey(VK_MENU, KEYEVENTF_KEYUP);
+    }
+    if (releaseShift) {
+        appendKey(VK_SHIFT, KEYEVENTF_KEYUP);
+    }
+    if (releaseLWin) {
+        appendKey(VK_LWIN, KEYEVENTF_KEYUP);
+    }
+    if (releaseRWin) {
+        appendKey(VK_RWIN, KEYEVENTF_KEYUP);
+    }
+
+    appendKey(VK_CONTROL, 0);
+    appendKey('V', 0);
+    appendKey('V', KEYEVENTF_KEYUP);
+    appendKey(VK_CONTROL, KEYEVENTF_KEYUP);
+    return inputs;
+}
+
+std::vector<uint64_t> ClipboardManager::buildBatchPromoteTouchOrder(const std::vector<uint64_t>& includedIds) {
+    return std::vector<uint64_t>(includedIds.rbegin(), includedIds.rend());
+}
+
+void ClipboardManager::sendCtrlVPasteAsync(HWND targetHwnd, bool recoveredFromFocusLoss) {
     HWND resolvedTarget = nullptr;
     if (targetHwnd && IsWindow(targetHwnd)) {
         resolvedTarget = GetAncestor(targetHwnd, GA_ROOT);
@@ -3377,22 +3490,32 @@ void ClipboardManager::sendCtrlVPasteAsync(HWND targetHwnd) {
     const bool rwinDownAtLaunch = (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
 
     std::thread([this, resolvedTarget, sameProcess, targetExe, activationDone, alreadyActiveAtTarget,
-                 launchPopupEpoch, altDownAtLaunch, shiftDownAtLaunch, lwinDownAtLaunch, rwinDownAtLaunch]() {
+                 recoveredFromFocusLoss, launchPopupEpoch, altDownAtLaunch, shiftDownAtLaunch,
+                 lwinDownAtLaunch, rwinDownAtLaunch]() {
         constexpr DWORD kPollStepMs = 10;
         constexpr DWORD kMaxDispatchWaitMs = 150;
         constexpr DWORD kMaxForegroundWaitMs = 220;
-        constexpr DWORD kPostFocusSettleMs = 25;
         constexpr DWORD kNoActivateSettleMs = 15;
-        constexpr DWORD kSameProcessSettleMs = 35;
+        const DWORD postFocusSettleMs = resolvePostFocusSettleDelayMs(targetExe, sameProcess);
+        DWORD actualSettleMs = kNoActivateSettleMs;
 
         bool targetActive = alreadyActiveAtTarget;
-        if (alreadyActiveAtTarget) {
+        if (alreadyActiveAtTarget && !recoveredFromFocusLoss) {
             // 无焦点悬浮剪贴板快车道：目标重命名框/编辑器全程未失焦，
             // 先确保双击/单击左键已完全抬起（上限 40ms），再静候 15ms 剪贴板落定即零抖动直贴！
             for (int i = 0; i < 5 && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0; ++i) {
                 Sleep(8);
             }
-            Sleep(kNoActivateSettleMs);
+            actualSettleMs = kNoActivateSettleMs;
+            Sleep(actualSettleMs);
+        } else if (alreadyActiveAtTarget && recoveredFromFocusLoss) {
+            // 获焦态剪贴板刚由 0.1ms 本地隐藏把 Win32 前台归还目标：
+            // 虽然顶层前台已瞬时到位，但 Chromium/Electron/Firefox 的 Renderer 仍需短暂回稳恢复 <textarea> 光标焦点。
+            for (int i = 0; i < 5 && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0; ++i) {
+                Sleep(8);
+            }
+            actualSettleMs = postFocusSettleMs;
+            Sleep(actualSettleMs);
         } else {
             // 1. 等待 UI 主线程完成隐藏面板与激活目标窗口动作
             for (DWORD waited = 0; waited < kMaxDispatchWaitMs && !activationDone->load(std::memory_order_acquire);
@@ -3420,8 +3543,9 @@ void ClipboardManager::sendCtrlVPasteAsync(HWND targetHwnd) {
                 }
             }
 
-            // 3. 前台到位后留出稳定缓冲，让目标输入控件完成焦点与光标落位
-            Sleep(sameProcess ? kSameProcessSettleMs : kPostFocusSettleMs);
+            // 3. 前台到位后按目标进程家族留出自适应稳定缓冲（Chromium/Electron/Firefox 65ms，同进程 35ms，其余 25ms）
+            actualSettleMs = postFocusSettleMs;
+            Sleep(actualSettleMs);
         }
 
         // 安全守卫：若等待期间用户已瞬间重新呼出剪贴板，或前台依然停留在剪贴板窗自身，
@@ -3440,51 +3564,34 @@ void ClipboardManager::sendCtrlVPasteAsync(HWND targetHwnd) {
 
         // 4. 仅软释放「启动粘贴瞬间本来就按住且此刻仍未松开」的残留修饰键（如 Alt+1 / Shift+Enter 尚未抬手），
         //    绝不弹起用户在等待窗口期间新按下的下一轮呼出热键修饰键；同时通知 KeyboardHook 标记软释放态防状态失步。
-        std::vector<INPUT> inputs;
-        inputs.reserve(10);
-        auto appendKey = [&inputs](WORD vk, DWORD flags) {
-            INPUT in{};
-            in.type = INPUT_KEYBOARD;
-            in.ki.wVk = vk;
-            in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
-            in.ki.dwFlags = flags;
-            in.ki.dwExtraInfo = kInternalKeyboardInjectedTag;
-            inputs.push_back(in);
-        };
+        const bool needReleaseAlt = altDownAtLaunch && (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+        const bool needReleaseShift = shiftDownAtLaunch && (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool needReleaseLWin = lwinDownAtLaunch && (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0;
+        const bool needReleaseRWin = rwinDownAtLaunch && (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
 
         uint8_t softReleaseMask = 0;
-        if (altDownAtLaunch && (GetAsyncKeyState(VK_MENU) & 0x8000) != 0) {
-            appendKey(VK_MENU, KEYEVENTF_KEYUP);
+        if (needReleaseAlt) {
             softReleaseMask |= tools3000::core::KeyboardHook::kModMaskAlt;
         }
-        if (shiftDownAtLaunch && (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0) {
-            appendKey(VK_SHIFT, KEYEVENTF_KEYUP);
+        if (needReleaseShift) {
             softReleaseMask |= tools3000::core::KeyboardHook::kModMaskShift;
         }
-        if (lwinDownAtLaunch && (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) {
-            appendKey(VK_LWIN, KEYEVENTF_KEYUP);
-            softReleaseMask |= tools3000::core::KeyboardHook::kModMaskWin;
-        }
-        if (rwinDownAtLaunch && (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0) {
-            appendKey(VK_RWIN, KEYEVENTF_KEYUP);
+        if (needReleaseLWin || needReleaseRWin) {
             softReleaseMask |= tools3000::core::KeyboardHook::kModMaskWin;
         }
         if (softReleaseMask != 0) {
             tools3000::core::KeyboardHook::instance().notifyModifiersSoftReleased(softReleaseMask);
         }
 
-        appendKey(VK_CONTROL, 0);
-        appendKey('V', 0);
-        appendKey('V', KEYEVENTF_KEYUP);
-        appendKey(VK_CONTROL, KEYEVENTF_KEYUP);
-
+        auto inputs = buildCtrlVPasteInputs(needReleaseAlt, needReleaseShift, needReleaseLWin, needReleaseRWin);
         const UINT sent = SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
-        LOG_INFO("ClipboardManager: dispatched auto Ctrl+V (targetExe={}, fgReady={}, sent={}/{})",
-                 targetExe, targetActive, sent, inputs.size());
+        LOG_INFO("ClipboardManager: dispatched auto Ctrl+V (targetExe={}, fgReady={}, recoveredFocus={}, settleMs={}, sent={}/{})",
+                 targetExe, targetActive, recoveredFromFocusLoss, actualSettleMs, sent, inputs.size());
     }).detach();
 }
 
-bool ClipboardManager::activateItem(uint64_t id, bool plainTextOnly, bool autoPaste, HWND targetHwnd) {
+bool ClipboardManager::activateItem(uint64_t id, bool plainTextOnly, bool autoPaste,
+                                    HWND targetHwnd, bool recoveredFromFocusLoss) {
     const auto item = getItem(id);
     if (!item.is_object()) return false;
 
@@ -3545,7 +3652,7 @@ bool ClipboardManager::activateItem(uint64_t id, bool plainTextOnly, bool autoPa
     }
 
     if (ok && autoPaste) {
-        sendCtrlVPasteAsync(targetHwnd);
+        sendCtrlVPasteAsync(targetHwnd, recoveredFromFocusLoss);
     }
     return ok;
 }
@@ -3554,9 +3661,12 @@ bool ClipboardManager::activateItemsBatch(
     const std::vector<uint64_t>& ids,
     const std::string& separator,
     bool autoPaste,
-    HWND targetHwnd) {
+    HWND targetHwnd,
+    bool recoveredFromFocusLoss) {
     if (ids.empty()) return false;
     std::string combined;
+    std::vector<uint64_t> includedIds;
+    includedIds.reserve(ids.size());
     size_t added = 0;
     for (uint64_t id : ids) {
         const auto item = getItem(id);
@@ -3569,13 +3679,29 @@ bool ClipboardManager::activateItemsBatch(
             combined.append(separator);
         }
         combined.append(text);
+        includedIds.push_back(id);
         ++added;
     }
     if (added == 0 || combined.empty()) return false;
 
     const bool ok = writeTextToSystemClipboard(tools3000::core::WinUtils::utf8ToWstring(combined));
+    if (ok && getSettings().promoteOnPaste &&
+        m_storeReady.load(std::memory_order_acquire) &&
+        m_storeInitOk.load(std::memory_order_acquire)) {
+        // Discussion #226：按逆序逐条浮顶，借助存储层单调递增 updated_ms 保证批量条目在顶部的相对顺序 100% 不变
+        const auto touchOrder = buildBatchPromoteTouchOrder(includedIds);
+        bool touchedAny = false;
+        for (uint64_t id : touchOrder) {
+            if (t3k_clip_touch_item(nullptr, id, 0) != 0) {
+                touchedAny = true;
+            }
+        }
+        if (touchedAny) {
+            notifyChanged({{"batchTouched", true}});
+        }
+    }
     if (ok && autoPaste) {
-        sendCtrlVPasteAsync(targetHwnd);
+        sendCtrlVPasteAsync(targetHwnd, recoveredFromFocusLoss);
     }
     return ok;
 }
@@ -4052,6 +4178,109 @@ bool ClipboardManager::handlePasteQueueLowLevelKey(const KBDLLHOOKSTRUCT& data, 
     }
 
     return false;
+}
+
+bool ClipboardManager::exportClipboardBackupJson(
+    const tools3000::core::backup::BackupScope& rawScope,
+    nlohmann::json& outJson,
+    std::string& outError) const {
+    outJson = nlohmann::json::object();
+    outError.clear();
+
+    if (!m_initialized.load(std::memory_order_acquire)) {
+        outError = "clipboard_not_initialized";
+        return false;
+    }
+    if (!waitForStoreReady(3000u)) {
+        outError = "clipboard_store_not_ready";
+        return false;
+    }
+
+    const auto scope = tools3000::core::backup::ConfigBackupService::sanitizeScope(rawScope);
+    const uint64_t maxImageBytes = static_cast<uint64_t>(scope.clipboardMaxImageKb) * 1024ull;
+    const uint64_t maxTotalImageBytes = static_cast<uint64_t>(scope.clipboardMaxTotalImageMb) * 1024ull * 1024ull;
+
+    char* raw = t3k_clipboard_export_filtered_json(
+        scope.clipboardText ? 1 : 0,
+        scope.clipboardColor ? 1 : 0,
+        scope.clipboardImage ? 1 : 0,
+        scope.clipboardFile ? 1 : 0,
+        maxImageBytes,
+        maxTotalImageBytes,
+        static_cast<uint32_t>(scope.clipboardMaxItems));
+    if (!raw) {
+        outError = "clipboard_export_failed";
+        return false;
+    }
+
+    std::string rawJson(raw);
+    t3k_clipboard_free_string(raw);
+    try {
+        outJson = nlohmann::json::parse(rawJson);
+    } catch (...) {
+        outJson = nlohmann::json::object();
+        outError = "clipboard_export_invalid_json";
+        return false;
+    }
+    if (!outJson.is_object()) {
+        outJson = nlohmann::json::object();
+        outError = "clipboard_export_invalid_json";
+        return false;
+    }
+    return true;
+}
+
+bool ClipboardManager::importClipboardBackupJson(
+    const tools3000::core::backup::BackupScope& rawScope,
+    const nlohmann::json& payloadJson,
+    int& outImportedCount,
+    std::string& outError) {
+    outImportedCount = 0;
+    outError.clear();
+
+    if (!m_initialized.load(std::memory_order_acquire)) {
+        outError = "clipboard_not_initialized";
+        return false;
+    }
+    if (!waitForStoreReady(3000u)) {
+        outError = "clipboard_store_not_ready";
+        return false;
+    }
+    if (!payloadJson.is_object()) {
+        outError = "invalid_clipboard_payload";
+        return false;
+    }
+
+    const auto scope = tools3000::core::backup::ConfigBackupService::sanitizeScope(rawScope);
+    const std::string serialized = payloadJson.dump();
+    char* errRaw = nullptr;
+    const int32_t imported = t3k_clipboard_import_filtered_json(
+        serialized.c_str(),
+        scope.clipboardText ? 1 : 0,
+        scope.clipboardColor ? 1 : 0,
+        scope.clipboardImage ? 1 : 0,
+        scope.clipboardFile ? 1 : 0,
+        &errRaw);
+
+    if (errRaw) {
+        outError.assign(errRaw);
+        t3k_clipboard_free_string(errRaw);
+    }
+    if (imported < 0) {
+        if (outError.empty()) {
+            outError = "clipboard_import_failed";
+        }
+        return false;
+    }
+
+    outImportedCount = static_cast<int>(imported);
+    if (outImportedCount > 0) {
+        notifyChanged({
+            {"reason", "backup_restored"},
+            {"importedCount", outImportedCount},
+        });
+    }
+    return true;
 }
 
 }  // namespace tools3000::clipboard

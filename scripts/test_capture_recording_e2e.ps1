@@ -445,7 +445,7 @@ try {
     Write-Host "[OK] 区域标注截图落盘 (${imgW}x${imgH}, $($pngFile.Length) bytes) 与系统剪贴板图像写入全部通过！" -ForegroundColor Green
 
     # -------------------------------------------------------------------------
-    # [2/6] 区域截图一键贴图置顶 (ToolbarCommand::PinWindow, index=11) 与回收校验
+    # [2/6] 区域截图一键贴图置顶 (ToolbarCommand::PinWindow, index=12) 与回收校验
     # -------------------------------------------------------------------------
     Write-Host "`n── [2/6] E2E 区域截图一键桌面贴图与 PinWindow 回收校验 ──" -ForegroundColor Cyan
     Invoke-E2EHotkey -Process $proc -LogPath $HarnessLogFile -HotkeyName "Screenshot"
@@ -456,8 +456,8 @@ try {
     Start-Sleep -Milliseconds 120
 
     [CaptureE2EHarness]::DragClientMouse($overlayHwnd2, 340, 250, 660, 490, 10)
-    # 同步验证 UIA 工具栏动作派发通道：主栏索引 13 为 ToolbarCommand::PinWindow (贴图置顶；索引 10=识字 / 11=原位翻译 / 12=扫码)
-    [void][CaptureE2EHarness]::SendMessageW($overlayHwnd2, [CaptureE2EHarness]::WM_ACCESSIBILITY_INVOKE_TOOLBAR, [IntPtr]13, [IntPtr]::Zero)
+    # 同步验证 UIA 工具栏动作派发通道：标准布局主栏索引 12 为 ToolbarCommand::PinWindow (贴图置顶)
+    [void][CaptureE2EHarness]::SendMessageW($overlayHwnd2, [CaptureE2EHarness]::WM_ACCESSIBILITY_INVOKE_TOOLBAR, [IntPtr]12, [IntPtr]::Zero)
 
     $pinHwnd = Wait-ForWindowClass -TargetPid $targetPid -ClassName "Tools3000_PinWindow" -TimeoutMs 4000
     if ($pinHwnd -eq [IntPtr]::Zero) {
@@ -511,10 +511,29 @@ try {
     $cdH = $cdRect.Bottom - $cdRect.Top
     $cdDpi = [CaptureE2EHarness]::GetDpiForWindow($countdownHwnd)
     if ($cdDpi -lt 96) { $cdDpi = 96 }
-    $expectedCdW = [int][Math]::Round(360.0 * [double]$cdDpi / 96.0)
-    $expectedCdH = [int][Math]::Round(260.0 * [double]$cdDpi / 96.0)
+    $dpiScale = [Math]::Max(1.0, [Math]::Min(5.0, [double]$cdDpi / 96.0))
+    # 对齐 DpiUtils.h::autoUiScaleForMonitorMetrics（逻辑视口 + 高 PPI + Windows 系统 TextScaleFactor）
+    $screenBounds = [System.Windows.Forms.Screen]::FromHandle($countdownHwnd).Bounds
+    $longEdge = [Math]::Max($screenBounds.Width, $screenBounds.Height)
+    $shortEdge = [Math]::Min($screenBounds.Width, $screenBounds.Height)
+    $logicalLong = [double]$longEdge / $dpiScale
+    $logicalShort = [double]$shortEdge / $dpiScale
+    $displayAutoScale = 1.0
+    if ($logicalLong -ge 3400.0 -and $logicalShort -ge 1800.0) { $displayAutoScale = 1.18 }
+    elseif ($logicalLong -ge 2400.0 -and $logicalShort -ge 1350.0) { $displayAutoScale = 1.12 }
+    elseif ($logicalLong -ge 2000.0 -and $logicalShort -ge 1120.0) { $displayAutoScale = 1.08 }
+    elseif ($longEdge -ge 2500 -and $shortEdge -ge 1400 -and $dpiScale -ge 1.49 -and $dpiScale -lt 1.99) { $displayAutoScale = 1.08 }
+    $textScalePct = 100
+    try {
+        $regVal = (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Accessibility" -Name "TextScaleFactor" -ErrorAction SilentlyContinue).TextScaleFactor
+        if ($null -ne $regVal -and [int]$regVal -ge 100 -and [int]$regVal -le 225) { $textScalePct = [int]$regVal }
+    } catch {}
+    $textBoost = [Math]::Min(1.30, [Math]::Max(1.0, [double]$textScalePct / 100.0))
+    $effectiveUiScale = [Math]::Min(6.0, [Math]::Max(0.85, $dpiScale * [Math]::Max($displayAutoScale, $textBoost)))
+    $expectedCdW = [int][Math]::Round(360.0 * $effectiveUiScale)
+    $expectedCdH = [int][Math]::Round(260.0 * $effectiveUiScale)
     if ([Math]::Abs($cdW - $expectedCdW) -gt 4 -or [Math]::Abs($cdH - $expectedCdH) -gt 4) {
-        throw "[3/6] 倒计时圆盘与下方微晶提示胶囊画布尺寸未对齐当前显示器 DPI ($cdDpi): 实际=${cdW}x${cdH}, 期望=${expectedCdW}x${expectedCdH}"
+        throw "[3/6] 倒计时圆盘与下方微晶提示胶囊画布尺寸未对齐全栈 UI 缩放 ($cdDpi DPI, effScale=$effectiveUiScale): 实际=${cdW}x${cdH}, 期望=${expectedCdW}x${expectedCdH}"
     }
     $cdCx = ($cdRect.Left + $cdRect.Right) / 2
     $cdCy = ($cdRect.Top + $cdRect.Bottom) / 2

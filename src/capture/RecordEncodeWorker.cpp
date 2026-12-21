@@ -23,8 +23,10 @@ extern "C" {
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <objbase.h>
 #include <optional>
 #include <vector>
 
@@ -34,9 +36,68 @@ namespace {
 
 constexpr uint32_t kRecProtoMagic   = 0x54335245u; // "T3RE"
 constexpr uint32_t kRecProtoVersion = 1u;
-constexpr DWORD kRecInitTimeoutMs   = 20000;
+constexpr DWORD kRecInitTimeoutMs   = 6000;
 constexpr DWORD kRecFrameTimeoutMs  = 30000;
 constexpr DWORD kRecFinalTimeoutMs  = 30000;
+constexpr int64_t kMfProbeTimeoutMs = 2500;
+constexpr int64_t kTotalHwProbeBudgetMs = 4500;
+constexpr int kMfProbeMaxFrames = 4;
+
+/// 短命录屏编码子进程 RAII COM (MTA) + Media Foundation 初始化守卫
+/// 防止 Win11 硬件/软件 MFT 线程在未初始化 COM/MF 时挂起死锁；所有失败均为非致命降级
+class ScopedWorkerComAndMf {
+public:
+    ScopedWorkerComAndMf() noexcept {
+        const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (hrCom == S_OK || hrCom == S_FALSE) {
+            m_comOwned = true;
+        }
+        m_mfplatMod = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!m_mfplatMod) {
+            m_mfplatMod = LoadLibraryW(L"mfplat.dll");
+        }
+        if (m_mfplatMod) {
+            using PfnMfStartup = HRESULT(WINAPI*)(ULONG, DWORD);
+            using PfnMfShutdown = HRESULT(WINAPI*)();
+            const auto pStartup = reinterpret_cast<PfnMfStartup>(GetProcAddress(m_mfplatMod, "MFStartup"));
+            m_pShutdown = reinterpret_cast<PfnMfShutdown>(GetProcAddress(m_mfplatMod, "MFShutdown"));
+            if (pStartup && m_pShutdown) {
+                constexpr ULONG kMfVersionWin7Plus = 0x00020070u; // MF_VERSION
+                constexpr DWORD kMfStartupFull = 0u;
+                constexpr DWORD kMfStartupLite = 1u;
+                HRESULT hrMf = pStartup(kMfVersionWin7Plus, kMfStartupFull);
+                if (FAILED(hrMf)) {
+                    hrMf = pStartup(kMfVersionWin7Plus, kMfStartupLite);
+                }
+                if (SUCCEEDED(hrMf)) {
+                    m_mfOwned = true;
+                }
+            }
+        }
+    }
+
+    ~ScopedWorkerComAndMf() noexcept {
+        if (m_mfOwned && m_pShutdown) {
+            (void)m_pShutdown();
+        }
+        if (m_mfplatMod) {
+            FreeLibrary(m_mfplatMod);
+        }
+        if (m_comOwned) {
+            CoUninitialize();
+        }
+    }
+
+    ScopedWorkerComAndMf(const ScopedWorkerComAndMf&) = delete;
+    ScopedWorkerComAndMf& operator=(const ScopedWorkerComAndMf&) = delete;
+
+private:
+    using PfnMfShutdown = HRESULT(WINAPI*)();
+    bool m_comOwned = false;
+    bool m_mfOwned = false;
+    HMODULE m_mfplatMod = nullptr;
+    PfnMfShutdown m_pShutdown = nullptr;
+};
 
 enum class RecCommand : uint32_t {
     Init       = 1u,
@@ -63,7 +124,31 @@ struct RecInitWire {
     int32_t audioSampleRate = 48000;
     int32_t audioChannels = 2;
     uint64_t frameSlotBytes = 0;
+    int32_t encoderMode = 0;
+    int32_t reserved = 0;
 };
+
+struct RecProbeStatusSlot {
+    char activeCodec[48]{};
+};
+
+inline void writeActiveProbeCodec(RecProbeStatusSlot* slot, const char* codecName) noexcept {
+    if (!slot) return;
+    std::memset(slot->activeCodec, 0, sizeof(slot->activeCodec));
+    if (codecName && codecName[0] != '\0') {
+        const size_t n = (std::min)(std::strlen(codecName), sizeof(slot->activeCodec) - 1);
+        std::memcpy(slot->activeCodec, codecName, n);
+    }
+    MemoryBarrier();
+}
+
+inline std::string readActiveProbeCodec(const RecProbeStatusSlot* slot) {
+    if (!slot) return {};
+    MemoryBarrier();
+    char buf[48]{};
+    std::memcpy(buf, slot->activeCodec, sizeof(buf) - 1);
+    return std::string(buf);
+}
 
 struct RecInitReplyWire {
     int32_t ok = 0;
@@ -96,9 +181,7 @@ struct RecAckWire {
 };
 
 bool isHwEncoderName(const char* name) {
-    if (!name) return false;
-    return std::strstr(name, "_nvenc") || std::strstr(name, "_qsv") ||
-           std::strstr(name, "_amf") || std::strstr(name, "_mf");
+    return name && isHardwareEncoderCodecName(name);
 }
 
 void addUniqueCodec(std::vector<const AVCodec*>& list, const AVCodec* c) {
@@ -109,29 +192,20 @@ void addUniqueCodec(std::vector<const AVCodec*>& list, const AVCodec* c) {
     list.push_back(c);
 }
 
-std::vector<const AVCodec*> buildVideoCandidates(RecordFormat fmt, int width, int height) {
+std::vector<const AVCodec*> buildVideoCandidates(
+    RecordFormat fmt,
+    int width,
+    int height,
+    RecordEncoderMode encoderMode,
+    const std::string& blockedCodecsCsv) {
     std::vector<const AVCodec*> codecs;
-    const int64_t totalAreaPx = static_cast<int64_t>(width) * static_cast<int64_t>(height);
-    if (fmt == RecordFormat::MP4_H264) {
-        for (const char* name : {"h264_nvenc", "h264_qsv", "h264_amf", "h264_mf",
-                                 "libx264", "libopenh264", "mpeg4"}) {
-            addUniqueCodec(codecs, avcodec_find_encoder_by_name(name));
-        }
-        if (totalAreaPx > (1920LL * 1200LL)) {
-            if (const AVCodec* hevcMf = avcodec_find_encoder_by_name("hevc_mf")) {
-                auto posIt = std::find_if(codecs.begin(), codecs.end(), [](const AVCodec* c) {
-                    return c && (std::strcmp(c->name, "libx264") == 0 || std::strcmp(c->name, "libopenh264") == 0);
-                });
-                codecs.insert(posIt, hevcMf);
-            }
-        }
-    } else if (fmt == RecordFormat::MP4_H265) {
-        for (const char* name : {"hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_mf",
-                                 "libx265", "mpeg4"}) {
-            addUniqueCodec(codecs, avcodec_find_encoder_by_name(name));
-        }
-    } else if (fmt == RecordFormat::WebM_VP9) {
-        addUniqueCodec(codecs, avcodec_find_encoder_by_name("libvpx-vp9"));
+    const auto gpu = detectPrimaryGpuIdentity();
+    const auto blocked = splitCsvTokens(blockedCodecsCsv);
+    const auto names = buildOrderedEncoderCandidateNames(fmt, width, height, encoderMode, gpu.vendor, blocked);
+    for (const auto& name : names) {
+        addUniqueCodec(codecs, avcodec_find_encoder_by_name(name.c_str()));
+    }
+    if (fmt == RecordFormat::WebM_VP9 && codecs.empty()) {
         addUniqueCodec(codecs, avcodec_find_encoder(AV_CODEC_ID_VP9));
     }
     return codecs;
@@ -183,14 +257,22 @@ public:
         cleanup(ignored);
     }
 
-    bool init(const RecInitWire& cfg, const std::string& outputPathUtf8, RecInitReplyWire& reply, std::string& encName, std::string& audioEncName) {
+    bool init(
+        const RecInitWire& cfg,
+        const std::string& outputPathUtf8,
+        const std::string& blockedCodecsCsv,
+        RecProbeStatusSlot* probeSlot,
+        RecInitReplyWire& reply,
+        std::string& encName,
+        std::string& audioEncName) {
         const auto fmt = static_cast<RecordFormat>(cfg.format);
         const char* fmtName = (fmt == RecordFormat::WebM_VP9) ? "webm" : "mp4";
         if (avformat_alloc_output_context2(&m_fmtCtx, nullptr, fmtName, outputPathUtf8.c_str()) < 0 || !m_fmtCtx) {
             return false;
         }
 
-        const auto candidates = buildVideoCandidates(fmt, cfg.width, cfg.height);
+        const auto mode = static_cast<RecordEncoderMode>(cfg.encoderMode);
+        const auto candidates = buildVideoCandidates(fmt, cfg.width, cfg.height, mode, blockedCodecsCsv);
         if (candidates.empty()) return false;
 
         const int64_t totalAreaPx = static_cast<int64_t>(cfg.width) * static_cast<int64_t>(cfg.height);
@@ -200,10 +282,31 @@ public:
 
         const AVCodec* chosen = nullptr;
         AVCodecContext* ctx = nullptr;
+        const auto initStart = std::chrono::steady_clock::now();
         for (const auto* candidate : candidates) {
+            const bool hwCandidate = isHwEncoderName(candidate->name);
+            const auto totalElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - initStart).count();
+            if (hwCandidate && totalElapsedMs >= kTotalHwProbeBudgetMs) {
+                LOG_WARN("RecordEncodeWorker: hardware probe budget exceeded ({}ms), skipping {} and falling back to software",
+                         totalElapsedMs, candidate->name);
+                continue;
+            }
+
             const bool mediaFoundation = std::strstr(candidate->name, "_mf") != nullptr;
             const int mfPasses = mediaFoundation ? 2 : 1;
+            const auto candidateStart = std::chrono::steady_clock::now();
+            bool mfTimedOut = false;
             for (int mfPass = 0; mfPass < mfPasses; ++mfPass) {
+                if (mediaFoundation) {
+                    const auto mfElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - candidateStart).count();
+                    if (mfElapsedMs >= kMfProbeTimeoutMs) {
+                        LOG_WARN("RecordEncodeWorker: MFT candidate {} exceeded {}ms budget before pass {}, skipping",
+                                 candidate->name, kMfProbeTimeoutMs, mfPass);
+                        break;
+                    }
+                }
                 AVCodecContext* attempt = avcodec_alloc_context3(candidate);
                 if (!attempt) continue;
                 attempt->width = cfg.width;
@@ -236,7 +339,15 @@ public:
                     attempt->rc_buffer_size = static_cast<int>((std::min<int64_t>)(targetBitrate * 2, 120'000'000LL));
                 }
 
+                writeActiveProbeCodec(probeSlot, candidate->name);
+                const auto openStart = std::chrono::steady_clock::now();
+                LOG_INFO("RecordEncodeWorker: probing codec={} (pass={}, {}x{}@{})",
+                         candidate->name, mfPass, cfg.width, cfg.height, cfg.fps);
                 int ret = avcodec_open2(attempt, candidate, nullptr);
+                const auto openElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - openStart).count();
+                LOG_INFO("RecordEncodeWorker: codec={} open ret={} elapsedMs={}",
+                         candidate->name, ret, openElapsedMs);
                 if (ret >= 0 && mediaFoundation &&
                     (attempt->flags & AV_CODEC_FLAG_GLOBAL_HEADER) &&
                     attempt->extradata_size <= 0) {
@@ -264,10 +375,21 @@ public:
                                     if (pf->data[0]) std::memset(pf->data[0], 16, static_cast<size_t>(pf->linesize[0]) * pf->height);
                                     if (pf->data[1]) std::memset(pf->data[1], 128, static_cast<size_t>(pf->linesize[1]) * (pf->height / 2));
                                     if (pf->data[2]) std::memset(pf->data[2], 128, static_cast<size_t>(pf->linesize[2]) * (pf->height / 2));
-                                    for (int k = 0; k < 6 && attempt->extradata_size <= 0; ++k) {
+                                    for (int k = 0; k < kMfProbeMaxFrames && attempt->extradata_size <= 0; ++k) {
+                                        const auto probeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - candidateStart).count();
+                                        if (probeElapsedMs > kMfProbeTimeoutMs) {
+                                            mfTimedOut = true;
+                                            LOG_WARN("RecordEncodeWorker: MFT extradata probe timed out ({}ms > {}ms) for {}, abandoning candidate",
+                                                     probeElapsedMs, kMfProbeTimeoutMs, candidate->name);
+                                            break;
+                                        }
                                         pf->pts = k;
                                         pf->pict_type = (k == 0) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
-                                        avcodec_send_frame(probeCtx, pf);
+                                        const int sendRet = avcodec_send_frame(probeCtx, pf);
+                                        if (sendRet < 0 && sendRet != AVERROR(EAGAIN)) {
+                                            break;
+                                        }
                                         while (avcodec_receive_packet(probeCtx, pp) >= 0) {
                                             size_t sdBytes = 0;
                                             const uint8_t* sd = av_packet_get_side_data(pp, AV_PKT_DATA_NEW_EXTRADATA, &sdBytes);
@@ -287,7 +409,14 @@ public:
                                             }
                                             av_packet_unref(pp);
                                             if (attempt->extradata_size > 0) break;
+                                            const auto rxElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now() - candidateStart).count();
+                                            if (rxElapsedMs > kMfProbeTimeoutMs) {
+                                                mfTimedOut = true;
+                                                break;
+                                            }
                                         }
+                                        if (mfTimedOut) break;
                                     }
                                 }
                             }
@@ -307,9 +436,13 @@ public:
                     break;
                 }
                 avcodec_free_context(&attempt);
+                if (mfTimedOut) {
+                    break;
+                }
             }
             if (chosen && ctx) break;
         }
+        writeActiveProbeCodec(probeSlot, "");
         if (!chosen || !ctx) return false;
         m_videoCtx = ctx;
 
@@ -645,6 +778,15 @@ bool RecordEncodeWorkerClient::start(
         return false;
     }
 
+    const std::wstring probeShmName = worker::makeLocalObjectName(L"RecProbe");
+    worker::ScopedHandle probeShm(CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(RecProbeStatusSlot), probeShmName.c_str()));
+    worker::ScopedMapView probeView(probeShm
+        ? MapViewOfFile(probeShm.get(), FILE_MAP_ALL_ACCESS, 0, 0, sizeof(RecProbeStatusSlot))
+        : nullptr);
+    auto* probeSlot = probeView ? reinterpret_cast<RecProbeStatusSlot*>(probeView.bytes()) : nullptr;
+    if (probeSlot) std::memset(probeSlot, 0, sizeof(RecProbeStatusSlot));
+
     RecCmdHeader cmd{};
     cmd.command = static_cast<uint32_t>(RecCommand::Init);
     RecInitWire initWire{};
@@ -657,13 +799,17 @@ bool RecordEncodeWorkerClient::start(
     initWire.audioSampleRate = cfg.audioSampleRate;
     initWire.audioChannels = cfg.audioChannels;
     initWire.frameSlotBytes = static_cast<uint64_t>(slotBytes);
+    initWire.encoderMode = static_cast<int32_t>(cfg.encoderMode);
 
     const std::string shmNameUtf8 = tools3000::core::WinUtils::wstringToUtf8(shmName);
+    const std::string probeShmNameUtf8 = tools3000::core::WinUtils::wstringToUtf8(probeShmName);
     if (!worker::writePod(pipeServer.get(), cmd, /*overlapped=*/true) ||
         !worker::writePod(pipeServer.get(), initWire, /*overlapped=*/true) ||
         !worker::writeString(pipeServer.get(), shmNameUtf8, /*overlapped=*/true) ||
         !worker::writeString(pipeServer.get(), cfg.workingOutputPathUtf8, /*overlapped=*/true) ||
-        !worker::writeString(pipeServer.get(), cfg.traceId, /*overlapped=*/true)) {
+        !worker::writeString(pipeServer.get(), cfg.traceId, /*overlapped=*/true) ||
+        !worker::writeString(pipeServer.get(), probeShmNameUtf8, /*overlapped=*/true) ||
+        !worker::writeString(pipeServer.get(), cfg.blockedCodecsCsv, /*overlapped=*/true)) {
         outResult.error = "init_write_failed(err=" + std::to_string(GetLastError()) + ")";
         TerminateProcess(childProc.get(), 1);
         return false;
@@ -672,15 +818,26 @@ bool RecordEncodeWorkerClient::start(
     RecInitReplyWire reply{};
     std::string encName;
     std::string audioEncName;
-    if (!worker::readPod(pipeServer.get(), reply, /*overlapped=*/true, kRecInitTimeoutMs) ||
-        !worker::readString(pipeServer.get(), encName, /*overlapped=*/true, kRecInitTimeoutMs) ||
-        !worker::readString(pipeServer.get(), audioEncName, /*overlapped=*/true, kRecInitTimeoutMs) ||
-        reply.ok == 0) {
+    const auto initDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kRecInitTimeoutMs);
+    const bool readOk =
+        worker::readPod(pipeServer.get(), reply, /*overlapped=*/true, remainingDeadlineMs(initDeadline)) &&
+        worker::readString(pipeServer.get(), encName, /*overlapped=*/true, remainingDeadlineMs(initDeadline)) &&
+        worker::readString(pipeServer.get(), audioEncName, /*overlapped=*/true, remainingDeadlineMs(initDeadline));
+    if (!readOk || reply.ok == 0) {
+        const DWORD readErr = GetLastError();
         DWORD childExit = STILL_ACTIVE;
         GetExitCodeProcess(childProc.get(), &childExit);
-        outResult.error = (reply.ok == 0)
-            ? ("worker_init_rejected(childExit=" + std::to_string(childExit) + ")")
-            : ("init_read_timeout_or_eof(childExit=" + std::to_string(childExit) + ")");
+        if (!readOk) {
+            outResult.timedOutOrCrashed = true;
+            outResult.hungCodecName = readActiveProbeCodec(probeSlot);
+            const bool timedOut =
+                (readErr == ERROR_TIMEOUT || readErr == WAIT_TIMEOUT || childExit == STILL_ACTIVE);
+            outResult.error = (timedOut ? "init_timeout(childExit=" : "init_eof(childExit=")
+                + std::to_string(childExit) + ",err=" + std::to_string(readErr)
+                + (outResult.hungCodecName.empty() ? "" : ",codec=" + outResult.hungCodecName) + ")";
+        } else {
+            outResult.error = "worker_init_rejected(childExit=" + std::to_string(childExit) + ")";
+        }
         TerminateProcess(childProc.get(), 1);
         return false;
     }
@@ -860,6 +1017,9 @@ void RecordEncodeWorkerClient::abortAndClose() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 int runRecordEncodeWorkerProcess(int argc, const wchar_t* const* argv) {
+    // 子进程入口初始化多线程 COM 与 Media Foundation，防止 Win11 MFT 在未初始化线程挂起
+    ScopedWorkerComAndMf comMfGuard;
+
     const std::wstring pipeName = worker::findCliOptionValue(argc, argv, worker::Constants::kFlagPipeName);
     const std::wstring parentPidStr = worker::findCliOptionValue(argc, argv, worker::Constants::kFlagParentPid);
     const DWORD parentPid = parentPidStr.empty() ? 0u : static_cast<DWORD>(std::wcstoul(parentPidStr.c_str(), nullptr, 10));
@@ -894,10 +1054,14 @@ int runRecordEncodeWorkerProcess(int argc, const wchar_t* const* argv) {
             std::string shmNameUtf8;
             std::string outPathUtf8;
             std::string traceId;
+            std::string probeShmNameUtf8;
+            std::string blockedCodecsCsv;
             if (!worker::readPod(pipe.get(), initWire, /*overlapped=*/false) ||
                 !worker::readString(pipe.get(), shmNameUtf8, /*overlapped=*/false) ||
                 !worker::readString(pipe.get(), outPathUtf8, /*overlapped=*/false) ||
-                !worker::readString(pipe.get(), traceId, /*overlapped=*/false)) {
+                !worker::readString(pipe.get(), traceId, /*overlapped=*/false) ||
+                !worker::readString(pipe.get(), probeShmNameUtf8, /*overlapped=*/false) ||
+                !worker::readString(pipe.get(), blockedCodecsCsv, /*overlapped=*/false)) {
                 break;
             }
             if (!traceId.empty()) {
@@ -909,12 +1073,18 @@ int runRecordEncodeWorkerProcess(int argc, const wchar_t* const* argv) {
             if (shm && slotBytes > 0) {
                 shmView.reset(MapViewOfFile(shm.get(), FILE_MAP_READ, 0, 0, static_cast<SIZE_T>(slotBytes)));
             }
+            const std::wstring probeNameW = tools3000::core::WinUtils::utf8ToWstring(probeShmNameUtf8);
+            worker::ScopedHandle probeShm(probeNameW.empty() ? nullptr : OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, probeNameW.c_str()));
+            worker::ScopedMapView probeView(probeShm
+                ? MapViewOfFile(probeShm.get(), FILE_MAP_ALL_ACCESS, 0, 0, sizeof(RecProbeStatusSlot))
+                : nullptr);
+            auto* probeSlot = probeView ? reinterpret_cast<RecProbeStatusSlot*>(probeView.bytes()) : nullptr;
 
             RecInitReplyWire reply{};
             std::string encName;
             std::string audioEncName;
             if (shmView) {
-                session.init(initWire, outPathUtf8, reply, encName, audioEncName);
+                session.init(initWire, outPathUtf8, blockedCodecsCsv, probeSlot, reply, encName, audioEncName);
             }
             if (!worker::writePod(pipe.get(), reply, /*overlapped=*/false) ||
                 !worker::writeString(pipe.get(), encName, /*overlapped=*/false) ||

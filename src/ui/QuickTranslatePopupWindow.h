@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -54,8 +55,16 @@ public:
         SwapLang = 6,
         TargetLang = 7,
         ProviderBadge = 8,
-        ClearSource = 9,
+        ClearSource = 12,
+        Speak = 9,
+        ToggleVocab = 10,
+        OpenFullWindow = 11,
     };
+
+    using OpenTranslatorWindowCallback = std::function<void(
+        const std::string& sourceTextUtf8,
+        const std::string& sourceLang,
+        const std::string& targetLang)>;
 
     struct LanguagePair {
         std::string sourceLang;  // "auto" 或规范语种代码
@@ -80,8 +89,17 @@ public:
         const std::string& sourceLangOverride = {},
         bool preserveManualEdit = false);
 
+    /// 以离线 OpenCC 简繁模式展示指定文本（用于只读区域降级浮窗，不覆写用户持久化模式）
+    void convertChineseTextAsync(
+        const std::string& textUtf8,
+        POINT anchorPt,
+        HWND sourceHwnd = nullptr);
+
     /// 显式切换深浅主题/强调色时同步刷新可见浮窗
     void reloadTheme();
+
+    /// 注册「展开至独立多引擎翻译窗」回调（DIP 解耦，把当前原文带入 GPUI 独立翻译窗口）
+    void setOpenTranslatorWindowCallback(OpenTranslatorWindowCallback cb);
 
     /// 立即隐藏浮窗并释放 D2D 设备资源
     void hide();
@@ -125,6 +143,11 @@ public:
     /// 兼容旧契约：按序轮换快捷目标语种（"" 自动 -> "zh-CN" -> "en" -> "ja" -> ""）
     static std::string nextQuickTargetLanguage(std::string_view currentOverride) noexcept;
 
+    /// 判断命中标识是否为可交互点击按钮（排除空白与仅悬浮提示的引擎署名区）
+    static constexpr bool isActionableButton(HitButton btn) noexcept {
+        return btn != HitButton::None && btn != HitButton::ProviderBadge;
+    }
+
 private:
     QuickTranslatePopupWindow() = default;
     ~QuickTranslatePopupWindow();
@@ -160,6 +183,14 @@ private:
         const std::string& errorMessage,
         const std::string& providerLabel);
     void presentEmptyOnUiThread(uint64_t requestId, POINT anchorPt);
+    void presentDictPreviewOnUiThread(
+        uint64_t requestId,
+        const std::string& phoneticLine,
+        const std::string& summaryLine);
+    void startAsyncWordLookup(
+        uint64_t requestId,
+        const std::string& cleanedWord,
+        std::shared_ptr<std::atomic<bool>> cancelFlag);
 
     void cancelActiveWorkerLocked();
     void ensureWindowCreated();
@@ -189,8 +220,22 @@ private:
     std::wstring m_providerTipText;
     float measureBadgeTextWidth(const std::wstring& text) const;
     HitButton hitTestButton(POINT clientPt) const noexcept;
+    D2D1_RECT_F buttonRectFor(HitButton btn) const noexcept;
+    bool isButtonHitWithSlop(HitButton btn, POINT clientPt, float slopDip = 4.0f) const noexcept;
+    void executeButtonAction(HitButton btn);
     void copyTranslationToClipboard();
+    void replaceSourceSelection();
+    void dispatchZhConvertResultOnUiThread(
+        uint64_t reqId,
+        const std::string& cleanedUtf8,
+        bool fromClipboard,
+        const std::string& targetPref,
+        POINT anchorPt,
+        HWND sourceHwnd, bool preserveManualEdit = false);
     void triggerRetry();
+    void triggerSpeak();
+    void toggleSaveToVocab();
+    void openInFullTranslatorWindow();
     void loadQuickLanguagePrefs(std::string& outSource, std::string& outTarget) const;
     void saveQuickLanguagePrefs(std::string_view sourcePref, std::string_view targetPref) const;
     void showSourceLanguageMenu();
@@ -201,6 +246,7 @@ private:
     HINSTANCE m_hInstance = nullptr;
     std::atomic<HWND> m_hwnd{nullptr};
     HWND m_helperOwnerHwnd = nullptr;
+    HWND m_sourceHwnd = nullptr;
     std::atomic<PopupState> m_state{PopupState::Hidden};
     std::atomic<uint64_t> m_requestSeq{0};
     std::atomic<bool> m_shuttingDown{false};
@@ -218,6 +264,8 @@ private:
     std::string m_errorTextUtf8;
     std::string m_providerLabelUtf8;
     std::string m_providerDetailUtf8;
+    std::string m_dictPhoneticUtf8;
+    std::string m_dictSummaryUtf8;
     std::string m_sourceLangPref = "auto";
     std::string m_targetLangPref = "auto";
     std::string m_detectedSourceLang;
@@ -232,6 +280,7 @@ private:
     ULONGLONG m_debounceDue = 0;
     bool m_editImeComposing = false;
     bool m_swallowReturnChar = false;
+    bool m_isSavedInVocab = false;
     int m_loadingFrame = 0;
     POINT m_anchorPt{0, 0};
     float m_dpiScale = 1.0f;
@@ -240,6 +289,7 @@ private:
     float m_scrollY = 0.0f;
     float m_maxScrollY = 0.0f;
     HitButton m_hoveredButton = HitButton::None;
+    HitButton m_pressedButton = HitButton::None;
     bool m_trackingMouseLeave = false;
     bool m_draggingWindowMove = false;
 
@@ -267,6 +317,14 @@ private:
     COLORREF m_editTextColor = 0;
     COLORREF m_editMutedColor = 0;
     bool m_editBgColorValid = false;
+    D2D1_RECT_F m_speakBtnRect{};
+    D2D1_RECT_F m_vocabBtnRect{};
+    D2D1_RECT_F m_expandBtnRect{};
+    D2D1_RECT_F m_dictPreviewRect{};
+
+    // 独立翻译窗口 DIP 回调
+    std::mutex m_callbackMutex;
+    OpenTranslatorWindowCallback m_openTranslatorCb;
 
     // Direct2D / DirectWrite 资源
     Microsoft::WRL::ComPtr<ID2D1Factory> m_d2dFactory;
@@ -277,6 +335,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_bodyFormat;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_btnFormat;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> m_bodyLayout;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> m_dictLayout;
 };
 
 }  // namespace tools3000::ui

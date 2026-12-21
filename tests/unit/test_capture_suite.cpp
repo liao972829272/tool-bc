@@ -43,9 +43,13 @@ extern "C" {
 #include "capture/MarkupBaseHelper.h"
 #include "capture/CornerRadiusHelper.h"
 #include "capture/HudAvoidanceEngine.h"
+#include "capture/CaptureOverlayFocusPolicy.h"
+#include "capture/PinFoldThumbnailPolicy.h"
+#include "capture/PinFileNamingPolicy.h"
 #include "capture/PinSpawnCalculator.h"
 #include "capture/PinPasteCoordinator.h"
 #include "capture/PinInputController.h"
+#include "capture/PinAlphaUtils.h"
 #include "capture/PinZoomStage.h"
 #include "capture/CaptureHistory.h"
 #include "capture/StudioExportWorker.h"
@@ -74,6 +78,7 @@ extern "C" {
 #include "core/plugin/PluginManifest.h"
 #include "core/plugin/PluginManager.h"
 #include "core/utils/DpiUtils.h"
+#include "core/utils/DWriteLayoutUtils.h"
 #include "core/utils/ThemeUtils.h"
 #include "core/utils/WinUtils.h"
 #include "core/utils/SystemResourceProfile.h"
@@ -120,4 +125,8 @@ static void check_toolbar_inside_surface(const tools3000::capture::CaptureState&
     }
 }
 
+#include "capture/CaptureDisplayPalette.h"
+#include "test_capture_bindings.inc"
+#include "test_capture_collage.inc"
+#include "test_scroll_pan.inc"
 #include "test_capture.inc"

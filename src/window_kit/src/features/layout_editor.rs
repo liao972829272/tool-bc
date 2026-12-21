@@ -13,7 +13,9 @@
 //   4. Grid + Canvas 双范式全功能 + 60 步 Ctrl+Z 撤销栈 + 可拖动悬浮玻璃控制舱。
 // ─────────────────────────────────────────────────────────────────────────────
 
-use crate::core::config::{parse_hex_color, WindowKitConfig, ZoneLayout, ZoneLayoutType};
+use crate::core::config::{
+    cycle_non_empty_layout, parse_hex_color, WindowKitConfig, ZoneLayout, ZoneLayoutType,
+};
 use crate::core::constants::{
     FILE_LAYOUT_EDITOR_RESULT, HOST_EDITOR_RESULT_MSG_NAME, HOST_MESSAGE_WINDOW_CLASS,
     LAYOUT_EDITOR_WINDOW_CLASS, WM_WK_INTERNAL_EDITOR_EVENT,
@@ -66,8 +68,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_VREDRAW, HCURSOR, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_HIDE, SW_SHOW, ULW_ALPHA, WM_CAPTURECHANGED,
     WM_CLOSE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -97,6 +99,7 @@ const ED_EVT_KEYDOWN: usize = 6;
 const ED_EVT_KEYUP: usize = 7;
 const ED_EVT_CAPTURE_LOST: usize = 8;
 const ED_EVT_CLOSE: usize = 9;
+const ED_EVT_MOUSEWHEEL: usize = 10;
 
 const MAX_UNDO_STEPS: usize = 60;
 const MAX_GRID_DIM: usize = 8;
@@ -107,6 +110,17 @@ const SNAP_THRESHOLD_DIP: f32 = 10.0;
 const GRID_SLICER_SNAP_THRESHOLD_DIP: f32 = 5.0;
 /// Win32 WM_KEYDOWN/WM_SYSKEYDOWN lParam bit 30：1 表示按下前该键已处于按下态（键盘长按 30Hz 自动重复）
 const WM_KEYDOWN_PREV_DOWN_MASK: isize = 0x4000_0000;
+
+/// 纯函数：判断 1:1 全屏布局编辑器当前是否允许通过鼠标滚轮快速切换上下布局
+/// 避免在拖拽分割线/框选、光标位于悬浮控制舱（含间距滑块/按钮区）或已有未保存编辑时误切覆盖。
+#[inline]
+pub(crate) fn can_editor_wheel_switch_layout(
+    is_dragging: bool,
+    dirty: bool,
+    cursor_in_dock: bool,
+) -> bool {
+    !is_dragging && !dirty && !cursor_in_dock
+}
 
 /// 纯函数：识别并丢弃纯修饰键（Shift / Alt / Ctrl）的键盘长按自动重复洪水，
 /// 彻底根治按住 Shift 拖动水平切割线时每秒 30 次全屏重复重绘与消息队列饥饿卡顿！
@@ -1622,6 +1636,7 @@ struct EditorSession {
     return_to_hub: bool,
     dirty: bool,
     lang: WindowKitLanguage,
+    ui_scale_pref: String,
     dark_theme: bool,
     accent_rgb: [f32; 3],
     restore_settings_hwnd: Option<isize>,
@@ -1801,7 +1816,7 @@ impl LayoutEditorManager {
         let real_windows = enumerate_visible_windows_on_monitor(&mon, exclude_hwnd, &[]);
 
         // 5. 创建复用表面与全屏分层交互窗口
-        let scale = (mon.dpi as f32 / 96.0).max(1.0);
+        let scale = cfg.effective_ui_scale(&mon);
         let dark_theme = cfg.is_dark_theme();
         let accent_rgb = parse_hex_color(&cfg.accent_color, [0.23, 0.51, 0.96]);
         let surface = match EditorSurface::new(g, w, h, scale, dark_theme, accent_rgb, lang) {
@@ -1840,6 +1855,7 @@ impl LayoutEditorManager {
             return_to_hub: req.return_to_hub,
             dirty: req.is_new_custom,
             lang,
+            ui_scale_pref: cfg.ui_scale.clone(),
             dark_theme,
             accent_rgb,
             restore_settings_hwnd: req.restore_settings_hwnd,
@@ -1908,7 +1924,10 @@ impl LayoutEditorManager {
             return;
         }
         if next_mon.work_rect != sess.monitor.work_rect || next_mon.dpi != sess.monitor.dpi {
-            let next_scale = (next_mon.dpi as f32 / 96.0).max(1.0);
+            let next_scale = crate::core::ui_scale::effective_ui_scale_for_monitor(
+                &sess.ui_scale_pref,
+                &next_mon,
+            );
             if let Ok(new_surface) =
                 EditorSurface::new(g, w, h, next_scale, sess.dark_theme, sess.accent_rgb, sess.lang)
             {
@@ -2032,6 +2051,52 @@ impl LayoutEditorManager {
             ED_EVT_CLOSE => {
                 finish_action = Some(false);
             }
+            ED_EVT_MOUSEWHEEL => {
+                let wheel_delta = payload as i16;
+                let (lx, ly) = sess.cursor_local;
+                let in_dock = sess.dock_rect.contains_point(lx, ly);
+                if can_editor_wheel_switch_layout(sess.drag.is_some(), sess.dirty, in_dock) {
+                    if let Some(step) =
+                        crate::features::snap_zones::snap_wheel_step_from_delta(wheel_delta)
+                    {
+                        if let Some((next_idx, total, next_lay)) = cycle_non_empty_layout(
+                            &cfg.snap_zones.layouts,
+                            &sess.source_layout_id,
+                            step,
+                        ) {
+                            let chosen = next_lay.clone();
+                            let gap = chosen.effective_gap(cfg.snap_zones.zone_gap);
+                            let next_state = snapshot_from_layout(&chosen, gap);
+                            let next_display = sess.lang.layout_display_name(&chosen);
+                            sess.source_layout_id = chosen.id.clone();
+                            sess.source_layout_name = chosen.name.clone();
+                            sess.source_display_name = next_display.clone();
+                            sess.source_built_in = chosen.built_in;
+                            sess.source_show_spacing = chosen.show_spacing;
+                            sess.source_highlight_distance = chosen.highlight_distance;
+                            sess.source_hotkey_digit = chosen.hotkey_digit;
+                            sess.selected_zone = if next_state.mode == ZoneLayoutType::Canvas
+                                && !next_state.canvas_zones.is_empty()
+                            {
+                                Some(0)
+                            } else {
+                                None
+                            };
+                            sess.state = next_state;
+                            sess.undo_stack.clear();
+                            sess.hovered_zone = None;
+                            sess.hovered_divider = None;
+                            sess.active_guides.clear();
+                            sess.rebuild_dock_geometry(false);
+                            sess.status_toast = Some((
+                                format!("{} ({}/{})", next_display, next_idx + 1, total),
+                                Instant::now(),
+                            ));
+                            need_render = true;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -2089,6 +2154,12 @@ impl LayoutEditorManager {
             final_layout.show_spacing = sess.source_show_spacing || sess.state.zone_gap > 0;
             final_layout.highlight_distance = sess.source_highlight_distance;
             final_layout.hotkey_digit = sess.source_hotkey_digit;
+            // 保留用户对「参与滚轮切换」复选框的设置（含从内置模板另存为自定义时继承源布局）
+            final_layout.wheel_switch_enabled = cfg
+                .find_layout(&final_layout.id)
+                .or_else(|| cfg.find_layout(&sess.source_layout_id))
+                .map(|l| l.wheel_switch_enabled)
+                .unwrap_or(true);
 
             // 即刻同步进运行期内存配置，回 Hub 时 0 延迟立即可见并预览！
             if let Some(existing) = cfg
@@ -2108,6 +2179,7 @@ impl LayoutEditorManager {
             };
             cfg.snap_zones
                 .bind_monitor_layout(&sess.monitor.id, bind_desktop, &final_layout.id);
+            cfg.snap_zones.active_layout_id = final_layout.id.clone();
 
             let mut root = JsonValue::object();
             root.insert("saved", JsonValue::Bool(true));
@@ -2223,7 +2295,7 @@ enum ClickOutcome {
 
 impl EditorSession {
     fn scale(&self) -> f32 {
-        (self.monitor.dpi as f32 / 96.0).max(1.0)
+        crate::core::ui_scale::effective_ui_scale_for_monitor(&self.ui_scale_pref, &self.monitor)
     }
 
     fn work_w(&self) -> i32 {
@@ -4421,6 +4493,16 @@ unsafe extern "system" fn layout_editor_wnd_proc(
                 );
                 return LRESULT(0);
             }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as isize;
+                let _ = PostMessageW(
+                    ctrl_hwnd,
+                    WM_WK_INTERNAL_EDITOR_EVENT,
+                    WPARAM(ED_EVT_MOUSEWHEEL),
+                    LPARAM(delta),
+                );
+                return LRESULT(0);
+            }
             _ => {}
         }
     }
@@ -4770,5 +4852,13 @@ mod tests {
         assert!(!should_ignore_modifier_auto_repeat(VK_DOWN.0, repeat_down));
         assert!(!should_ignore_modifier_auto_repeat(VK_LEFT.0, repeat_down));
         assert!(!should_ignore_modifier_auto_repeat(VK_RIGHT.0, repeat_down));
+    }
+
+    #[test]
+    fn editor_wheel_layout_switch_guards_dragging_dirty_and_dock_area() {
+        assert!(can_editor_wheel_switch_layout(false, false, false));
+        assert!(!can_editor_wheel_switch_layout(true, false, false));
+        assert!(!can_editor_wheel_switch_layout(false, true, false));
+        assert!(!can_editor_wheel_switch_layout(false, false, true));
     }
 }

@@ -1,0 +1,737 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// settings_modals/mod.rs — 6 大全局内嵌原生模态窗总控与共享辅助
+//
+// 职责切分：
+//   - whats_new.rs        : 双语结构化更新日志弹窗与行内 Markdown AST 渲染
+//   - feedback_helpers.rs : 反馈弹窗协议常量、步骤条与多图附件编解码缓存
+//   - feedback.rs         : 4 态反馈弹窗、多图画廊、脱敏核验与双轨提交
+//   - onboarding.rs       : 5 步全景向导弹窗
+//   - window_picker.rs    : 原生屏幕准星抓窗、运行中窗口与预设软件拾取器
+//   - hotkey_exclusion.rs : 单条全局热键按应用自动避让管理器
+// ─────────────────────────────────────────────────────────────────────────────
+
+pub(in self) use std::collections::hash_map::DefaultHasher;
+pub(in self) use std::collections::HashMap;
+pub(in self) use std::hash::{Hash, Hasher};
+pub(in self) use std::path::Path;
+pub(in self) use std::sync::atomic::Ordering;
+pub(in self) use std::sync::{Arc, Mutex, OnceLock};
+
+pub(in self) use gpui_kit::component::button::ButtonVariants;
+pub(in self) use gpui_kit::component::input::{Input, Textarea};
+pub(in self) use gpui_kit::component::scroll::ScrollableElement;
+pub(in self) use gpui_kit::component::switch::Switch;
+pub(in self) use gpui_kit::component::tooltip::Tooltip;
+pub(in self) use gpui_kit::component::{h_flex, v_flex, Disableable};
+pub(in self) use gpui_kit::prelude::FluentBuilder;
+pub(in self) use gpui_kit::{
+    canvas, div, hsla, img, point, px, rgb, AnyElement, Bounds, BoxShadow, ClipboardItem, Context,
+    Div, ExternalPaths, FontWeight, HighlightStyle, Hsla, Image, ImageFormat, ImageSource,
+    InteractiveElement, IntoElement, KeyDownEvent, ObjectFit, ParentElement, PathBuilder, Pixels,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, StyledText, Window,
+};
+pub(in self) use serde_json::{json, Value};
+pub(in self) use tools3000_ipc_client::{call_rpc, call_rpc_fire_and_forget};
+pub(in self) use tools3000_settings_model::{
+    app_preset_category_en, app_preset_label_en, parse_inline_markdown,
+    resolve_hotkey_display_name_i18n, strip_markdown_inline, structured_changelog,
+    write_dotted_value, InlineSpan, ReleaseSection, SettingsViewMode, StructuredRelease,
+    COMMON_APP_PRESETS,
+};
+
+pub(in self) use super::settings_topbar::{
+    localized_accent_label, localized_material_desc, localized_material_label,
+};
+pub(in self) use super::{
+    flat_trash_button, fmt_bilingual, format_bytes_human, icon_button, selectable_chip,
+    std_button, ActiveModal, LazyInputSlot, SettingsAppView,
+};
+pub(in self) use crate::assets_icons::lucide_svg;
+pub(in self) use crate::host_router::is_ipc_connected;
+pub(in self) use crate::i18n::{
+    self, h_dir, icon_arrow_back, icon_chevron_forward, is_rtl, ltr_isolate, RtlStyledExt,
+};
+pub(in self) use crate::ipc_errors::friendly_backend_error;
+pub(in self) use crate::theme_bridge::{
+    detect_system_dark_mode, find_accent_spec, hex_alpha, normalize_accent_id,
+    resolved_mono_font_family, set_current_surface_material, GpuiPalette, ACCENT_PRESETS,
+    MATERIAL_PRESETS,
+};
+pub(in self) use crate::ui_primitives::{
+    app_icon_badge, cache_process_icon_uri, card_shadows, decode_or_get_cached_app_icon,
+    elevated_card, floating_shadows, get_cached_process_icon, physical_keycap,
+    physical_syntax_keycap, pill_shadows, removable_entity_chip_with_icon, segmented_item,
+    segmented_track, status_pill, t3k_btn_icon, BTN_H_COMPACT, BTN_H_STANDARD, R_CARD, R_CHIP,
+    R_CONTROL, R_OVERLAY,
+};
+
+mod feedback;
+mod feedback_helpers;
+mod feedback_history;
+mod hotkey_exclusion;
+mod onboarding;
+mod whats_new;
+mod window_picker;
+
+pub(in self) use feedback_helpers::*;
+pub(in crate::views::settings_view) use feedback_history::{
+    FB_HISTORY_AUTO_REFRESHED_KEY, FB_HISTORY_DOMAIN_KEY, FB_HISTORY_REFRESHING_KEY,
+};
+
+const GITHUB_RELEASES_URL: &str = "https://github.com/yuan278501381/Tools3000/releases";
+const GITHUB_ISSUES_URL: &str = "https://github.com/yuan278501381/Tools3000/issues";
+
+/// 解析分号/逗号（中英文）分隔的多个进程名并去重规范化
+fn split_process_entries(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split([',', ';', '，', '；', '\n']) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !out.iter().any(|e: &String| e.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// 按进程名智能匹配内置官方 Lucide SVG 名称（全部 100% 存在于 assets_icons.rs）
+fn app_icon_for_process(proc_name: &str) -> &'static str {
+    let p = proc_name.to_ascii_lowercase();
+    if p.contains("chrome") || p.contains("edge") || p.contains("firefox") || p.contains("brave") || p.contains("360") {
+        "globe"
+    } else if p.contains("code") || p.contains("cursor") || p.contains("idea") || p.contains("clion") || p.contains("pycharm") || p.contains("webstorm") || p.contains("rustrover") || p.contains("devenv") {
+        "code"
+    } else if p.contains("terminal") || p.contains("cmd") || p.contains("powershell") || p.contains("pwsh") {
+        "terminal"
+    } else if p.contains("photoshop") || p.contains("figma") || p.contains("blender") || p.contains("acad") || p.contains("sldworks") {
+        "palette"
+    } else if p.contains("word") || p.contains("excel") || p.contains("powerpnt") || p.contains("wps") || p.contains("notepad") {
+        "file-text"
+    } else if p.contains("explorer") || p.contains("totalcmd") || p.contains("dopus") || p.contains("arke") {
+        "folder"
+    } else if p.contains("cs2") || p.contains("valorant") || p.contains("league") || p.contains("yuanshen") || p.contains("steam") || p.contains("b1-") {
+        "zap"
+    } else {
+        "app-window"
+    }
+}
+
+/// 二级弹窗尺寸档位语义（单一事实源 SSOT，对标 Figma / Linear / Raycast 全屏幕矩阵规范）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::views::settings_view) enum ModalSizeTier {
+    Compact,
+    Standard,
+    Rich,
+    Onboarding,
+    GestureEditor,
+}
+
+/// 根据视口尺寸与全幅展开态计算弹窗宽高：
+/// 1280px 笔记本自动钳制防溢出；2K / 4K / 带鱼屏默认舒展不再缩成小豆腐块；展开态铺满 94%×92%。
+pub(in crate::views::settings_view) fn resolve_modal_bounds(
+    tier: ModalSizeTier,
+    vp_w: f32,
+    vp_h: f32,
+    expanded: bool,
+) -> (f32, f32) {
+    let safe_w = (vp_w - 32.0).max(360.0);
+    let safe_h = (vp_h - 32.0).max(320.0);
+    if expanded && !matches!(tier, ModalSizeTier::Compact | ModalSizeTier::Onboarding) {
+        return (
+            ((vp_w - 32.0).min(vp_w * 0.94)).clamp(480.0, safe_w),
+            ((vp_h - 32.0).min(vp_h * 0.92)).clamp(360.0, safe_h),
+        );
+    }
+    let (target_w, target_h) = match tier {
+        ModalSizeTier::Compact => ((vp_w * 0.38).clamp(420.0, 520.0), 420.0),
+        ModalSizeTier::Standard => (
+            (vp_w * 0.62).clamp(620.0, 920.0),
+            (vp_h * 0.78).clamp(500.0, 840.0),
+        ),
+        ModalSizeTier::Rich => (
+            (vp_w * 0.78).clamp(760.0, 1180.0),
+            (vp_h * 0.84).clamp(540.0, 900.0),
+        ),
+        ModalSizeTier::Onboarding => (
+            (vp_w * 0.68).clamp(740.0, 960.0),
+            (vp_h * 0.78).clamp(540.0, 720.0),
+        ),
+        ModalSizeTier::GestureEditor => (
+            (vp_w * 0.76).clamp(760.0, 1140.0),
+            (vp_h * 0.86).clamp(560.0, 920.0),
+        ),
+    };
+    (target_w.min(safe_w), target_h.min(safe_h))
+}
+
+/// 为可展开二级弹窗顶栏绑定「双击放大 / 还原」交互（仅响应左键双击，不影响单击或拖拽）
+pub(in crate::views::settings_view) fn attach_modal_header_double_click<E>(
+    el: E,
+    flag_key: &'static str,
+    cx: &mut Context<SettingsAppView>,
+) -> E
+where
+    E: InteractiveElement,
+{
+    el.on_mouse_down(
+        gpui_kit::MouseButton::Left,
+        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+            if ev.click_count >= 2 {
+                let cur = *this.ui_flags.get(flag_key).unwrap_or(&false);
+                this.ui_flags.insert(flag_key.into(), !cur);
+                cx.notify();
+            }
+        }),
+    )
+}
+
+/// 拦截顶栏按钮区左键按下冒泡，防止连点展开/关闭/语言切换按钮误触发双击放大或还原
+pub(in crate::views::settings_view) fn stop_modal_header_double_click<E>(el: E) -> E
+where
+    E: InteractiveElement,
+{
+    el.on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+        cx.stop_propagation();
+    })
+}
+
+impl SettingsAppView {
+    pub(in crate::views::settings_view) fn render_modal_expand_button(
+        &self,
+        id: &'static str,
+        flag_key: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let expanded = *self.ui_flags.get(flag_key).unwrap_or(&false);
+        let tip = if expanded {
+            i18n::t_or("", "还原大小", "Restore Size")
+        } else {
+            i18n::t_or("", "展开全幅", "Expand View")
+        };
+        icon_button(
+            id,
+            if expanded { "minimize-2" } else { "maximize-2" },
+            tip,
+            BTN_H_COMPACT,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let cur = *this.ui_flags.get(flag_key).unwrap_or(&false);
+            this.ui_flags.insert(flag_key.into(), !cur);
+            cx.notify();
+        }))
+    }
+
+    pub(super) fn render_active_modal(
+        &mut self,
+        pal: GpuiPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let modal = self.active_modal.clone()?;
+        let is_whats_new = matches!(modal, ActiveModal::WhatsNew);
+        let is_feedback = matches!(modal, ActiveModal::Feedback);
+        let is_onboarding = matches!(modal, ActiveModal::Onboarding { .. });
+        let is_hk_excl = matches!(modal, ActiveModal::HotkeyExclusion { .. });
+        let is_wp = matches!(modal, ActiveModal::WindowPicker { .. });
+        let modal_expanded = *self.ui_flags.get("modal_expanded").unwrap_or(&false);
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width);
+        let vp_h = f32::from(vp.height);
+        let return_hk_excl_on_dismiss: Option<String> = match &modal {
+            ActiveModal::WindowPicker { target_tag, .. } => {
+                target_tag.strip_prefix("hotkey_excl:").map(String::from)
+            }
+            _ => None,
+        };
+
+        let (tier, body) = match modal {
+            ActiveModal::Onboarding { step } => (
+                ModalSizeTier::Onboarding,
+                self.render_onboarding_modal(step, pal, window, cx)
+                    .into_any_element(),
+            ),
+            ActiveModal::Feedback => (
+                ModalSizeTier::Rich,
+                self.render_feedback_modal(pal, window, cx)
+                    .into_any_element(),
+            ),
+            ActiveModal::WhatsNew => (
+                ModalSizeTier::Rich,
+                self.render_whats_new_modal(pal, window, cx)
+                    .into_any_element(),
+            ),
+            ActiveModal::Confirm {
+                title,
+                message,
+                confirm_label,
+                danger,
+                rpc_method,
+                payload,
+                success_msg,
+                refresh_page,
+            } => (
+                ModalSizeTier::Compact,
+                v_flex()
+                    .p(px(20.0))
+                    .gap(px(14.0))
+                    .child(
+                        h_dir()
+                            .gap(px(9.0))
+                            .items_center()
+                            .child(
+                                lucide_svg(if danger { "circle-alert" } else { "info" }, 18.0)
+                                    .flex_shrink_0()
+                                    .text_color(if danger { pal.danger } else { pal.accent_text }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_start_dir()
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_TITLE))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_start_dir()
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
+                            .line_height(crate::typography::spx(20.0))
+                            .text_color(pal.text_secondary)
+                            .child(message),
+                    )
+                    .child(
+                        h_dir()
+                            .pt(px(4.0))
+                            .justify_end()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                std_button(
+                                    "confirm-modal-cancel",
+                                    i18n::t_or("common.cancel", "取消", "Cancel"),
+                                    BTN_H_STANDARD,
+                                )
+                                    .outline()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                std_button("confirm-modal-ok", confirm_label, BTN_H_STANDARD)
+                                    .when(danger, |b| b.danger())
+                                    .when(!danger, |b| b.primary())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.active_modal = None;
+                                        if refresh_page.is_empty() {
+                                            this.invoke_host_action(
+                                                rpc_method.clone(),
+                                                payload.clone(),
+                                                success_msg.clone(),
+                                                cx,
+                                            );
+                                        } else {
+                                            this.invoke_host_action_and_refresh(
+                                                rpc_method.clone(),
+                                                payload.clone(),
+                                                success_msg.clone(),
+                                                refresh_page.clone(),
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            ),
+            ActiveModal::WindowPicker { target_tag, title } => (
+                ModalSizeTier::Standard,
+                self.render_window_picker_modal(target_tag, title, pal, window, cx)
+                    .into_any_element(),
+            ),
+            ActiveModal::HotkeyExclusion { hotkey_name } => (
+                ModalSizeTier::Standard,
+                self.render_hotkey_exclusion_modal(hotkey_name, pal, window, cx)
+                    .into_any_element(),
+            ),
+        };
+
+        let (max_w_px, effective_max_h) = resolve_modal_bounds(tier, vp_w, vp_h, modal_expanded);
+        let fixed_shell_h = is_whats_new || is_feedback || is_hk_excl || is_wp;
+
+        Some(
+            div()
+                .id("global-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(pal.modal_scrim)
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(20.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if is_whats_new && is_ipc_connected() {
+                        call_rpc_fire_and_forget("settings", "app.markChangelogSeen", json!({}));
+                    }
+                    if is_feedback {
+                        this.clear_feedback_heavy_cache();
+                    }
+                    if let Some(hk_name) = return_hk_excl_on_dismiss.clone() {
+                        this.cancel_native_screen_window_pick(cx);
+                        this.active_modal = Some(ActiveModal::HotkeyExclusion { hotkey_name: hk_name });
+                    } else {
+                        this.active_modal = None;
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("global-modal-card-stop")
+                        .w(px(max_w_px))
+                        .max_w_full()
+                        .when(fixed_shell_h, |el| el.h(px(effective_max_h)))
+                        .max_h(px(effective_max_h))
+                        .max_h_full()
+                        .rounded(px(if is_onboarding { 18.0 } else { R_OVERLAY }))
+                        .bg(pal.overlay_bg)
+                        .border_1()
+                        .border_color(pal.overlay_border)
+                        .shadow(floating_shadows(pal.dark))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .on_click(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(body),
+                )
+                .into_any_element(),
+        )
+    }
+
+}
+
+fn this_view_mode_str(vm: SettingsViewMode) -> &'static str {
+    vm.as_str()
+}
+
+/// 判定进程名是否属于 Tools3000 自身套件（与 C++ ScreenWindowPicker::isTools3000SuiteProcess 100% 同构）
+pub(super) fn is_tools3000_suite_process(proc_name: &str) -> bool {
+    let base = proc_name
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "tools3000.exe"
+            | "tools3000_gpuihost.exe"
+            | "tools3000_windowkit.exe"
+            | "tools3000_todo.exe"
+            | "tools3000_viewer.exe"
+            | "tools3000_service.exe"
+            | "tools3000_searchservice.exe"
+    )
+}
+
+/// 为抓取或扫描到的窗口生成人类可读的友好软件名称（优先预设中文名 -> 常见软件名 -> 标题尾段 -> 进程名）
+pub(super) fn friendly_app_label_for_window(proc_name: &str, window_title: &str) -> String {
+    let proc_trim = proc_name.trim();
+    let lower = proc_trim
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(proc_trim)
+        .to_ascii_lowercase();
+
+    // 1. 优先精确命中单进程预设名
+    for preset in COMMON_APP_PRESETS {
+        let entries: Vec<&str> = preset
+            .process
+            .split([';', ','])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if entries.len() == 1 && entries[0].eq_ignore_ascii_case(&lower) {
+            return i18n::t_or_str("", preset.label, app_preset_label_en(preset.label));
+        }
+    }
+
+    // 2. 常见主流软件映射
+    let known = match lower.as_str() {
+        "chrome.exe" => Some(("Google Chrome", "Google Chrome")),
+        "msedge.exe" => Some(("Microsoft Edge", "Microsoft Edge")),
+        "firefox.exe" => Some(("Firefox", "Firefox")),
+        "brave.exe" => Some(("Brave", "Brave")),
+        "arc.exe" => Some(("Arc 浏览器", "Arc Browser")),
+        "explorer.exe" => Some(("文件资源管理器", "File Explorer")),
+        "windowsterminal.exe" | "wt.exe" => Some(("Windows Terminal", "Windows Terminal")),
+        "notepad.exe" => Some(("记事本", "Notepad")),
+        "notepad++.exe" => Some(("Notepad++", "Notepad++")),
+        "vmware.exe" => Some(("VMware Workstation", "VMware Workstation")),
+        "wechat.exe" | "weixin.exe" => Some(("微信", "WeChat")),
+        "qq.exe" => Some(("QQ", "QQ")),
+        "dingtalk.exe" => Some(("钉钉", "DingTalk")),
+        "feishu.exe" | "lark.exe" => Some(("飞书", "Lark / Feishu")),
+        "tg.exe" | "telegram.exe" => Some(("Telegram", "Telegram")),
+        "discord.exe" => Some(("Discord", "Discord")),
+        "spotify.exe" => Some(("Spotify", "Spotify")),
+        "cloudmusic.exe" => Some(("网易云音乐", "NetEase Cloud Music")),
+        "qqmusic.exe" => Some(("QQ 音乐", "QQ Music")),
+        "obs64.exe" | "obs32.exe" => Some(("OBS Studio", "OBS Studio")),
+        "blender.exe" => Some(("Blender", "Blender")),
+        "photoshop.exe" => Some(("Photoshop", "Photoshop")),
+        "code.exe" => Some(("VS Code", "VS Code")),
+        "cursor.exe" => Some(("Cursor", "Cursor")),
+        "devenv.exe" => Some(("Visual Studio", "Visual Studio")),
+        "idea64.exe" => Some(("IntelliJ IDEA", "IntelliJ IDEA")),
+        "pycharm64.exe" => Some(("PyCharm", "PyCharm")),
+        "webstorm64.exe" => Some(("WebStorm", "WebStorm")),
+        "clion64.exe" => Some(("CLion", "CLion")),
+        "rustrover64.exe" => Some(("RustRover", "RustRover")),
+        "winword.exe" => Some(("Word", "Word")),
+        "excel.exe" => Some(("Excel", "Excel")),
+        "powerpnt.exe" => Some(("PowerPoint", "PowerPoint")),
+        "wps.exe" => Some(("WPS Office", "WPS Office")),
+        "antigravity.exe" => Some(("Antigravity", "Antigravity")),
+        _ => None,
+    };
+    if let Some((zh, en)) = known {
+        return if zh == en {
+            zh.to_string()
+        } else {
+            i18n::t_or_str("", zh, en)
+        };
+    }
+
+    // 3. 从窗口标题末尾（如 "README.md - Typora"）或简洁标题提取人类可读名称
+    let t = window_title.trim();
+    if !t.is_empty() {
+        for sep in [" - ", " — ", " – ", " | "] {
+            if let Some((_, tail)) = t.rsplit_once(sep) {
+                let tail = tail.trim();
+                let chars = tail.chars().count();
+                if (2..=24).contains(&chars) && !tail.contains('\\') && !tail.contains('/') {
+                    return tail.to_string();
+                }
+            }
+        }
+        let chars: Vec<char> = t.chars().collect();
+        if chars.len() <= 22 {
+            return t.to_string();
+        }
+        return format!("{}...", chars.into_iter().take(20).collect::<String>());
+    }
+
+    // 4. 兜底：去除 .exe 后缀并首字母大写
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let mut chs = stem.chars();
+    match chs.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chs.as_str()),
+        None => proc_trim.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feedback_base64_roundtrip_handles_all_padding_boundaries() {
+        for sample in [
+            b"".as_slice(),
+            b"A".as_slice(),
+            b"AB".as_slice(),
+            b"ABC".as_slice(),
+            b"Tools3000-GPUI-Native-Drop!\x00\xFF\x89PNG".as_slice(),
+        ] {
+            let encoded = encode_base64_standard(sample);
+            if sample.is_empty() {
+                assert!(encoded.is_empty());
+                assert!(decode_base64_standard(&encoded).is_none());
+            } else {
+                let decoded = decode_base64_standard(&encoded).expect("valid base64");
+                assert_eq!(decoded.as_slice(), sample);
+            }
+        }
+        assert!(decode_base64_standard("not-valid-base64!!!").is_none());
+    }
+
+    #[test]
+    fn split_process_entries_deduplicates_case_insensitively() {
+        let items = split_process_entries("code.exe, CODE.EXE; chrome.exe，msedge.exe；\n notepad.exe ");
+        assert_eq!(
+            items,
+            vec!["code.exe", "chrome.exe", "msedge.exe", "notepad.exe"]
+        );
+    }
+
+    #[test]
+    fn feedback_multi_screenshot_gallery_enforces_limit_dedup_names_and_legacy_compat() {
+        let mut store = HashMap::new();
+        // 向下兼容旧版单图状态键
+        store.insert("fb_screenshot_uri".into(), "data:image/png;base64,AAAA".into());
+        store.insert("fb_screenshot_name".into(), "legacy.png".into());
+        store.insert("fb_screenshot_size".into(), "1024".into());
+        let mut items = load_feedback_screenshots(&store);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "legacy.png");
+        assert_eq!(items[0].size, 1024);
+
+        // 追加至 5 张上限并自动递增重名序号
+        let (idx2, name2) = append_feedback_screenshot(
+            &mut items,
+            "clipboard-screenshot.png",
+            2048,
+            "data:image/png;base64,BBBB".into(),
+        )
+        .expect("append #2");
+        assert_eq!((idx2, name2.as_str()), (2, "clipboard-screenshot.png"));
+
+        let (idx3, name3) = append_feedback_screenshot(
+            &mut items,
+            "clipboard-screenshot.png",
+            3072,
+            "data:image/png;base64,CCCC".into(),
+        )
+        .expect("append #3");
+        assert_eq!((idx3, name3.as_str()), (3, "clipboard-screenshot-2.png"));
+
+        assert!(append_feedback_screenshot(&mut items, "d.png", 400, "data:image/png;base64,DDDD".into()).is_ok());
+        assert!(append_feedback_screenshot(&mut items, "e.png", 500, "data:image/png;base64,EEEE".into()).is_ok());
+        assert_eq!(
+            append_feedback_screenshot(&mut items, "f.png", 600, "data:image/png;base64,FFFF".into()),
+            Err("limit_reached")
+        );
+
+        save_feedback_screenshots(&mut store, &items);
+        assert!(store.contains_key(FB_SCREENSHOTS_JSON_KEY));
+        assert_eq!(store.get("fb_screenshot_uri").map(String::as_str), Some("data:image/png;base64,AAAA"));
+        let reloaded = load_feedback_screenshots(&store);
+        assert_eq!(reloaded.len(), FEEDBACK_MAX_IMAGES);
+
+        let (payload_arr, first_uri) = build_feedback_screenshots_payload(&reloaded);
+        assert_eq!(payload_arr.len(), FEEDBACK_MAX_IMAGES);
+        assert_eq!(first_uri, "data:image/png;base64,AAAA");
+        assert_eq!(payload_arr[2]["name"], "clipboard-screenshot-2.png");
+
+        // 清空全部附件时同步清除新旧所有状态键
+        save_feedback_screenshots(&mut store, &[]);
+        assert!(!store.contains_key(FB_SCREENSHOTS_JSON_KEY));
+        assert!(!store.contains_key("fb_screenshot_uri"));
+    }
+
+    #[test]
+    fn feedback_channel_defaults_and_flow_stepper_plan_cover_all_routes() {
+        // 默认通道必须是 GitHub Issue（双向沟通），异常/空白值均安全归一到 github
+        assert_eq!(normalize_feedback_channel(None), FeedbackSubmitChannel::Github);
+        assert_eq!(normalize_feedback_channel(Some("")), FeedbackSubmitChannel::Github);
+        assert_eq!(normalize_feedback_channel(Some("GITHUB")), FeedbackSubmitChannel::Github);
+        assert_eq!(normalize_feedback_channel(Some("unknown")), FeedbackSubmitChannel::Github);
+        assert_eq!(normalize_feedback_channel(Some(" relay ")), FeedbackSubmitChannel::Relay);
+        assert_eq!(FeedbackSubmitChannel::Github.as_str(), "github");
+        assert_eq!(FeedbackSubmitChannel::Relay.as_str(), "relay");
+
+        // GitHub + 无日志无截图 => 单步直达（1 步）
+        let gh_direct = resolve_feedback_flow_plan(FeedbackSubmitChannel::Github, false, 0);
+        assert_eq!(gh_direct, FeedbackFlowPlan::GithubSingleDirect);
+        assert_eq!(gh_direct.total_steps(), 1);
+        assert_eq!(
+            resolve_feedback_stepper_mode(gh_direct, None),
+            FeedbackStepperMode::SingleDirect { completed: false }
+        );
+        assert_eq!(
+            resolve_feedback_stepper_mode(gh_direct, Some(&json!({ "mode": "github_direct" }))),
+            FeedbackStepperMode::SingleDirect { completed: true }
+        );
+
+        // GitHub + 有日志或有截图 => 2 步（打包复制 -> 打开 GitHub 粘贴提交）
+        let gh_logs = resolve_feedback_flow_plan(FeedbackSubmitChannel::Github, true, 0);
+        let gh_shots = resolve_feedback_flow_plan(FeedbackSubmitChannel::Github, false, 2);
+        assert_eq!(gh_logs, FeedbackFlowPlan::GithubTwoStep);
+        assert_eq!(gh_shots, FeedbackFlowPlan::GithubTwoStep);
+        assert_eq!(gh_logs.total_steps(), 2);
+        assert_eq!(
+            resolve_feedback_stepper_mode(gh_logs, None),
+            FeedbackStepperMode::TwoStep { step1_done: false }
+        );
+        assert_eq!(
+            resolve_feedback_stepper_mode(gh_logs, Some(&json!({ "mode": "fallback_local" }))),
+            FeedbackStepperMode::TwoStep { step1_done: true }
+        );
+
+        // Relay 免登录一键直提 => 无论有无日志/截图均 1 步直提；若离线降级到本地包则切入第 2 步待发布态
+        for (logs, shots) in [(false, 0), (true, 0), (false, 3), (true, 5)] {
+            let relay_plan = resolve_feedback_flow_plan(FeedbackSubmitChannel::Relay, logs, shots);
+            assert_eq!(relay_plan, FeedbackFlowPlan::RelaySingleStep);
+            assert_eq!(relay_plan.total_steps(), 1);
+            assert_eq!(
+                resolve_feedback_stepper_mode(relay_plan, None),
+                FeedbackStepperMode::SingleRelay { completed: false }
+            );
+            assert_eq!(
+                resolve_feedback_stepper_mode(
+                    relay_plan,
+                    Some(&json!({ "mode": "relay_submitted" }))
+                ),
+                FeedbackStepperMode::SingleRelay { completed: true }
+            );
+            assert_eq!(
+                resolve_feedback_stepper_mode(
+                    relay_plan,
+                    Some(&json!({ "mode": "fallback_local", "requestedChannel": "relay" }))
+                ),
+                FeedbackStepperMode::TwoStep { step1_done: true }
+            );
+        }
+    }
+
+    #[test]
+    fn feedback_submission_title_accepts_either_field_and_auto_derives_from_description() {
+        // 标题与详细说明均为空时拦截
+        assert_eq!(
+            resolve_feedback_submission_title("", ""),
+            Err("feedback.validation.titleOrDescRequired")
+        );
+        assert_eq!(
+            resolve_feedback_submission_title("   ", "\t\n "),
+            Err("feedback.validation.titleOrDescRequired")
+        );
+        // 填写标题时优先使用标题
+        assert_eq!(
+            resolve_feedback_submission_title("  截图工具栏建议  ", "详细描述"),
+            Ok("截图工具栏建议".to_string())
+        );
+        // 标题留空但填写详细说明时自动截取前 36 字
+        let long_desc = "在浅色磨砂亚克力背景下希望按钮拥有更清晰的实体白瓷边框和微投影层次便于辨识区分";
+        let derived = resolve_feedback_submission_title("", long_desc).expect("auto derive title");
+        assert_eq!(derived.chars().count(), 36);
+        assert!(long_desc.starts_with(&derived));
+    }
+
+    #[test]
+    fn modal_bounds_adapt_across_laptop_desktop_hidpi_and_expanded() {
+        // 1280×720 笔记本自动钳制防溢出
+        let (lw, lh) = resolve_modal_bounds(ModalSizeTier::Rich, 1280.0, 720.0, false);
+        assert!(lw <= 1248.0 && lh <= 688.0);
+        // 3456×2160 高分屏不再缩成 740px 小豆腐块
+        let (rw, rh) = resolve_modal_bounds(ModalSizeTier::Rich, 2304.0, 1440.0, false);
+        assert_eq!((rw, rh), (1180.0, 900.0));
+        let (gw, gh) = resolve_modal_bounds(ModalSizeTier::GestureEditor, 2304.0, 1440.0, false);
+        assert!(gw >= 960.0 && gh >= 800.0);
+        // 一键展开全幅铺满 94%×92%（安全留边 32px）
+        let (ew, eh) = resolve_modal_bounds(ModalSizeTier::Rich, 1920.0, 1080.0, true);
+        assert!((ew - 1804.8).abs() < 1.0 && (eh - 993.6).abs() < 1.0);
+        // 紧凑确认框保持克制不随全幅态膨胀
+        let (cw, _) = resolve_modal_bounds(ModalSizeTier::Compact, 2304.0, 1440.0, true);
+        assert_eq!(cw, 520.0);
+    }
+}

@@ -73,8 +73,9 @@ use crate::views::quicklook::structured_views::{
     render_folder_browser_view, render_font_preview_view, render_video_preview_view, FolderSortBy,
 };
 use crate::views::quicklook::types::{
-    compute_quicklook_window_size_dip, decode_data_uri_to_gpui_image, parse_csv_table,
-    QuickLookPayload, SpreadsheetSheet, VideoProbeData,
+    compute_quicklook_titlebar_layout, compute_quicklook_window_size_dip,
+    decode_data_uri_to_gpui_image, parse_csv_table, QuickLookPayload, QuickLookTitlebarInput,
+    SpreadsheetSheet, VideoProbeData,
 };
 use crate::window_shell::{
     find_own_window_hwnd_u64, fit_quicklook_window_on_cursor_monitor, hide_own_window_by_title,
@@ -1509,8 +1510,8 @@ impl QuickLookAppView {
                                 .flex_shrink_0()
                                 .text_right()
                                 .font_family(cached_mono_font_family())
-                                .text_size(px((font_sz - 1.0).max(11.8)))
-                                .line_height(px(line_h))
+                                .text_size(crate::typography::fpx((font_sz - 1.0).max(12.0)))
+                                .line_height(crate::typography::spx(line_h))
                                 .text_color(pal.text_muted)
                                 .child(format!("{}", i + 1)),
                         )
@@ -1520,8 +1521,8 @@ impl QuickLookAppView {
                             .flex_1()
                             .when(!self.word_wrap, |d| d.whitespace_nowrap())
                             .font_family(cached_mono_font_family())
-                            .text_size(px(font_sz))
-                            .line_height(px(line_h))
+                            .text_size(crate::typography::fpx(font_sz))
+                            .line_height(crate::typography::spx(line_h))
                             .child(build_highlighted_code_line(
                                 ln,
                                 lang,
@@ -1551,7 +1552,7 @@ impl QuickLookAppView {
                                 .flex_1()
                                 .min_w_0()
                                 .text_start_dir()
-                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                 .text_color(pal.text_secondary)
                                 .child(if self.payload.truncated {
                                     i18n::tr_zh(
@@ -1583,7 +1584,7 @@ impl QuickLookAppView {
                                     .on_click(cx.listener(|this, _, _, cx| this.reload_large_text(cx)))
                                     .child(
                                         div()
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.accent_text)
                                             .whitespace_nowrap()
@@ -1667,7 +1668,7 @@ impl QuickLookAppView {
                         div()
                             .px(px(6.0))
                             .font_family(cached_mono_font_family())
-                            .text_size(px(crate::typography::TYPE_CAPTION))
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text_primary)
                             .child(ltr_isolate(&format!("{zoom_pct}%"))),
@@ -1687,7 +1688,7 @@ impl QuickLookAppView {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .text_color(pal.text_primary)
                                     .whitespace_nowrap()
                                     .child(i18n::tr_zh("适应视图")),
@@ -1708,7 +1709,7 @@ impl QuickLookAppView {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .text_color(pal.text_primary)
                                     .whitespace_nowrap()
                                     .child(if light_paper {
@@ -1736,7 +1737,7 @@ impl QuickLookAppView {
                             .child(lucide_svg("layers", 12.0).flex_shrink_0().text_color(pal.text_primary))
                             .child(
                                 div()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .text_color(pal.text_primary)
                                     .whitespace_nowrap()
                                     .child(i18n::tr_zh_fmt(
@@ -1804,7 +1805,7 @@ impl QuickLookAppView {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .text_start_dir()
-                                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                 .text_color(if hidden { pal.text_muted } else { pal.text_primary })
                                                 .truncate()
                                                 .child(ly.name.clone()),
@@ -1814,7 +1815,7 @@ impl QuickLookAppView {
                                     div()
                                         .flex_shrink_0()
                                         .font_family(cached_mono_font_family())
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .text_color(pal.text_muted)
                                         .child(ltr_isolate(&format!("{}", ly.count))),
                                 )
@@ -1835,7 +1836,7 @@ impl QuickLookAppView {
                     .border_1()
                     .border_color(pal.border_subtle)
                     .font_family(cached_mono_font_family())
-                    .text_size(px(crate::typography::TYPE_CAPTION))
+                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                     .text_color(pal.text_secondary)
                     .child(i18n::tr_zh_fmt(
                         "{{count}} 矢量实体 · 滚轮缩放 · 左键平移 · 双击适应",
@@ -1947,7 +1948,7 @@ impl QuickLookAppView {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .text_color(if wireframe { pal.accent_text } else { pal.text_primary })
                                     .whitespace_nowrap()
                                     .child(if wireframe {
@@ -1972,7 +1973,7 @@ impl QuickLookAppView {
                             }))
                             .child(
                                 div()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .text_color(pal.text_primary)
                                     .whitespace_nowrap()
                                     .child(i18n::tr_zh("重置等轴测")),
@@ -1992,7 +1993,7 @@ impl QuickLookAppView {
                     .border_1()
                     .border_color(pal.border_subtle)
                     .font_family(cached_mono_font_family())
-                    .text_size(px(crate::typography::TYPE_CAPTION))
+                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                     .text_color(pal.text_secondary)
                     .child(i18n::tr_zh_fmt(
                         "{{tris}} 面 · {{dims}}",
@@ -2020,7 +2021,7 @@ impl QuickLookAppView {
                     div()
                         .text_center()
                         .px(px(16.0))
-                        .text_size(px(crate::typography::TYPE_BODY))
+                        .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.text_secondary)
                         .child(i18n::tr_zh("正在零阻塞解析文件内容…")),
@@ -2039,7 +2040,7 @@ impl QuickLookAppView {
                 .child(
                     div()
                         .text_center()
-                        .text_size(px(crate::typography::TYPE_SUBHEAD))
+                        .text_size(crate::typography::fpx(crate::typography::TYPE_SUBHEAD))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.text_primary)
                         .child(i18n::tr_zh("文件不存在或暂无法访问")),
@@ -2047,7 +2048,7 @@ impl QuickLookAppView {
                 .child(
                     div()
                         .text_center()
-                        .text_size(px(crate::typography::TYPE_CAPTION))
+                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                         .text_color(pal.text_muted)
                         .child(ltr_isolate(&self.current_path)),
                 )
@@ -2065,7 +2066,7 @@ impl QuickLookAppView {
                 .child(
                     div()
                         .text_center()
-                        .text_size(px(crate::typography::TYPE_BODY))
+                        .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.text_secondary)
                         .child(i18n::tr_zh("已切换至本机 Office/WPS 隔离原生预览宿主")),
@@ -2138,7 +2139,7 @@ impl QuickLookAppView {
                         .child(
                             div()
                                 .text_center()
-                                .text_size(px(crate::typography::TYPE_BODY))
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                 .text_color(pal.text_secondary)
                                 .child(if self.payload.design_fallback || self.payload.image_fallback_failed {
                                     i18n::tr_zh(
@@ -2166,8 +2167,8 @@ impl QuickLookAppView {
                                 .max_w(px(860.0))
                                 .mx_auto()
                                 .text_start_dir()
-                                .text_size(px(self.code_font_size.max(12.5)))
-                                .line_height(px(22.0))
+                                .text_size(crate::typography::fpx(self.code_font_size.max(12.5)))
+                                .line_height(crate::typography::spx(22.0))
                                 .text_color(pal.text_primary)
                                 .child(plain),
                         )
@@ -2580,6 +2581,7 @@ impl QuickLookAppView {
 
 impl Render for QuickLookAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::theme_bridge::sync_window_rem_size(window);
         let cur_loc = i18n::locale_code();
         if cur_loc != self.last_locale_code {
             self.last_locale_code = cur_loc;
@@ -2609,8 +2611,29 @@ impl Render for QuickLookAppView {
             ft,
             "code" | "markdown" | "document" | "html" | "csv" | "spreadsheet" | "folder" | "archive"
         );
-        let compact_bar = vp_w < 780.0;
+        let has_mode_pill = matches!(ft, "markdown" | "csv" | "html");
+        let has_code_tools =
+            matches!(ft, "code" | "html") || (ft == "markdown" && self.markdown_source_mode);
         let show_back = !self.nav_stack.is_empty();
+        let badge_label = self.payload.type_badge_label();
+        let eff_vp_w = if vp_w >= 200.0 {
+            vp_w
+        } else {
+            self.last_known_win_size.0.max(780.0)
+        };
+        let tb = compute_quicklook_titlebar_layout(QuickLookTitlebarInput {
+            viewport_w: eff_vp_w,
+            is_image: is_img,
+            has_native_office_toggle: self.payload.native_preview_available,
+            has_mode_pill,
+            has_code_tools,
+            has_search_btn: can_search_bar,
+            show_back_btn: show_back,
+            badge_char_len: badge_label.chars().count(),
+            ui_scale: crate::typography::current_ui_scale_factor(),
+        });
+        let compact_bar = tb.compact_bar;
+        let compact_img_pills = tb.compact_image_pills;
         let pinned_now = self.pinned;
 
         v_flex()
@@ -2620,19 +2643,25 @@ impl Render for QuickLookAppView {
             .bg(pal.window_bg)
             .on_key_down(cx.listener(Self::handle_key_down))
             // 1. 顶部一体化原生标题操作栏（复用 gpui-component TitleBar 原生最小化/最大化/关闭三键，零重复控制键）
+            //    外层 h_dir 显式绑定 bar_content_max_w + min_w_0 + overflow_hidden，阻断 TitleBar 内层 flex_shrink_0 容器被长文件名撑爆
             .child(
                 TitleBar::new().child(
                     h_dir()
-                        .w_full()
+                        .w(px(tb.bar_content_max_w))
+                        .max_w(px(tb.bar_content_max_w))
+                        .min_w_0()
+                        .overflow_hidden()
                         .items_center()
                         .justify_between()
-                        .pr(px(8.0))
+                        .when(!rtl, |d| d.pr(px(8.0)))
+                        .when(rtl, |d| d.pl(px(8.0)))
                         .gap(px(8.0))
-                        // 起始端：返回按钮 + 文件图标 + 文件名（自动省略 + Tooltip）+ 类型胶囊
+                        // 起始端：返回按钮 + 文件图标 + 文件名（硬上限自动省略 + Tooltip）+ 类型胶囊
                         .child(
                             h_dir()
                                 .flex_1()
                                 .min_w_0()
+                                .max_w(px(tb.left_group_max_w))
                                 .overflow_hidden()
                                 .gap(px(7.0))
                                 .items_center()
@@ -2662,7 +2691,7 @@ impl Render for QuickLookAppView {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(pal.accent_text)
                                                     .whitespace_nowrap()
@@ -2691,7 +2720,10 @@ impl Render for QuickLookAppView {
                                         FontWeight::BOLD,
                                         pal.text_primary,
                                     )
-                                    .flex_1(),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .max_w(px(tb.filename_max_w))
+                                    .overflow_hidden(),
                                 )
                                 .child(
                                     div()
@@ -2701,10 +2733,10 @@ impl Render for QuickLookAppView {
                                         .rounded(px(4.0))
                                         .bg(pal.control_track)
                                         .font_family(cached_mono_font_family())
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.text_secondary)
-                                        .child(ltr_isolate(&self.payload.type_badge_label())),
+                                        .child(ltr_isolate(&badge_label)),
                                 ),
                         )
                         // 末端：格式专属工具 + 通用操作 + 置顶（flex_shrink_0 永不与文件名重叠）
@@ -2832,14 +2864,29 @@ impl Render for QuickLookAppView {
                                             })),
                                     ))
                                     .child(titlebar_clickable(
-                                        ql_tool_pill("ql-img-bg", "grid-2x2", self.image_bg_mode.label(), false, pal)
-                                            .tooltip(|w, cx| {
-                                                Tooltip::new(i18n::tr_zh("切换预览背景 (T)")).build(w, cx)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.image_bg_mode = this.image_bg_mode.next();
-                                                cx.notify();
-                                            })),
+                                        if compact_img_pills {
+                                            ql_icon_btn(
+                                                "ql-img-bg",
+                                                "grid-2x2",
+                                                self.image_bg_mode != ImageBgMode::Checkerboard,
+                                                pal,
+                                            )
+                                        } else {
+                                            ql_tool_pill(
+                                                "ql-img-bg",
+                                                "grid-2x2",
+                                                self.image_bg_mode.label(),
+                                                false,
+                                                pal,
+                                            )
+                                        }
+                                        .tooltip(|w, cx| {
+                                            Tooltip::new(i18n::tr_zh("切换预览背景 (T)")).build(w, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.image_bg_mode = this.image_bg_mode.next();
+                                            cx.notify();
+                                        })),
                                     ))
                                     .child(titlebar_clickable(
                                         ql_icon_btn("ql-img-copy", "copy", false, pal)
@@ -2849,19 +2896,27 @@ impl Render for QuickLookAppView {
                                             .on_click(cx.listener(|this, _, _, cx| this.copy_image(cx))),
                                     ))
                                     .child(titlebar_clickable(
-                                        ql_tool_pill("ql-img-pin", "pin", i18n::tr_zh("贴图"), false, pal)
-                                            .tooltip(|w, cx| {
-                                                Tooltip::new(i18n::tr_zh("桌面置顶贴图 (P)")).build(w, cx)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| this.pin_image_to_desktop(cx))),
+                                        if compact_img_pills {
+                                            ql_icon_btn("ql-img-pin", "pin", false, pal)
+                                        } else {
+                                            ql_tool_pill("ql-img-pin", "pin", i18n::tr_zh("贴图"), false, pal)
+                                        }
+                                        .tooltip(|w, cx| {
+                                            Tooltip::new(i18n::tr_zh("桌面置顶贴图 (P)")).build(w, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| this.pin_image_to_desktop(cx))),
                                     ))
                                     .child(titlebar_clickable(
-                                        ql_tool_pill("ql-img-ocr", "scan-text", "OCR", false, pal)
-                                            .tooltip(|w, cx| {
-                                                Tooltip::new(i18n::tr_zh("离线 OCR 识别图片文字"))
-                                                    .build(w, cx)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| this.ocr_current_image(cx))),
+                                        if compact_img_pills {
+                                            ql_icon_btn("ql-img-ocr", "scan-text", false, pal)
+                                        } else {
+                                            ql_tool_pill("ql-img-ocr", "scan-text", "OCR", false, pal)
+                                        }
+                                        .tooltip(|w, cx| {
+                                            Tooltip::new(i18n::tr_zh("离线 OCR 识别图片文字"))
+                                                .build(w, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| this.ocr_current_image(cx))),
                                     ))
                                 })
                                 // 代码/文本专属：换行 / 行号 / 页内搜索
@@ -2907,8 +2962,9 @@ impl Render for QuickLookAppView {
                                 .child(titlebar_clickable(
                                     h_dir()
                                         .id("ql-act-open")
+                                        .flex_shrink_0()
                                         .h(px(26.0))
-                                        .px(px(10.0))
+                                        .px(px(if compact_bar { 7.0 } else { 10.0 }))
                                         .gap(px(5.0))
                                         .rounded(px(R_CHIP))
                                         .items_center()
@@ -2923,7 +2979,7 @@ impl Render for QuickLookAppView {
                                         .when(!compact_bar, |el| {
                                             el.child(
                                                 div()
-                                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(gpui_kit::white())
                                                     .whitespace_nowrap()
@@ -2995,7 +3051,7 @@ impl Render for QuickLookAppView {
                                 div()
                                     .flex_shrink_0()
                                     .font_family(cached_mono_font_family())
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .text_color(pal.text_muted)
                                     .whitespace_nowrap()
                                     .child(i18n::tr_zh_fmt(
@@ -3112,7 +3168,7 @@ impl Render for QuickLookAppView {
                                 .child(
                                     div()
                                         .font_family(cached_mono_font_family())
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.text_primary)
                                         .child(ltr_isolate(&format!("{} / {}", cur_p + 1, tot_p))),
@@ -3158,7 +3214,7 @@ impl Render for QuickLookAppView {
                                     div()
                                         .min_w_0()
                                         .text_start_dir()
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(pal.text_primary)
                                         .truncate()
@@ -3182,7 +3238,7 @@ impl Render for QuickLookAppView {
                             .min_w_0()
                             .text_start_dir()
                             .font_family(cached_mono_font_family())
-                            .text_size(px(crate::typography::TYPE_CAPTION))
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                             .text_color(pal.text_secondary)
                             .truncate()
                             .child(self.footer_meta_summary()),
@@ -3268,7 +3324,7 @@ fn ql_tool_pill(
         )
         .child(
             div()
-                .text_size(px(crate::typography::TYPE_CAPTION))
+                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if active { pal.accent_text } else { pal.text_primary })
                 .whitespace_nowrap()
@@ -3287,7 +3343,7 @@ fn footer_key_hint(
         .child(kbd_cap_compact(key, pal))
         .child(
             div()
-                .text_size(px(crate::typography::TYPE_CAPTION))
+                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                 .text_color(pal.text_muted)
                 .whitespace_nowrap()
                 .child(label.into()),

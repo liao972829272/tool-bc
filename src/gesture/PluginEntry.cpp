@@ -9,11 +9,14 @@
 #include "core/events/EventBus.h"
 #include "core/events/MainThreadDispatcher.h"
 #include "core/i18n/UiI18n.h"
+#include "core/utils/OutOfProcessFileDialog.h"
 #include "core/utils/WinUtils.h"
 #include "gesture/GestureEngine.h"
 #include "gesture/MouseHook.h"
 #include "gesture/BuiltinCommands.h"
 #include "gesture/HotCornerEngine.h"
+#include "gesture/HotCornerConfigCodec.h"
+#include "gesture/HotZoneIndicatorOverlay.h"
 #include "gesture/GestureTrailOverlay.h"
 #include "gesture/GestureInputPolicy.h"
 #include "core/Tools3000Version.h"
@@ -21,6 +24,8 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string_view>
 #include <unordered_set>
@@ -30,126 +35,44 @@ namespace tools3000::gesture {
 
 namespace {
 
-std::optional<int> parseCommandIndex(const std::string_view value) noexcept {
-    if (value.empty() || (value.size() > 1 && value.front() == '0')) return std::nullopt;
-    for (const char ch : value) {
-        if (ch < '0' || ch > '9') return std::nullopt;
-    }
-
-    int index = -1;
-    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), index);
-    if (error != std::errc{} || end != value.data() + value.size() ||
-        !isValidBuiltinCommandIndex(index)) {
-        return std::nullopt;
-    }
-    return index;
-}
-
-int hotCornerCommandIndex(const std::string& value) {
-    if (value.empty()) return -1;
-    if (value == "capture") return static_cast<int>(BuiltinCommand::TakeScreenshot);
-    if (value == "search") return static_cast<int>(BuiltinCommand::ToggleSearch);
-    if (value == "translate" || value == "quick_translate") return static_cast<int>(BuiltinCommand::QuickTranslate);
-    const auto index = parseCommandIndex(value);
-    return index.value_or(-1);
-}
-
-std::optional<std::string> parseHotCornerKeyStroke(std::string_view rawShortcut) {
-    while (!rawShortcut.empty() && rawShortcut.front() == ' ') rawShortcut.remove_prefix(1);
-    while (!rawShortcut.empty() && rawShortcut.back() == ' ') rawShortcut.remove_suffix(1);
-    if (rawShortcut.empty()) {
-        return std::string(HotCornerEngine::kHotkeyActionPrefix);
-    }
-    const KeyStroke ks = KeyStroke::fromString(std::string(rawShortcut));
-    if (ks.virtualKey == 0) {
-        return std::nullopt;
-    }
-    return std::string(HotCornerEngine::kHotkeyActionPrefix) + ks.toString();
-}
-
-nlohmann::json hotCornerActionToJson(const std::string& rawValue) {
-    const std::string_view prefix(HotCornerEngine::kHotkeyActionPrefix);
-    if (rawValue.size() >= prefix.size() && rawValue.compare(0, prefix.size(), prefix) == 0) {
-        return {
-            {"actionType", "hotkey"},
-            {"commandIndex", -1},
-            {"keyStroke", rawValue.substr(prefix.size())},
-        };
-    }
-    const int idx = hotCornerCommandIndex(rawValue);
-    if (idx >= 0) {
-        return {
-            {"actionType", "builtin"},
-            {"commandIndex", idx},
-            {"keyStroke", ""},
-        };
-    }
-    return {
-        {"actionType", "none"},
-        {"commandIndex", -1},
-        {"keyStroke", ""},
-    };
-}
-
-constexpr std::array<std::pair<const char*, HotCorner>, 4> kHotCorners{{
-    {"topLeft", HotCorner::TopLeft},
-    {"topRight", HotCorner::TopRight},
-    {"bottomLeft", HotCorner::BottomLeft},
-    {"bottomRight", HotCorner::BottomRight},
+constexpr std::array<std::pair<const char*, HotZone>, 4> kLegacyHotCorners{{
+    {"topLeft", HotZone::TopLeft},
+    {"topRight", HotZone::TopRight},
+    {"bottomLeft", HotZone::BottomLeft},
+    {"bottomRight", HotZone::BottomRight},
 }};
 
-std::optional<std::string> parseHotCornerCommand(const nlohmann::json& value) {
-    const std::string_view prefix(HotCornerEngine::kHotkeyActionPrefix);
-    if (value.is_string()) {
-        const auto text = value.get<std::string>();
-        if (text.empty() || text == "capture" || text == "search" ||
-            text == "translate" || text == "quick_translate") {
-            return text;
-        }
-        if (text.size() >= prefix.size() && text.compare(0, prefix.size(), prefix) == 0) {
-            return parseHotCornerKeyStroke(std::string_view(text).substr(prefix.size()));
-        }
-        if (parseCommandIndex(text)) return text;
-        return std::nullopt;
-    }
+std::string hotCornerParamConfigKey(const char* cornerKey) {
+    return std::string(cornerKey) + "Param";
+}
 
-    if (value.is_object()) {
-        const std::string actionType = value.contains("actionType") && value["actionType"].is_string()
-            ? value["actionType"].get<std::string>()
-            : std::string{};
-        if (actionType == "none") {
-            return std::string{};
-        }
-        if (actionType == "hotkey") {
-            if (!value.contains("keyStroke")) {
-                return std::string(HotCornerEngine::kHotkeyActionPrefix);
-            }
-            if (!value["keyStroke"].is_string()) {
-                return std::nullopt;
-            }
-            return parseHotCornerKeyStroke(value["keyStroke"].get<std::string>());
-        }
-        if (actionType.empty() || actionType == "builtin") {
-            if (value.contains("commandIndex") && value["commandIndex"].is_number_integer()) {
-                const int index = value["commandIndex"].get<int>();
-                if (index == -1) return std::string{};
-                if (!isValidBuiltinCommandIndex(index)) return std::nullopt;
-                return std::to_string(index);
-            }
-            return std::nullopt;
-        }
-        return std::nullopt;
-    }
+void loadHotCornerStateFromConfig(HotCornerEngine& hce) {
+    auto& cfg = tools3000::core::ConfigManager::instance();
+    const nlohmann::json section = cfg.get<nlohmann::json>("/gesture/hotCorners", nlohmann::json::object());
+    HotZoneProfile shared{};
+    std::unordered_map<std::string, MonitorHotZoneOverride> monitors;
+    bool enabled = false;
+    bool autoBypassFullscreen = true;
+    int triggerDelay = 300;
+    bool showZoneIndicator = true;
+    bool ignoreSharedEdges = true;
+    hotcorner_codec::loadHotCornerSectionFromJson(
+        section,
+        shared,
+        monitors,
+        enabled,
+        autoBypassFullscreen,
+        triggerDelay,
+        showZoneIndicator,
+        ignoreSharedEdges);
 
-    if (value.is_number_integer()) {
-        const int index = value.get<int>();
-        if (index == -1) return std::string{};
-        if (!isValidBuiltinCommandIndex(index)) {
-            return std::nullopt;
-        }
-        return std::to_string(index);
-    }
-    return std::nullopt;
+    hce.setSharedProfile(shared);
+    hce.setMonitorOverrides(monitors);
+    hce.setEnabled(enabled);
+    hce.setAutoBypassFullscreen(autoBypassFullscreen);
+    hce.setTriggerDelay(triggerDelay);
+    hce.setShowZoneIndicator(showZoneIndicator);
+    hce.setIgnoreSharedEdges(ignoreSharedEdges);
 }
 
 nlohmann::json updateHotCornerSettings(const nlohmann::json& params) {
@@ -159,8 +82,12 @@ nlohmann::json updateHotCornerSettings(const nlohmann::json& params) {
     }
 
     static const std::unordered_set<std::string> allowedKeys = {
-        "enabled", "autoBypassFullscreen", "delay", "triggerDelay", "corners",
-        "topLeft", "topRight", "bottomLeft", "bottomRight"
+        "enabled", "autoBypassFullscreen", "delay", "triggerDelay",
+        "showZoneIndicator", "ignoreSharedEdges",
+        "corners", "shared", "monitors",
+        "zoneUpdate", "zoneBatchUpdate", "clearZone", "monitorOverride",
+        "topLeft", "topRight", "bottomLeft", "bottomRight",
+        "topLeftParam", "topRightParam", "bottomLeftParam", "bottomRightParam"
     };
     for (const auto& [key, value] : params.items()) {
         if (!allowedKeys.contains(key)) {
@@ -169,28 +96,37 @@ nlohmann::json updateHotCornerSettings(const nlohmann::json& params) {
     }
 
     auto& engine = HotCornerEngine::instance();
-    json desired = {
-        {"enabled", engine.isEnabled()},
-        {"autoBypassFullscreen", engine.autoBypassFullscreen()},
-        {"triggerDelay", engine.triggerDelay()},
-        {"topLeft", engine.getCornerAction(HotCorner::TopLeft)},
-        {"topRight", engine.getCornerAction(HotCorner::TopRight)},
-        {"bottomLeft", engine.getCornerAction(HotCorner::BottomLeft)},
-        {"bottomRight", engine.getCornerAction(HotCorner::BottomRight)},
-    };
+    bool enabled = engine.isEnabled();
+    bool autoBypassFullscreen = engine.autoBypassFullscreen();
+    int triggerDelay = engine.triggerDelay();
+    bool showZoneIndicator = engine.showZoneIndicator();
+    bool ignoreSharedEdges = engine.ignoreSharedEdges();
+    HotZoneProfile shared = engine.getSharedProfile();
+    auto monitors = engine.getMonitorOverrides();
 
     if (params.contains("enabled")) {
         if (!params["enabled"].is_boolean()) {
             return {{"success", false}, {"error", "enabled must be boolean"}};
         }
-        desired["enabled"] = params["enabled"];
+        enabled = params["enabled"].get<bool>();
     }
-
     if (params.contains("autoBypassFullscreen")) {
         if (!params["autoBypassFullscreen"].is_boolean()) {
             return {{"success", false}, {"error", "autoBypassFullscreen must be boolean"}};
         }
-        desired["autoBypassFullscreen"] = params["autoBypassFullscreen"];
+        autoBypassFullscreen = params["autoBypassFullscreen"].get<bool>();
+    }
+    if (params.contains("showZoneIndicator")) {
+        if (!params["showZoneIndicator"].is_boolean()) {
+            return {{"success", false}, {"error", "showZoneIndicator must be boolean"}};
+        }
+        showZoneIndicator = params["showZoneIndicator"].get<bool>();
+    }
+    if (params.contains("ignoreSharedEdges")) {
+        if (!params["ignoreSharedEdges"].is_boolean()) {
+            return {{"success", false}, {"error", "ignoreSharedEdges must be boolean"}};
+        }
+        ignoreSharedEdges = params["ignoreSharedEdges"].get<bool>();
     }
 
     const char* delayKey = params.contains("delay") ? "delay" :
@@ -199,55 +135,193 @@ nlohmann::json updateHotCornerSettings(const nlohmann::json& params) {
         if (!params[delayKey].is_number_integer()) {
             return {{"success", false}, {"error", "delay must be an integer"}};
         }
-        desired["triggerDelay"] = std::clamp(params[delayKey].get<int>(), 100, 2000);
+        triggerDelay = std::clamp(params[delayKey].get<int>(), 100, 2000);
     }
 
+    if (params.contains("shared")) {
+        if (!params["shared"].is_object()) {
+            return {{"success", false}, {"error", "shared must be an object"}};
+        }
+        shared = hotcorner_codec::profileFromJson(params["shared"]);
+    }
+
+    if (params.contains("monitors")) {
+        if (!params["monitors"].is_object()) {
+            return {{"success", false}, {"error", "monitors must be an object"}};
+        }
+        monitors.clear();
+        for (const auto& [rawMonId, monVal] : params["monitors"].items()) {
+            if (!monVal.is_object()) continue;
+            const std::string monId = normalizeMonitorDeviceKey(rawMonId);
+            MonitorHotZoneOverride ov;
+            ov.mode = monitorScopeModeFromString(monVal.value("mode", "inherit"));
+            if (monVal.contains("zones") && monVal["zones"].is_object()) {
+                ov.profile = hotcorner_codec::profileFromJson(monVal["zones"]);
+            }
+            if (ov.mode != MonitorScopeMode::Inherit || ov.profile.hasAnyAction()) {
+                monitors[monId] = std::move(ov);
+            }
+        }
+    }
+
+    // 兼容旧版 corners.<corner> 对象写入（映射到 shared.<corner>.hover）
     if (params.contains("corners")) {
         if (!params["corners"].is_object()) {
             return {{"success", false}, {"error", "corners must be an object"}};
         }
         for (const auto& [key, value] : params["corners"].items()) {
-            const auto known = std::ranges::find_if(kHotCorners, [&key](const auto& entry) {
+            const auto known = std::ranges::find_if(kLegacyHotCorners, [&key](const auto& entry) {
                 return key == entry.first;
             });
-            if (known == kHotCorners.end()) {
+            if (known == kLegacyHotCorners.end()) {
                 return {{"success", false}, {"error", "unsupported corner: " + key}};
             }
-            const auto command = parseHotCornerCommand(value);
-            if (!command) {
+            const auto parsed = hotcorner_codec::parseActionJson(value);
+            if (!parsed) {
                 return {{"success", false}, {"error", "invalid command for " + key}};
             }
-            desired[key] = *command;
+            shared.set(known->second, HotZoneTrigger::Hover, *parsed);
         }
     }
 
-    for (const auto& [key, corner] : kHotCorners) {
-        if (!params.contains(key)) continue;
-        const auto command = parseHotCornerCommand(params[key]);
-        if (!command) {
-            return {{"success", false}, {"error", std::string("invalid command for ") + key}};
+    // 兼容旧版顶层 topLeft..bottomRight 与 *Param 写入
+    for (const auto& [key, zone] : kLegacyHotCorners) {
+        if (params.contains(key)) {
+            const auto parsed = hotcorner_codec::parseActionJson(params[key]);
+            if (!parsed) {
+                return {{"success", false}, {"error", std::string("invalid command for ") + key}};
+            }
+            shared.set(zone, HotZoneTrigger::Hover, *parsed);
         }
-        desired[key] = *command;
+        const std::string paramKey = hotCornerParamConfigKey(key);
+        if (params.contains(paramKey)) {
+            if (!params[paramKey].is_string()) {
+                return {{"success", false}, {"error", "invalid commandParam for " + std::string(key)}};
+            }
+            auto cur = shared.get(zone, HotZoneTrigger::Hover);
+            cur.commandParam = hotcorner_codec::trimParam(params[paramKey].get<std::string>());
+            shared.set(zone, HotZoneTrigger::Hover, cur);
+        }
     }
+
+    // 辅助：按 monitorId 解析目标可变 HotZoneProfile（空或 "shared" 表示共用方案）
+    auto resolveMutableTargetProfile = [&](const std::string& rawMonId) -> HotZoneProfile& {
+        const std::string trimmed = hotcorner_codec::trimParam(rawMonId);
+        if (trimmed.empty() || trimmed == "shared") {
+            return shared;
+        }
+        const std::string normId = normalizeMonitorDeviceKey(trimmed);
+        auto& ov = monitors[normId];
+        if (ov.mode != MonitorScopeMode::Custom) {
+            if (!ov.profile.hasAnyAction()) {
+                ov.profile = shared;
+            }
+            ov.mode = MonitorScopeMode::Custom;
+        }
+        return ov.profile;
+    };
+
+    // 新版：单显示器作用域模式切换（inherit / custom / disabled + 可选 copyFromShared）
+    if (params.contains("monitorOverride")) {
+        const auto& mo = params["monitorOverride"];
+        if (!mo.is_object() || !mo.contains("monitorId") || !mo["monitorId"].is_string()) {
+            return {{"success", false}, {"error", "invalid monitorOverride payload"}};
+        }
+        const std::string monId = normalizeMonitorDeviceKey(mo["monitorId"].get<std::string>());
+        const MonitorScopeMode mode = monitorScopeModeFromString(mo.value("mode", "inherit"));
+        const bool copyFromShared = mo.value("copyFromShared", false);
+        if (mode == MonitorScopeMode::Inherit) {
+            monitors.erase(monId);
+        } else {
+            auto& ov = monitors[monId];
+            if (copyFromShared || (mode == MonitorScopeMode::Custom && !ov.profile.hasAnyAction())) {
+                ov.profile = shared;
+            }
+            ov.mode = mode;
+        }
+    }
+
+    // 新版：单热区单模态精准更新
+    if (params.contains("zoneUpdate")) {
+        const auto& zu = params["zoneUpdate"];
+        if (!zu.is_object() || !zu.contains("zone") || !zu["zone"].is_string() ||
+            !zu.contains("trigger") || !zu["trigger"].is_string() || !zu.contains("action")) {
+            return {{"success", false}, {"error", "invalid zoneUpdate payload"}};
+        }
+        const auto zoneOpt = hotZoneFromKey(zu["zone"].get<std::string>());
+        const auto trigOpt = hotZoneTriggerFromKey(zu["trigger"].get<std::string>());
+        if (!zoneOpt || !trigOpt) {
+            return {{"success", false}, {"error", "unsupported zone or trigger in zoneUpdate"}};
+        }
+        const auto parsed = hotcorner_codec::parseActionJson(zu["action"]);
+        if (!parsed) {
+            return {{"success", false}, {"error", "invalid action in zoneUpdate"}};
+        }
+        const std::string monId = zu.value("monitorId", std::string{});
+        resolveMutableTargetProfile(monId).set(*zoneOpt, *trigOpt, *parsed);
+    }
+
+    // 新版：单热区多模态批量更新（如滚轮上下成对预设）
+    if (params.contains("zoneBatchUpdate")) {
+        const auto& zbu = params["zoneBatchUpdate"];
+        if (!zbu.is_object() || !zbu.contains("zone") || !zbu["zone"].is_string() ||
+            !zbu.contains("triggers") || !zbu["triggers"].is_object()) {
+            return {{"success", false}, {"error", "invalid zoneBatchUpdate payload"}};
+        }
+        const auto zoneOpt = hotZoneFromKey(zbu["zone"].get<std::string>());
+        if (!zoneOpt) {
+            return {{"success", false}, {"error", "unsupported zone in zoneBatchUpdate"}};
+        }
+        const std::string monId = zbu.value("monitorId", std::string{});
+        auto& targetProf = resolveMutableTargetProfile(monId);
+        for (const auto& [trigKey, actVal] : zbu["triggers"].items()) {
+            const auto trigOpt = hotZoneTriggerFromKey(trigKey);
+            if (!trigOpt) {
+                return {{"success", false}, {"error", "unsupported trigger: " + trigKey}};
+            }
+            const auto parsed = hotcorner_codec::parseActionJson(actVal);
+            if (!parsed) {
+                return {{"success", false}, {"error", "invalid action for trigger: " + trigKey}};
+            }
+            targetProf.set(*zoneOpt, *trigOpt, *parsed);
+        }
+    }
+
+    // 新版：清空指定热区全部 6 个交互模态
+    if (params.contains("clearZone")) {
+        const auto& cz = params["clearZone"];
+        if (!cz.is_object() || !cz.contains("zone") || !cz["zone"].is_string()) {
+            return {{"success", false}, {"error", "invalid clearZone payload"}};
+        }
+        const auto zoneOpt = hotZoneFromKey(cz["zone"].get<std::string>());
+        if (!zoneOpt) {
+            return {{"success", false}, {"error", "unsupported zone in clearZone"}};
+        }
+        const std::string monId = cz.value("monitorId", std::string{});
+        resolveMutableTargetProfile(monId).zone(*zoneOpt) = HotZoneSlotSet{};
+    }
+
+    const json storageSection = hotcorner_codec::buildStorageSectionJson(
+        shared, monitors, enabled, autoBypassFullscreen, triggerDelay, showZoneIndicator, ignoreSharedEdges);
 
     if (!tools3000::core::ConfigManager::instance().mergePatch(
-            {{"gesture", {{"hotCorners", desired}}}}, "/gesture/hotCorners")) {
+            {{"gesture", {{"hotCorners", storageSection}}}}, "/gesture/hotCorners")) {
         return {{"success", false}, {"error", "failed to persist hot-corner settings"}};
     }
 
-    const bool enableHotCorners = desired["enabled"].get<bool>();
-    engine.setEnabled(enableHotCorners);
-    engine.setAutoBypassFullscreen(desired.value("autoBypassFullscreen", true));
-    engine.setTriggerDelay(desired["triggerDelay"].get<int>());
-    for (const auto& [key, corner] : kHotCorners) {
-        engine.setCornerAction(corner, desired[key].get<std::string>());
-    }
-    if (enableHotCorners) {
+    engine.setSharedProfile(shared);
+    engine.setMonitorOverrides(monitors);
+    engine.setEnabled(enabled);
+    engine.setAutoBypassFullscreen(autoBypassFullscreen);
+    engine.setTriggerDelay(triggerDelay);
+    engine.setShowZoneIndicator(showZoneIndicator);
+    engine.setIgnoreSharedEdges(ignoreSharedEdges);
+    if (enabled) {
         engine.start();
     } else {
         engine.stop();
     }
-    return {{"success", true}, {"settings", std::move(desired)}};
+    return {{"success", true}, {"settings", storageSection}};
 }
 
 tools3000::core::HotkeyDef configuredHotkey(const std::string& name,
@@ -517,7 +591,9 @@ public:
             const nlohmann::json payload = {
                 {"paused", paused},
                 {"enabled", enabled},
-                {"active", active}
+                {"active", active},
+                {"ignoreNext", engine.isIgnoreNext()},
+                {"pauseRemainingSec", engine.pauseRemainingSec()}
             };
             tools3000::core::MessageBridge::instance().pushEvent("gesture.stateChanged", payload);
             tools3000::core::MessageBridge::instance().pushEvent("gesture:stateChanged", payload);
@@ -560,6 +636,37 @@ public:
         });
         m_themeSubscription = bus.subscribe<tools3000::core::ThemeChangedEvent>([](const tools3000::core::ThemeChangedEvent&) {
             tools3000::gesture::GestureTrailOverlay::instance().reloadThemeColors();
+            tools3000::gesture::HotZoneIndicatorOverlay::instance().reloadThemeColors();
+        });
+        m_configSyncSubscription = bus.subscribe<tools3000::core::ConfigChangedEvent>([](const tools3000::core::ConfigChangedEvent& ev) {
+            if (ev.key != "/") {
+                return;
+            }
+            auto& ge = tools3000::gesture::GestureEngine::instance();
+            ge.loadFromConfig();
+            auto& cfg = tools3000::core::ConfigManager::instance();
+            cfg.flush();
+            tools3000::core::MouseHook::instance().setInjectedMousePolicy(
+                tools3000::core::MouseHook::parseInjectedMousePolicy(
+                    cfg.get<std::string>("/gesture/injectedMousePolicy", "auto")));
+            auto& hce = tools3000::gesture::HotCornerEngine::instance();
+            loadHotCornerStateFromConfig(hce);
+            if (hce.isEnabled()) {
+                hce.start();
+            } else {
+                hce.stop();
+            }
+            tools3000::core::HotkeyManager::instance().setHotkeyFeatureEnabled("Pause Gestures", ge.isEnabled());
+            if (ge.isEnabled()) {
+                if (!ge.isRunning()) {
+                    (void)ge.start();
+                }
+            } else if (ge.isRunning()) {
+                ge.stop();
+            }
+            tools3000::core::EventBus::instance().publish(
+                tools3000::core::GesturePauseChangedEvent{!ge.isEnabled() || ge.isPaused()});
+            LOG_INFO("GesturePlugin: reloaded gesture profiles and migrations after config sync (source={})", ev.newValue);
         });
         
         mb.registerHandler("gesture.togglePause", [](const nlohmann::json&) -> nlohmann::json {
@@ -587,8 +694,9 @@ public:
             return result;
         });
 
-        mb.registerHandler("gesture.getState", [](const nlohmann::json&) -> nlohmann::json {
+        auto buildGestureStateJson = [](const nlohmann::json&) -> nlohmann::json {
             auto& engine = tools3000::gesture::GestureEngine::instance();
+            engine.checkTimedPauseExpiry();
             auto& config = tools3000::core::ConfigManager::instance();
             nlohmann::json proPresets = nlohmann::json::array();
             for (const auto& preset : tools3000::gesture::kProRightClickAppPresets) {
@@ -607,6 +715,8 @@ public:
                 {"paused", engine.isPaused()},
                 {"enabled", engine.isEnabled()},
                 {"active", engine.isEnabled() && !engine.isPaused()},
+                {"ignoreNext", engine.isIgnoreNext()},
+                {"pauseRemainingSec", engine.pauseRemainingSec()},
                 {"screenRecording", engine.isScreenRecording()},
                 {"triggerButton", engine.triggerButton()},
                 {"trailVisible", engine.trailVisible()},
@@ -625,6 +735,9 @@ public:
                 {"initialTimeoutMs", engine.initialTimeoutMs()},
                 {"minSegmentDistance", engine.minSegmentDistance()},
                 {"shapeMatchThreshold", engine.shapeMatchThreshold()},
+                {"enableRockerGestures", engine.enableRockerGestures()},
+                {"bypassModifier", engine.bypassModifier()},
+                {"hudPosition", engine.hudPosition()},
                 {"trailColorMode", config.get<std::string>("/gesture/trailColorMode", "auto")},
                 {"trailColor", config.get<std::string>("/gesture/trailColor", "#3B82F6")},
                 {"trailWidth", config.get<float>("/gesture/trailWidth", 2.5f)},
@@ -634,6 +747,234 @@ public:
                 {"volumeFeedbackSound", config.get<bool>("/general/volumeFeedbackSound", false)},
                 {"elevated", tools3000::core::WinUtils::isCurrentProcessElevated()},
                 {"runAsAdmin", config.get<bool>("/general/runAsAdmin", true)}
+            };
+        };
+        mb.registerHandler("gesture.getState", buildGestureStateJson);
+        mb.registerHandler("gesture.getSettings", buildGestureStateJson);
+        mb.registerHandler("gesture.getStatus", buildGestureStateJson);
+
+        mb.registerHandler("gesture.pauseForMinutes", [](const nlohmann::json& params) -> nlohmann::json {
+            auto& engine = tools3000::gesture::GestureEngine::instance();
+            int minutes = 0;
+            if (params.is_object() && params.contains("minutes")) {
+                if (!params["minutes"].is_number_integer()) {
+                    return {{"success", false}, {"error", "minutes must be an integer"}};
+                }
+                minutes = params["minutes"].get<int>();
+            }
+            const bool ok = engine.pauseForMinutes(minutes);
+            const nlohmann::json statePayload = {
+                {"paused", engine.isPaused()},
+                {"enabled", engine.isEnabled()},
+                {"active", engine.isEnabled() && !engine.isPaused()},
+                {"ignoreNext", engine.isIgnoreNext()},
+                {"pauseRemainingSec", engine.pauseRemainingSec()}
+            };
+            tools3000::core::MessageBridge::instance().pushEvent("gesture.stateChanged", statePayload);
+            tools3000::core::MessageBridge::instance().pushEvent("gesture:stateChanged", statePayload);
+            return {
+                {"success", ok},
+                {"paused", engine.isPaused()},
+                {"enabled", engine.isEnabled()},
+                {"active", engine.isEnabled() && !engine.isPaused()},
+                {"ignoreNext", engine.isIgnoreNext()},
+                {"pauseRemainingSec", engine.pauseRemainingSec()}
+            };
+        });
+
+        mb.registerHandler("gesture.ignoreNext", [](const nlohmann::json& params) -> nlohmann::json {
+            auto& engine = tools3000::gesture::GestureEngine::instance();
+            bool ignore = true;
+            if (params.is_object() && params.contains("enabled")) {
+                if (!params["enabled"].is_boolean()) {
+                    return {{"success", false}, {"error", "enabled must be boolean"}};
+                }
+                ignore = params["enabled"].get<bool>();
+            }
+            engine.setIgnoreNext(ignore);
+            const nlohmann::json statePayload = {
+                {"paused", engine.isPaused()},
+                {"enabled", engine.isEnabled()},
+                {"active", engine.isEnabled() && !engine.isPaused()},
+                {"ignoreNext", engine.isIgnoreNext()},
+                {"pauseRemainingSec", engine.pauseRemainingSec()}
+            };
+            tools3000::core::MessageBridge::instance().pushEvent("gesture.stateChanged", statePayload);
+            tools3000::core::MessageBridge::instance().pushEvent("gesture:stateChanged", statePayload);
+            return {
+                {"success", true},
+                {"ignoreNext", engine.isIgnoreNext()},
+                {"paused", engine.isPaused()},
+                {"pauseRemainingSec", engine.pauseRemainingSec()}
+            };
+        });
+
+        mb.registerHandler("gesture.exportProfile", [](const nlohmann::json& params) -> nlohmann::json {
+            auto& engine = tools3000::gesture::GestureEngine::instance();
+            std::string profileId;
+            if (params.is_object() && params.contains("profileId")) {
+                if (!params["profileId"].is_string()) {
+                    return {{"success", false}, {"error", "profileId must be a string"}, {"cancelled", false}, {"profileCount", 0}};
+                }
+                profileId = params["profileId"].get<std::string>();
+            }
+
+            const nlohmann::json pkg = engine.exportProfilePackageJson(profileId);
+            if (!pkg.is_object() || !pkg.contains("profiles") || !pkg["profiles"].is_array() || pkg["profiles"].empty()) {
+                return {{"success", false}, {"error", "profile not found"}, {"path", ""}, {"cancelled", false}, {"profileCount", 0}};
+            }
+            const int profileCount = static_cast<int>(pkg["profiles"].size());
+
+            tools3000::core::FileDialogRequest req{};
+            req.mode = tools3000::core::FileDialogMode::SaveFile;
+            req.title = tools3000::core::UiI18n::trW(L"导出手势配置包", L"Export Gesture Profile Package");
+            req.defaultExtension = L"t3kgesture.json";
+            std::wstring defaultFile = L"tools3000-gestures.t3kgesture.json";
+            if (!profileId.empty() && profileId != "all" && profileId != "*") {
+                std::string safeName;
+                safeName.reserve(profileId.size());
+                for (unsigned char ch : profileId) {
+                    if (std::isalnum(ch) || ch == '_' || ch == '-') {
+                        safeName.push_back(static_cast<char>(ch));
+                    }
+                }
+                if (!safeName.empty()) {
+                    defaultFile = tools3000::core::WinUtils::utf8ToWstring("gesture-" + safeName + ".t3kgesture.json");
+                }
+            }
+            req.defaultFileName = defaultFile;
+            req.filters = {
+                {L"Tools3000 Gesture Package (*.t3kgesture.json)", L"*.t3kgesture.json"},
+                {L"JSON Files (*.json)", L"*.json"}
+            };
+
+            const auto dlgRes = tools3000::core::OutOfProcessFileDialog::show(req);
+            if (!dlgRes.accepted || dlgRes.selectedPath.empty()) {
+                return {{"success", true}, {"path", ""}, {"cancelled", true}, {"profileCount", 0}};
+            }
+
+            std::filesystem::path targetPath = dlgRes.selectedPath;
+            const std::wstring lowerName = tools3000::core::WinUtils::toLower(targetPath.filename().wstring());
+            if (!lowerName.ends_with(L".t3kgesture.json") && !lowerName.ends_with(L".json")) {
+                targetPath += L".t3kgesture.json";
+            }
+
+            const std::string payload = pkg.dump(2);
+            if (!tools3000::core::WinUtils::atomicWriteFileWithFlush(targetPath.wstring(), payload)) {
+                return {
+                    {"success", false},
+                    {"error", "failed to write gesture package file"},
+                    {"path", tools3000::core::WinUtils::pathToUtf8(targetPath)},
+                    {"cancelled", false},
+                    {"profileCount", 0}
+                };
+            }
+            return {
+                {"success", true},
+                {"path", tools3000::core::WinUtils::pathToUtf8(targetPath)},
+                {"cancelled", false},
+                {"profileCount", profileCount}
+            };
+        });
+
+        mb.registerHandler("gesture.importProfile", [](const nlohmann::json& params) -> nlohmann::json {
+            auto& engine = tools3000::gesture::GestureEngine::instance();
+            std::string mode = "merge";
+            if (params.is_object() && params.contains("mode")) {
+                if (!params["mode"].is_string()) {
+                    return {{"success", false}, {"error", "mode must be a string"}, {"importedProfiles", 0}, {"importedMappings", 0}, {"cancelled", false}};
+                }
+                mode = params["mode"].get<std::string>();
+            }
+            if (mode != "merge" && mode != "replace") {
+                return {{"success", false}, {"error", "invalid mode: expected merge or replace"}, {"importedProfiles", 0}, {"importedMappings", 0}, {"cancelled", false}};
+            }
+
+            tools3000::core::FileDialogRequest req{};
+            req.mode = tools3000::core::FileDialogMode::OpenFile;
+            req.title = tools3000::core::UiI18n::trW(L"导入手势配置包", L"Import Gesture Profile Package");
+            req.filters = {
+                {L"Tools3000 Gesture Package (*.t3kgesture.json;*.json)", L"*.t3kgesture.json;*.json"},
+                {L"All Files (*.*)", L"*.*"}
+            };
+
+            const auto dlgRes = tools3000::core::OutOfProcessFileDialog::show(req);
+            if (!dlgRes.accepted || dlgRes.selectedPath.empty()) {
+                return {{"success", true}, {"importedProfiles", 0}, {"importedMappings", 0}, {"cancelled", true}};
+            }
+
+            std::error_code ec;
+            const auto fileSize = std::filesystem::file_size(dlgRes.selectedPath, ec);
+            if (ec || fileSize == 0 || fileSize > 16ULL * 1024ULL * 1024ULL) {
+                return {{"success", false}, {"error", "invalid or oversized gesture package file"}, {"importedProfiles", 0}, {"importedMappings", 0}, {"cancelled", false}};
+            }
+
+            std::ifstream in(dlgRes.selectedPath, std::ios::binary);
+            if (!in.is_open()) {
+                return {{"success", false}, {"error", "failed to open gesture package file"}, {"importedProfiles", 0}, {"importedMappings", 0}, {"cancelled", false}};
+            }
+            std::string content(static_cast<size_t>(fileSize), '\0');
+            in.read(content.data(), static_cast<std::streamsize>(fileSize));
+            if (!in) {
+                return {{"success", false}, {"error", "failed to read gesture package file"}, {"importedProfiles", 0}, {"importedMappings", 0}, {"cancelled", false}};
+            }
+            if (content.size() >= 3 &&
+                static_cast<unsigned char>(content[0]) == 0xEF &&
+                static_cast<unsigned char>(content[1]) == 0xBB &&
+                static_cast<unsigned char>(content[2]) == 0xBF) {
+                content.erase(0, 3);
+            }
+
+            const nlohmann::json parsed = nlohmann::json::parse(content, nullptr, false);
+            if (parsed.is_discarded()) {
+                return {{"success", false}, {"error", "malformed JSON in gesture package"}, {"importedProfiles", 0}, {"importedMappings", 0}, {"cancelled", false}};
+            }
+
+            const auto importRes = engine.importProfilePackageJson(parsed, mode, true);
+            if (!importRes.success) {
+                return {
+                    {"success", false},
+                    {"error", importRes.error},
+                    {"importedProfiles", 0},
+                    {"importedMappings", 0},
+                    {"cancelled", false}
+                };
+            }
+
+            const nlohmann::json changedPayload = {
+                {"mode", mode},
+                {"importedProfiles", importRes.importedProfiles},
+                {"importedMappings", importRes.importedMappings}
+            };
+            tools3000::core::MessageBridge::instance().pushEvent("gesture:configChanged", changedPayload);
+            tools3000::core::MessageBridge::instance().pushEvent("gesture.configChanged", changedPayload);
+            return {
+                {"success", true},
+                {"importedProfiles", importRes.importedProfiles},
+                {"importedMappings", importRes.importedMappings},
+                {"cancelled", false}
+            };
+        });
+
+        mb.registerHandler("gesture.testRecognize", [](const nlohmann::json& params) -> nlohmann::json {
+            auto& engine = tools3000::gesture::GestureEngine::instance();
+            std::string code;
+            std::string profileId = "default";
+            if (params.is_object()) {
+                if (params.contains("code") && params["code"].is_string()) {
+                    code = params["code"].get<std::string>();
+                }
+                if (params.contains("profileId") && params["profileId"].is_string()) {
+                    profileId = params["profileId"].get<std::string>();
+                }
+            }
+            const auto res = engine.testRecognizeCode(code, profileId);
+            return {
+                {"matched", res.matched},
+                {"actionName", res.actionName},
+                {"actionType", res.actionType},
+                {"profileName", res.profileName},
+                {"isDisabled", res.isDisabled}
             };
         });
 
@@ -651,6 +992,7 @@ public:
                 "injectedMousePolicy",
                 "targetMode", "initialTimeoutMs", "minSegmentDistance",
                 "shapeMatchThreshold",
+                "enableRockerGestures", "bypassModifier", "hudPosition",
                 "pauseCancelEnabled", "pauseCancelMs",
                 "trailColorMode", "trailColor", "trailWidth", "trailOutlineWidth",
                 "enableScribbleCancel", "webSearchEngine", "replaceSimilarTracks",
@@ -670,11 +1012,14 @@ public:
                 (params.contains("loopVirtualDesktop") && !params["loopVirtualDesktop"].is_boolean()) ||
                 (params.contains("autoBypassProRightClickApps") && !params["autoBypassProRightClickApps"].is_boolean()) ||
                 (params.contains("enableScribbleCancel") && !params["enableScribbleCancel"].is_boolean()) ||
+                (params.contains("enableRockerGestures") && !params["enableRockerGestures"].is_boolean()) ||
                 (params.contains("replaceSimilarTracks") && !params["replaceSimilarTracks"].is_boolean()) ||
                 (params.contains("volumeFeedbackSound") && !params["volumeFeedbackSound"].is_boolean()) ||
                 (params.contains("pauseCancelEnabled") && !params["pauseCancelEnabled"].is_boolean()) ||
                 (params.contains("pauseCancelMs") && !params["pauseCancelMs"].is_number_integer()) ||
                 (params.contains("targetMode") && !params["targetMode"].is_string()) ||
+                (params.contains("bypassModifier") && !params["bypassModifier"].is_string()) ||
+                (params.contains("hudPosition") && !params["hudPosition"].is_string()) ||
                 (params.contains("initialTimeoutMs") && !params["initialTimeoutMs"].is_number_integer()) ||
                 (params.contains("minSegmentDistance") && !params["minSegmentDistance"].is_number_integer()) ||
                 (params.contains("shapeMatchThreshold") && !params["shapeMatchThreshold"].is_number_integer()) ||
@@ -732,6 +1077,20 @@ public:
                 params.value("minSegmentDistance", engine.minSegmentDistance()), 5, 100);
             const int shapeMatchThreshold = std::clamp(
                 params.value("shapeMatchThreshold", engine.shapeMatchThreshold()), 50, 100);
+            const bool enableRockerGestures =
+                params.value("enableRockerGestures", engine.enableRockerGestures());
+            std::string bypassModifier = params.value("bypassModifier", engine.bypassModifier());
+            std::transform(bypassModifier.begin(), bypassModifier.end(), bypassModifier.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (!isValidBypassModifierString(bypassModifier)) {
+                return {{"success", false}, {"error", "invalid bypassModifier"}};
+            }
+            std::string hudPosition = params.value("hudPosition", engine.hudPosition());
+            std::transform(hudPosition.begin(), hudPosition.end(), hudPosition.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (!isValidHudPositionString(hudPosition)) {
+                return {{"success", false}, {"error", "invalid hudPosition"}};
+            }
 
             std::string trailColorMode = params.value("trailColorMode", config.get<std::string>("/gesture/trailColorMode", "auto"));
             if (trailColorMode != "auto" && trailColorMode != "custom") {
@@ -776,6 +1135,9 @@ public:
                 {"initialTimeoutMs", initialTimeoutMs},
                 {"minSegmentDistance", minSegmentDistance},
                 {"shapeMatchThreshold", shapeMatchThreshold},
+                {"enableRockerGestures", enableRockerGestures},
+                {"bypassModifier", bypassModifier},
+                {"hudPosition", hudPosition},
                 {"trailColorMode", trailColorMode},
                 {"trailColor", trailColor},
                 {"trailWidth", trailWidth},
@@ -810,6 +1172,9 @@ public:
             engine.setPauseCancelMs(pauseCancelMs);
             engine.setMinSegmentDistance(minSegmentDistance);
             engine.setShapeMatchThreshold(shapeMatchThreshold);
+            engine.setEnableRockerGestures(enableRockerGestures);
+            engine.setBypassModifier(bypassModifier);
+            engine.setHudPosition(hudPosition);
             tools3000::gesture::RecognizerConfig recConfig = engine.recognizerConfig();
             recConfig.minSegmentDistance = engine.minSegmentDistance();
             recConfig.enableScribbleCancel = enableScribbleCancel;
@@ -850,6 +1215,8 @@ public:
                 {"paused", engine.isPaused()},
                 {"enabled", engine.isEnabled()},
                 {"active", engine.isEnabled() && !engine.isPaused()},
+                {"ignoreNext", engine.isIgnoreNext()},
+                {"pauseRemainingSec", engine.pauseRemainingSec()},
                 {"screenRecording", engine.isScreenRecording()},
                 {"triggerButton", engine.triggerButton()},
                 {"trailVisible", engine.trailVisible()},
@@ -867,6 +1234,9 @@ public:
                 {"initialTimeoutMs", engine.initialTimeoutMs()},
                 {"minSegmentDistance", engine.minSegmentDistance()},
                 {"shapeMatchThreshold", engine.shapeMatchThreshold()},
+                {"enableRockerGestures", engine.enableRockerGestures()},
+                {"bypassModifier", engine.bypassModifier()},
+                {"hudPosition", engine.hudPosition()},
                 {"trailColorMode", trailColorMode},
                 {"trailColor", trailColor},
                 {"trailWidth", trailWidth},
@@ -1057,10 +1427,30 @@ public:
                 return {{"success", false}, {"error", "rules must be an array"}};
             }
             auto& engine = tools3000::gesture::GestureEngine::instance();
+
+            // 原子事务支持 (#189)：若携带可选 initProfile，在同一写盘事务内先初始化缺失的专属 Profile，
+            // 再更新 ScopeRules 并执行唯一一次 saveToConfig()，彻底消灭双 RPC 并发踩盘导致的重启失效！
+            std::optional<std::string> createdProfileName;
+            if (params.is_object() && params.contains("initProfile") && params["initProfile"].is_object()) {
+                const auto& ip = params["initProfile"];
+                const std::string profName = ip.value("name", "");
+                if (!profName.empty() && ip.contains("mappings") && ip["mappings"].is_array() &&
+                    !engine.getProfile(profName).has_value()) {
+                    auto initProf = tools3000::gesture::GestureProfile::fromJson(ip);
+                    if (!initProf.name().empty()) {
+                        engine.setProfile(initProf.name(), initProf);
+                        createdProfileName = initProf.name();
+                    }
+                }
+            }
+
             const auto previous = engine.scopeRules().toJson();
             engine.scopeRules().loadFromJson(rules);
             if (!engine.saveToConfig()) {
                 engine.scopeRules().loadFromJson(previous);
+                if (createdProfileName.has_value()) {
+                    engine.removeProfile(*createdProfileName);
+                }
                 engine.refreshForegroundBypass();
                 return {{"success", false}, {"error", "failed to persist scope rules"}};
             }
@@ -1069,25 +1459,22 @@ public:
         });
 
         // 注册 HotCorner 相关 IPC
-        // hotcorner.getSettings —— 返回四个角的动作和启用状态
+        // hotcorner.getSettings —— 返回 8 热区 × 6 模态、多显示器配置与实时显示器拓扑（100% 兼容旧版 corners）
         mb.registerHandler("hotcorner.getSettings", [](const nlohmann::json&) -> nlohmann::json {
             auto& hce = tools3000::gesture::HotCornerEngine::instance();
-            auto& config = tools3000::core::ConfigManager::instance();
             LOG_DEBUG("IPC: hotcorner.getSettings 查询触发角配置");
-            return {
-                {"enabled", hce.isEnabled()},
-                {"autoBypassFullscreen", hce.autoBypassFullscreen()},
-                {"delay", config.get<int>("/gesture/hotCorners/triggerDelay", 300)},
-                {"corners", {
-                    {"topLeft", hotCornerActionToJson(hce.getCornerAction(tools3000::gesture::HotCorner::TopLeft))},
-                    {"topRight", hotCornerActionToJson(hce.getCornerAction(tools3000::gesture::HotCorner::TopRight))},
-                    {"bottomLeft", hotCornerActionToJson(hce.getCornerAction(tools3000::gesture::HotCorner::BottomLeft))},
-                    {"bottomRight", hotCornerActionToJson(hce.getCornerAction(tools3000::gesture::HotCorner::BottomRight))}
-                }}
-            };
+            return hotcorner_codec::buildGetSettingsResponse(
+                hce.getSharedProfile(),
+                hce.getMonitorOverrides(),
+                HotCornerEngine::enumerateMonitors(),
+                hce.isEnabled(),
+                hce.autoBypassFullscreen(),
+                hce.triggerDelay(),
+                hce.showZoneIndicator(),
+                hce.ignoreSharedEdges());
         });
 
-        // hotcorner.updateSettings —— 更新角落动作/延迟/启用状态
+        // hotcorner.updateSettings —— 更新角落/贴边动作、交互模态、多显示器覆写、延迟与指示条开关
         mb.registerHandler("hotcorner.updateSettings", [](const nlohmann::json& params) -> nlohmann::json {
             LOG_INFO("IPC: hotcorner.updateSettings 更新触发角配置");
             return updateHotCornerSettings(params);
@@ -1101,13 +1488,7 @@ public:
             tools3000::core::MouseHook::parseInjectedMousePolicy(
                 config.get<std::string>("/gesture/injectedMousePolicy", "auto")));
         auto& hce = tools3000::gesture::HotCornerEngine::instance();
-        hce.setCornerAction(tools3000::gesture::HotCorner::TopLeft, config.get<std::string>("/gesture/hotCorners/topLeft", ""));
-        hce.setCornerAction(tools3000::gesture::HotCorner::TopRight, config.get<std::string>("/gesture/hotCorners/topRight", "capture")); // 默认右上角截图
-        hce.setCornerAction(tools3000::gesture::HotCorner::BottomLeft, config.get<std::string>("/gesture/hotCorners/bottomLeft", ""));
-        hce.setCornerAction(tools3000::gesture::HotCorner::BottomRight, config.get<std::string>("/gesture/hotCorners/bottomRight", "search")); // 默认右下角搜索
-        hce.setEnabled(config.get<bool>("/gesture/hotCorners/enabled", false));
-        hce.setAutoBypassFullscreen(config.get<bool>("/gesture/hotCorners/autoBypassFullscreen", true));
-        hce.setTriggerDelay(std::clamp(config.get<int>("/gesture/hotCorners/triggerDelay", 300), 100, 2000));
+        loadHotCornerStateFromConfig(hce);
 
         hotkeys.setHotkeyFeatureEnabled("Pause Gestures", gestureEngine.isEnabled());
         if (gestureEngine.isEnabled()) {
@@ -1142,6 +1523,8 @@ public:
         m_powerSubscription = 0;
         tools3000::core::EventBus::instance().unsubscribeAndWait(m_themeSubscription);
         m_themeSubscription = 0;
+        tools3000::core::EventBus::instance().unsubscribeAndWait(m_configSyncSubscription);
+        m_configSyncSubscription = 0;
 
         auto& gestureEngine = tools3000::gesture::GestureEngine::instance();
         gestureEngine.saveToConfig();
@@ -1162,6 +1545,7 @@ private:
     tools3000::core::SubscriptionId m_sessionSubscription = 0;
     tools3000::core::SubscriptionId m_powerSubscription = 0;
     tools3000::core::SubscriptionId m_themeSubscription = 0;
+    tools3000::core::SubscriptionId m_configSyncSubscription = 0;
 };
 
 } // namespace tools3000::gesture

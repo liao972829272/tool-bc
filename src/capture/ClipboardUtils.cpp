@@ -1,6 +1,7 @@
 #include "capture/ClipboardUtils.h"
 #include "capture/ScreenCapture.h"
 #include "common/AtomicFile.h"
+#include "core/config/ConfigManager.h"
 #include "core/events/EventBus.h"
 #include "core/logger/Logger.h"
 #include "core/utils/WinUtils.h"
@@ -11,6 +12,7 @@
 #include <wrl/client.h>
 #include <array>
 #include <cwctype>
+#include <format>
 #include <string_view>
 #include <vector>
 #include <filesystem>
@@ -31,6 +33,87 @@ bool s_hasPinMeta = false;
 Tools3000PinMetadata s_lastPinMeta{};
 std::atomic<uint64_t> s_lastTempPruneTickMs{0};
 std::atomic<bool> s_tempPruneInFlight{false};
+
+struct ThreadClipboardOwner {
+    HWND hwnd = nullptr;
+
+    HWND acquire() noexcept {
+        if (hwnd && IsWindow(hwnd)) {
+            return hwnd;
+        }
+        hwnd = CreateWindowExW(
+            0,
+            L"STATIC",
+            L"Tools3000_CaptureClipboardOwner",
+            0,
+            0, 0, 0, 0,
+            HWND_MESSAGE,
+            nullptr,
+            GetModuleHandleW(nullptr),
+            nullptr);
+        return hwnd;
+    }
+
+    ~ThreadClipboardOwner() noexcept {
+        if (hwnd && IsWindow(hwnd)) {
+            DestroyWindow(hwnd);
+        }
+        hwnd = nullptr;
+    }
+};
+
+HWND resolveSafeClipboardOwnerHwnd(HWND preferredOwner) noexcept {
+    if (preferredOwner && IsWindow(preferredOwner)) {
+        DWORD ownerPid = 0;
+        const DWORD ownerTid = GetWindowThreadProcessId(preferredOwner, &ownerPid);
+        if (ownerTid == GetCurrentThreadId()) {
+            return preferredOwner;
+        }
+    }
+    thread_local ThreadClipboardOwner s_threadOwner;
+    if (HWND owned = s_threadOwner.acquire(); owned && IsWindow(owned)) {
+        return owned;
+    }
+    if (preferredOwner && IsWindow(preferredOwner)) {
+        return preferredOwner;
+    }
+    return nullptr;
+}
+
+bool imageHasNonOpaqueAlpha(const cv::Mat& image) noexcept {
+    if (image.empty() || image.channels() != 4 || image.depth() != CV_8U) {
+        return false;
+    }
+    for (int y = 0; y < image.rows; ++y) {
+        const uint8_t* row = image.ptr<uint8_t>(y);
+        for (int x = 0; x < image.cols; ++x) {
+            if (row[static_cast<size_t>(x) * 4ULL + 3ULL] != 255u) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::string describeClipboardOwnerForLog() noexcept {
+    const HWND owner = GetClipboardOwner();
+    if (!owner) {
+        return "ownerHwnd=0x0, ownerPid=0, ownerProcess=<none>, ownerClass=<none>";
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(owner, &pid);
+    const std::string procName = pid != 0
+        ? tools3000::core::WinUtils::wstringToUtf8(tools3000::core::WinUtils::processNameFromPid(pid))
+        : std::string{};
+    const std::string className =
+        tools3000::core::WinUtils::wstringToUtf8(tools3000::core::WinUtils::getWindowClassName(owner));
+    return std::format(
+        "ownerHwnd=0x{:X}, ownerPid={}, ownerProcess={}, ownerClass={}",
+        reinterpret_cast<uintptr_t>(owner),
+        pid,
+        procName.empty() ? "<unknown>" : procName,
+        className.empty() ? "<unknown>" : className);
+}
 
 void pruneStaleClipboardTempFilesAsync(std::filesystem::path tempDir,
                                        std::wstring keepFilePath) noexcept {
@@ -109,15 +192,17 @@ bool ClipboardUtils::copyImageToClipboard(const cv::Mat& image,
                                          const CaptureRegion* sourceRegion,
                                          int padX,
                                          int padY,
-                                         const std::vector<uint8_t>* preEncodedPng) {
+                                         const std::vector<uint8_t>* preEncodedPng,
+                                         std::optional<bool> includeDropFile) {
     if (image.empty() || image.cols <= 0 || image.rows <= 0) {
         LOG_WARN("ClipboardUtils: image buffer is empty, aborting clipboard write");
         return false;
     }
 
-    // 1. 剪贴板宿主窗口保障：若外部传入合法窗口则绑定，否则传入 nullptr 直接与当前任务(Current Task)绑定。
-    // 严禁创建临时窗口又在退出时 DestroyWindow，避免破坏 Windows 剪贴板底层句柄所有权。
-    HWND safeOwner = (ownerHwnd && IsWindow(ownerHwnd)) ? ownerHwnd : nullptr;
+    // 1. 剪贴板宿主窗口保障：优先绑定外部传入的同线程合法窗口，否则使用线程级常驻 HWND_MESSAGE 窗口，
+    //    严格遵守 Win32 EmptyClipboard() 需要有效 Clipboard Owner 的契约，杜绝 OpenClipboard(nullptr) 导致
+    //    SetClipboardData 失败或 GetClipboardOwner() 返回 NULL 引发下游粘贴异常；且绝不在写完后立刻销毁句柄。
+    HWND safeOwner = resolveSafeClipboardOwnerHwnd(ownerHwnd);
 
     // 2. 在进入系统剪贴板全局锁之前预先完成单次极速 PNG 编码（复用调用方已编码载荷避免双倍耗时）、
     //    像素色彩转换与页缓存 CF_HDROP 临时文件写入（禁用阻塞式 FlushFileBuffers，旧文件清理移至后台线程），
@@ -154,55 +239,65 @@ bool ClipboardUtils::copyImageToClipboard(const cv::Mat& image,
         ? (stride32 * h64)
         : (std::numeric_limits<uint64_t>::max)();
 
+    const bool hasAlphaTransparency = imageHasNonOpaqueAlpha(image);
     const bool allowDib24 = (dibImageBytes64 > 0 &&
                              dibImageBytes64 <= kMaxUncompressedDibBytes &&
                              dibImageBytes64 <= static_cast<uint64_t>((std::numeric_limits<DWORD>::max)()));
-    const bool allowDib32 = (dib5ImageBytes64 > 0 &&
+    // 仅当图像真正包含非完全不透明像素（圆角/阴影/美化外壳/透明贴图）时才额外写入 32bpp BI_BITFIELDS CF_DIBV5；
+    // 普通不透明矩形截图省去一份 32bpp 整图转换与大内存拷贝（4K 立省 ~33MB），并由 Windows 从 CF_DIB/CF_BITMAP 自动合成兼容格式。
+    const bool allowDib32 = hasAlphaTransparency &&
+                            (dib5ImageBytes64 > 0 &&
                              dib5ImageBytes64 <= kMaxUncompressedDibBytes &&
                              dib5ImageBytes64 <= static_cast<uint64_t>((std::numeric_limits<DWORD>::max)()));
 
-    std::wstring dropFilePath = preferredFilePath;
+    const bool wantDropFile = includeDropFile.has_value()
+        ? *includeDropFile
+        : tools3000::core::ConfigManager::instance().get<bool>(kCaptureCopyAsDropFileConfigKey, false);
+
+    std::wstring dropFilePath;
     bool dropFileReady = false;
-    std::error_code ec;
-    if (!dropFilePath.empty() && std::filesystem::exists(dropFilePath, ec)) {
-        dropFileReady = true;
-    }
-    if (activePngPtr && !activePngPtr->empty() && !dropFileReady) {
-        // 若外部未显式持久化文件，自动在应用临时目录以 OS 页缓存快速输出高可用截图副本
-        // （保留重解析点防护，跳过阻塞式物理 FlushFileBuffers，旧临时文件清理移交后台线程零阻塞执行）
-        auto tempDir = tools3000::core::WinUtils::getAppDataDirectory() / L"temp";
-        std::filesystem::create_directories(tempDir, ec);
-
-        auto now = std::chrono::system_clock::now();
-        auto in_time_t = std::chrono::system_clock::to_time_t(now);
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
-        std::tm tm{};
-        localtime_s(&tm, &in_time_t);
-        wchar_t timeBuf[64];
-        swprintf_s(timeBuf, L"Tools3000_%04d%02d%02d_%02d%02d%02d_%03d.png",
-                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-                  tm.tm_hour, tm.tm_min, tm.tm_sec, static_cast<int>(ms.count()));
-        auto tempFile = tempDir / timeBuf;
-
-        if (tools3000::common::atomicWriteBinaryFileWithFlush(
-                tempFile.wstring(), activePngPtr->data(), activePngPtr->size(), /*flushToDisk=*/false)) {
-            dropFilePath = tempFile.wstring();
+    if (wantDropFile) {
+        dropFilePath = preferredFilePath;
+        std::error_code ec;
+        if (!dropFilePath.empty() && std::filesystem::exists(dropFilePath, ec)) {
             dropFileReady = true;
-        } else {
-            static std::atomic<uint32_t> s_dropFallbackSeq{1};
-            wchar_t fallbackBuf[80];
-            swprintf_s(fallbackBuf, L"Tools3000_%04d%02d%02d_%02d%02d%02d_%03d_%u.png",
-                      tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-                      tm.tm_hour, tm.tm_min, tm.tm_sec, static_cast<int>(ms.count()),
-                      s_dropFallbackSeq.fetch_add(1, std::memory_order_relaxed));
-            auto fallbackFile = tempDir / fallbackBuf;
-            if (tools3000::common::atomicWriteBinaryFileWithFlush(
-                    fallbackFile.wstring(), activePngPtr->data(), activePngPtr->size(), /*flushToDisk=*/false)) {
-                dropFilePath = fallbackFile.wstring();
-                dropFileReady = true;
-            }
         }
-        pruneStaleClipboardTempFilesAsync(std::move(tempDir), dropFilePath);
+        if (activePngPtr && !activePngPtr->empty() && !dropFileReady) {
+            // 仅在显式开启 CF_HDROP 文件粘贴兼容模式时，生成应用临时 PNG 供桌面/资源管理器直接 Ctrl+V
+            auto tempDir = tools3000::core::WinUtils::getAppDataDirectory() / L"temp";
+            std::filesystem::create_directories(tempDir, ec);
+
+            auto now = std::chrono::system_clock::now();
+            auto in_time_t = std::chrono::system_clock::to_time_t(now);
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+            std::tm tm{};
+            localtime_s(&tm, &in_time_t);
+            wchar_t timeBuf[64];
+            swprintf_s(timeBuf, L"Tools3000_%04d%02d%02d_%02d%02d%02d_%03d.png",
+                      tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                      tm.tm_hour, tm.tm_min, tm.tm_sec, static_cast<int>(ms.count()));
+            auto tempFile = tempDir / timeBuf;
+
+            if (tools3000::common::atomicWriteBinaryFileWithFlush(
+                    tempFile.wstring(), activePngPtr->data(), activePngPtr->size(), /*flushToDisk=*/false)) {
+                dropFilePath = tempFile.wstring();
+                dropFileReady = true;
+            } else {
+                static std::atomic<uint32_t> s_dropFallbackSeq{1};
+                wchar_t fallbackBuf[80];
+                swprintf_s(fallbackBuf, L"Tools3000_%04d%02d%02d_%02d%02d%02d_%03d_%u.png",
+                          tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                          tm.tm_hour, tm.tm_min, tm.tm_sec, static_cast<int>(ms.count()),
+                          s_dropFallbackSeq.fetch_add(1, std::memory_order_relaxed));
+                auto fallbackFile = tempDir / fallbackBuf;
+                if (tools3000::common::atomicWriteBinaryFileWithFlush(
+                        fallbackFile.wstring(), activePngPtr->data(), activePngPtr->size(), /*flushToDisk=*/false)) {
+                    dropFilePath = fallbackFile.wstring();
+                    dropFileReady = true;
+                }
+            }
+            pruneStaleClipboardTempFilesAsync(std::move(tempDir), dropFilePath);
+        }
     }
 
     cv::Mat bgrMat;
@@ -403,9 +498,9 @@ bool ClipboardUtils::copyImageToClipboard(const cv::Mat& image,
         }
     }
 
-    // 预备格式 5: CF_HDROP (文件拖拽句柄，赋予桌面与资源管理器直接 Ctrl+V 粘贴 PNG 文件能力)
+    // 预备格式 5: CF_HDROP (仅在显式开启时写入，赋予桌面与资源管理器直接 Ctrl+V 粘贴 PNG 文件能力)
     OwnedHGlobal preDropGlobal;
-    if (dropFileReady && !dropFilePath.empty()) {
+    if (wantDropFile && dropFileReady && !dropFilePath.empty()) {
         DROPFILES df{};
         df.pFiles = sizeof(DROPFILES);
         df.pt = {0, 0};
@@ -447,7 +542,7 @@ bool ClipboardUtils::copyImageToClipboard(const cv::Mat& image,
     //    整个持锁区仅做 O(1) 指针移交 SetClipboardData，绝不做任何大内存拷贝或编码解码。
     bool opened = false;
     for (int retry = 0; retry < 24; ++retry) {
-        HWND attemptOwner = (safeOwner && (retry < 14 || (retry % 2 == 0))) ? safeOwner : nullptr;
+        HWND attemptOwner = (safeOwner && (retry < 18 || (retry % 2 == 0))) ? safeOwner : nullptr;
         if (OpenClipboard(attemptOwner)) {
             opened = true;
             break;
@@ -456,7 +551,9 @@ bool ClipboardUtils::copyImageToClipboard(const cv::Mat& image,
     }
 
     if (!opened) {
-        LOG_WARN("ClipboardUtils: failed to open clipboard after 24 retries, error={}", GetLastError());
+        const DWORD lastErr = GetLastError();
+        LOG_WARN("ClipboardUtils: failed to open clipboard after 24 retries, error={}, {}",
+                 lastErr, describeClipboardOwnerForLog());
         return false;
     }
 
@@ -477,7 +574,9 @@ bool ClipboardUtils::copyImageToClipboard(const cv::Mat& image,
         } clipGuard;
 
         if (!EmptyClipboard()) {
-            LOG_WARN("ClipboardUtils: EmptyClipboard failed, error={}", GetLastError());
+            const DWORD lastErr = GetLastError();
+            LOG_WARN("ClipboardUtils: EmptyClipboard failed, error={}, {}",
+                     lastErr, describeClipboardOwnerForLog());
             return false;
         }
 
@@ -520,6 +619,9 @@ bool ClipboardUtils::copyImageToClipboard(const cv::Mat& image,
         // 只要 PNG 或 CF_DIBV5 / CF_DIB / CF_BITMAP 任一核心图像格式成功写入剪贴板即视为成功，
         // 杜绝超大图跳过未压缩 DIB 或 CreateDIBitmap 单项失败连坐导致整体报错
         if (!pngSet && !dib5Set && !dibSet && !bmpSet) {
+            const DWORD lastErr = GetLastError();
+            LOG_WARN("ClipboardUtils: SetClipboardData failed for all core image formats, error={}, {}",
+                     lastErr, describeClipboardOwnerForLog());
             return false;
         }
 
@@ -585,8 +687,8 @@ bool ClipboardUtils::copyImageToClipboard(const cv::Mat& image,
         tools3000::core::EventBus::instance().publish(bypassEv);
     }
 
-    LOG_INFO("ClipboardUtils: image copied to clipboard successfully, size={}x{}, lockMs={:.2f}, file={}",
-             image.cols, image.rows, lockHeldMs, tools3000::core::WinUtils::wstringToUtf8(dropFilePath));
+    LOG_INFO("ClipboardUtils: image copied to clipboard successfully, size={}x{}, lockMs={:.2f}, dropFile={}, file={}",
+             image.cols, image.rows, lockHeldMs, dropSet, tools3000::core::WinUtils::wstringToUtf8(dropFilePath));
     return true;
 }
 
@@ -894,6 +996,7 @@ ClipboardContentProbe ClipboardUtils::inspectClipboardContent() {
 
         const UINT formatPinMeta = RegisterClipboardFormatW(L"Tools3000_PinMetadata");
         const UINT formatPng = RegisterClipboardFormatW(L"PNG");
+        const UINT formatImagePng = RegisterClipboardFormatW(L"image/png");
         const bool hasPinMeta = (formatPinMeta != 0 && IsClipboardFormatAvailable(formatPinMeta));
 
         if (!hasPinMeta) {
@@ -903,6 +1006,7 @@ ClipboardContentProbe ClipboardUtils::inspectClipboardContent() {
                     break;
                 }
                 if ((formatPng != 0 && fmt == formatPng) ||
+                    (formatImagePng != 0 && fmt == formatImagePng) ||
                     fmt == CF_DIBV5 || fmt == CF_DIB || fmt == CF_BITMAP) {
                     probe.preferTextOverImage = false;
                     break;
@@ -978,15 +1082,21 @@ std::vector<cv::Mat> ClipboardUtils::readImagesFromClipboard(Tools3000PinMetadat
             }
         }
 
-        // 1. 优先仅拷贝 PNG 原始字节流（锁外再解码）
-        UINT formatPng = RegisterClipboardFormatW(L"PNG");
-        if (formatPng != 0 && IsClipboardFormatAvailable(formatPng)) {
-            if (HANDLE h = GetClipboardData(formatPng)) {
-                const size_t size = GlobalSize(h);
-                if (size > 0 && size <= kMaxDropImageFileBytes) {
-                    if (auto* p = static_cast<const uint8_t*>(GlobalLock(h))) {
-                        rawPngBytes.assign(p, p + size);
-                        GlobalUnlock(h);
+        // 1. 优先仅拷贝 PNG 原始字节流（兼容 "PNG" 与 Firefox/Electron/设计软件写入的 "image/png"，锁外再解码）
+        const UINT pngFormats[2] = {
+            RegisterClipboardFormatW(L"PNG"),
+            RegisterClipboardFormatW(L"image/png"),
+        };
+        for (UINT formatPng : pngFormats) {
+            if (formatPng != 0 && IsClipboardFormatAvailable(formatPng)) {
+                if (HANDLE h = GetClipboardData(formatPng)) {
+                    const size_t size = GlobalSize(h);
+                    if (size > 0 && size <= kMaxDropImageFileBytes) {
+                        if (auto* p = static_cast<const uint8_t*>(GlobalLock(h))) {
+                            rawPngBytes.assign(p, p + size);
+                            GlobalUnlock(h);
+                            break;
+                        }
                     }
                 }
             }
@@ -1022,12 +1132,16 @@ std::vector<cv::Mat> ClipboardUtils::readImagesFromClipboard(Tools3000PinMetadat
                                 const uint8_t* bits = reinterpret_cast<const uint8_t*>(p5) + headerOffset;
                                 cv::Mat bgra(hImg, w, CV_8UC4);
                                 const bool isTopDown = (p5->bV5Height < 0);
+                                const bool alphaMaskDeclared =
+                                    !(p5->bV5Compression == BI_BITFIELDS &&
+                                      p5->bV5Size >= sizeof(BITMAPV4HEADER) &&
+                                      p5->bV5AlphaMask == 0);
                                 for (int y = 0; y < hImg; ++y) {
                                     const int srcY = isTopDown ? y : (hImg - 1 - y);
                                     const uint8_t* srcRow = bits + static_cast<size_t>(srcY) * stride;
                                     uint8_t* dstRow = bgra.data + static_cast<size_t>(y) * bgra.step[0];
                                     memcpy(dstRow, srcRow, stride);
-                                    if (!dib5HasNonZeroAlpha) {
+                                    if (alphaMaskDeclared && !dib5HasNonZeroAlpha) {
                                         for (int x = 0; x < w; ++x) {
                                             if (dstRow[static_cast<size_t>(x) * 4ULL + 3ULL] != 0) {
                                                 dib5HasNonZeroAlpha = true;
@@ -1091,7 +1205,7 @@ std::vector<cv::Mat> ClipboardUtils::readImagesFromClipboard(Tools3000PinMetadat
     cv::Mat bitmapResult;
     if (!rawPngBytes.empty()) {
         try {
-            bitmapResult = cv::imdecode(rawPngBytes, cv::IMREAD_UNCHANGED);
+            bitmapResult = normalizeDecodedMat(cv::imdecode(rawPngBytes, cv::IMREAD_UNCHANGED));
         } catch (...) {
             bitmapResult.release();
         }

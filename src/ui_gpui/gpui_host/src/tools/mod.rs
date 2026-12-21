@@ -201,6 +201,14 @@ fn calculate(s: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+pub(crate) fn show_from_tray(title: &str, scratch: bool) {
+    crate::window_shell::hide_own_window_by_title(title);
+    crate::host_router::push_host_command(crate::host_router::HostUiCommand::ShowTools {
+        scratch,
+        initial: None,
+    });
+}
+
 pub(super) fn open(
     wins: Rc<RefCell<OpenWindows>>,
     scratch: bool,

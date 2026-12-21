@@ -6,6 +6,7 @@
 #include "ui/InPlaceTextReplacer.h"
 #include "ui/NativeUiHostClient.h"
 #include "ui/QuickTranslatePopupWindow.h"
+#include "ui/QuickTranslateZhConvertHelper.h"
 #include "clipboard/ClipboardManager.h"
 #include "core/commands/BuiltinCommandBus.h"
 #include "core/config/ConfigManager.h"
@@ -14,6 +15,7 @@
 #include "core/i18n/UiI18n.h"
 #include "core/ipc/MessageBridge.h"
 #include "core/logger/Logger.h"
+#include "core/stats/StatsManager.h"
 #include "core/utils/FileLocksmithEngine.h"
 #include "core/utils/QuickLookSelectionProvider.h"
 #include "core/utils/ThemeUtils.h"
@@ -377,6 +379,7 @@ void NativeSuperPanelHost::toggleAtCursor(POINT cursorPt, HWND preferredHwnd) {
 
             if (client.sendCommand("superpanel", "show", payload)) {
                 m_visible.store(true, std::memory_order_release);
+                tools3000::core::StatsManager::instance().recordFeatureUsage("use_wf");
             }
         } catch (const std::exception& ex) {
             LOG_ERROR("NativeSuperPanelHost: failed to show super panel: {}", ex.what());
@@ -500,6 +503,9 @@ void NativeSuperPanelHost::executeWorkflowWithContext(
             if (savedExternalHwnd && IsWindow(savedExternalHwnd) && GetForegroundWindow() != savedExternalHwnd) {
                 SetForegroundWindow(savedExternalHwnd);
                 Sleep(50);
+            }
+            if (QuickTranslateZhConvertHelper::dispatchPresetIfMatched(wf.id, pt, savedExternalHwnd)) {
+                return;
             }
             InPlaceTextReplacer::instance().runTransformAndReplaceAsync(
                 [wf](const std::string& selectedUtf8) {

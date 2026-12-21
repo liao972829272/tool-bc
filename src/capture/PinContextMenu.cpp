@@ -165,7 +165,9 @@ PinMenuCommand PinContextMenu::showTranslateTargetMenu(HWND ownerHwnd,
 }
 
 bool PinContextMenu::ensureGraphicsResources(float dpiScale, bool isChinese) {
-    const float safeScale = std::clamp(dpiScale > 0.0f ? dpiScale : 1.0f, 1.0f, 4.0f);
+    const float safeScale = std::clamp(dpiScale > 0.0f ? dpiScale : 1.0f,
+                                       tools3000::core::dpi::MinUserUiScale,
+                                       tools3000::core::dpi::MaxEffectiveUiScale);
 
     if (!m_d2dFactory) {
         if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, m_d2dFactory.GetAddressOf()))) {
@@ -462,18 +464,22 @@ void PinContextMenu::drawPlaneContents(ID2D1RenderTarget* rt,
                                        bool isDark,
                                        float dpiScale) {
     if (!rt) return;
-    const float s = std::clamp(dpiScale > 0.0f ? dpiScale : 1.0f, 1.0f, 4.0f);
+    const float s = std::clamp(dpiScale > 0.0f ? dpiScale : 1.0f,
+                               tools3000::core::dpi::MinUserUiScale,
+                               tools3000::core::dpi::MaxEffectiveUiScale);
     const auto pal = FloatingGlassBar::resolveThemePalette(isDark);
 
     // 1. 微晶玻璃浮岛底板（含按 DPI 等比缩放的多层柔和阴影 + 1px 顶部微晶高光边，杜绝 175%+ 高分屏圆角 alpha=0 穿透）
     FloatingGlassBar::drawGlassPanel(
         rt, plane.layout.panelRect, PinContextMenuMetrics::kPanelCornerRadiusDip * s, pal.isDark, s);
 
-    ComPtr<ID2D1SolidColorBrush> textPrimaryBr, textSecondaryBr, textMutedBr;
+    ComPtr<ID2D1SolidColorBrush> textPrimaryBr, iconDefaultBr, iconHoverBr, textSecondaryBr, textMutedBr;
     ComPtr<ID2D1SolidColorBrush> accentBr, accentSoftBr, accentBorderBr, accentTextBr;
     ComPtr<ID2D1SolidColorBrush> hoverBr, dividerBr, dangerBgBr, dangerTextBr, whiteBr;
 
     rt->CreateSolidColorBrush(pal.textPrimary, textPrimaryBr.GetAddressOf());
+    rt->CreateSolidColorBrush(pal.iconDefault, iconDefaultBr.GetAddressOf());
+    rt->CreateSolidColorBrush(pal.iconHover, iconHoverBr.GetAddressOf());
     rt->CreateSolidColorBrush(pal.textSecondary, textSecondaryBr.GetAddressOf());
     rt->CreateSolidColorBrush(pal.textMuted, textMutedBr.GetAddressOf());
     rt->CreateSolidColorBrush(pal.accent, accentBr.GetAddressOf());
@@ -510,7 +516,8 @@ void PinContextMenu::drawPlaneContents(ID2D1RenderTarget* rt,
 
             ID2D1Brush* fgBrush = active
                 ? (accentTextBr ? accentTextBr.Get() : textPrimaryBr.Get())
-                : textPrimaryBr.Get();
+                : (hovered && iconHoverBr ? iconHoverBr.Get()
+                    : (iconDefaultBr ? iconDefaultBr.Get() : textPrimaryBr.Get()));
 
             const float iconSz = PinContextMenuMetrics::kHeaderIconSizeDip * s;
             const float cx = (rc.left + rc.right) * 0.5f;
@@ -610,8 +617,9 @@ void PinContextMenu::drawPlaneContents(ID2D1RenderTarget* rt,
                 continue;
             }
 
-            const bool isHovered = (static_cast<int>(i) == plane.hoveredItemIndex) ||
-                                   (static_cast<int>(i) == plane.openSubmenuParentIndex);
+            const bool isHovered = !item.isDisabled &&
+                                   ((static_cast<int>(i) == plane.hoveredItemIndex) ||
+                                    (static_cast<int>(i) == plane.openSubmenuParentIndex));
             const bool isDangerHover = isHovered && item.isDanger;
 
             if (isHovered) {
@@ -665,9 +673,11 @@ void PinContextMenu::drawPlaneContents(ID2D1RenderTarget* rt,
                 const D2D1_RECT_F icRc = D2D1::RectF(
                     leadCenterX - icHalf, rowCenterY - icHalf,
                     leadCenterX + icHalf, rowCenterY + icHalf);
-                ID2D1Brush* icBr = isDangerHover
-                    ? (dangerTextBr ? dangerTextBr.Get() : textPrimaryBr.Get())
-                    : (isHovered ? textPrimaryBr.Get() : textSecondaryBr.Get());
+                ID2D1Brush* icBr = item.isDisabled
+                    ? textMutedBr.Get()
+                    : (isDangerHover
+                        ? (dangerTextBr ? dangerTextBr.Get() : textPrimaryBr.Get())
+                        : (isHovered ? textPrimaryBr.Get() : textSecondaryBr.Get()));
                 CaptureVectorIcons::renderIcon(rt, m_d2dFactory.Get(), item.icon, icRc, icBr, s * 0.94f);
             }
 
@@ -701,9 +711,11 @@ void PinContextMenu::drawPlaneContents(ID2D1RenderTarget* rt,
             // 主标题与内联微晶状态徽章（如 125% / 反色 / 4 张）
             const float labelLeft = rowRc.left + PinContextMenuMetrics::kItemIconLeadWidthDip * s + 4.0f * s;
             const float labelMaxRight = (std::max)(labelLeft + 24.0f * s, rightCursorX);
-            ID2D1Brush* lblBr = isDangerHover
-                ? (dangerTextBr ? dangerTextBr.Get() : textPrimaryBr.Get())
-                : (item.isChecked && accentTextBr ? accentTextBr.Get() : textPrimaryBr.Get());
+            ID2D1Brush* lblBr = item.isDisabled
+                ? textMutedBr.Get()
+                : (isDangerHover
+                    ? (dangerTextBr ? dangerTextBr.Get() : textPrimaryBr.Get())
+                    : (item.isChecked && accentTextBr ? accentTextBr.Get() : textPrimaryBr.Get()));
             IDWriteTextFormat* lblFmt = (item.isChecked && m_itemLabelBoldFmt) ? m_itemLabelBoldFmt.Get() : m_itemLabelFmt.Get();
 
             float badgeWidthTotal = 0.0f;
@@ -829,7 +841,9 @@ cv::Mat PinContextMenu::renderPreviewBitmap(const PinContextMenuData& menuData,
                                             int hoveredHeaderBtn,
                                             int hoveredItemIdx,
                                             bool forceDarkTheme) {
-    const float safeScale = std::clamp(dpiScale > 0.0f ? dpiScale : 1.0f, 1.0f, 4.0f);
+    const float safeScale = std::clamp(dpiScale > 0.0f ? dpiScale : 1.0f,
+                                       tools3000::core::dpi::MinUserUiScale,
+                                       tools3000::core::dpi::MaxEffectiveUiScale);
     if (!ensureGraphicsResources(safeScale, true)) return {};
 
     const PinContextMenuData* prevRoot = m_activeRootData;
@@ -1368,7 +1382,9 @@ PinMenuCommand PinContextMenu::runModalMenu(HWND ownerHwnd,
 
     HMONITOR hMon = MonitorFromPoint(anchorScreenPt, MONITOR_DEFAULTTONEAREST);
     m_workArea = tools3000::core::dpi::workArea(hMon);
-    m_dpiScale = std::clamp(tools3000::core::dpi::scaleForMonitor(hMon), 1.0f, 4.0f);
+    m_dpiScale = std::clamp(tools3000::core::WinUtils::getUiScaleForMonitor(hMon),
+                            tools3000::core::dpi::MinUserUiScale,
+                            tools3000::core::dpi::MaxEffectiveUiScale);
     m_activeRootData = &rootData;
     m_activeSnapshot = snapshot;
     m_currentOpacity = rootData.initialOpacity;
@@ -1448,6 +1464,7 @@ PinMenuCommand PinContextMenu::runModalMenu(HWND ownerHwnd,
         m_selectedCommand.action != PinMenuAction::CloseAllPins &&
         m_selectedCommand.action != PinMenuAction::GroupCloseCurrent &&
         m_selectedCommand.action != PinMenuAction::GroupRenameCurrent &&
+        m_selectedCommand.action != PinMenuAction::EditNote &&
         m_selectedCommand.action != PinMenuAction::EditMarkup) {
         SetFocus(ownerHwnd);
     }

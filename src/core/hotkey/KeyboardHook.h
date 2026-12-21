@@ -70,6 +70,9 @@ public:
     /// 文件对话框 / 资源管理器直接打字唤起内嵌搜索拦截器（按需挂载，位于 QuickLook 空格预览之后，平时 1ns 原子读跳过）
     void setDirectTypeInterceptor(std::function<bool(const KBDLLHOOKSTRUCT& data, WPARAM wParam)> interceptor);
 
+    /// 资源管理器直接打字直唤完整全局搜索拦截器（独立于对话框助手内嵌小条，位于其后且 1ns 原子读跳过）
+    void setExplorerDirectTypeInterceptor(std::function<bool(const KBDLLHOOKSTRUCT& data, WPARAM wParam)> interceptor);
+
     /// 注入无害虚拟键码 (0xE8) 抑制松开 Win 键时误弹 Windows 开始菜单（PowerToys / AutoHotkey 行业标准）
     static void suppressWinStartMenu() noexcept;
 
@@ -89,15 +92,35 @@ public:
     static constexpr uint8_t kModMaskShift = 0x04;
     static constexpr uint8_t kModMaskWin   = 0x08;
 
-    /// 物理修饰键 8 位位图常量（与 m_physicalModBits 布局单一事实源对齐）
-    static constexpr uint8_t kPhysBitLCtrl  = 0x01;
-    static constexpr uint8_t kPhysBitRCtrl  = 0x02;
-    static constexpr uint8_t kPhysBitLAlt   = 0x04;
-    static constexpr uint8_t kPhysBitRAlt   = 0x08;
-    static constexpr uint8_t kPhysBitLShift = 0x10;
-    static constexpr uint8_t kPhysBitRShift = 0x20;
-    static constexpr uint8_t kPhysBitLWin   = 0x40;
-    static constexpr uint8_t kPhysBitRWin   = 0x80;
+    /// 物理修饰键 8 位位图常量（复用 HotkeyPolicy.h 单一事实源，与 HotkeyDef::modSideMask 及 m_physicalModBits 对齐）
+    static constexpr uint8_t kPhysBitLCtrl  = kModSideBitLCtrl;
+    static constexpr uint8_t kPhysBitRCtrl  = kModSideBitRCtrl;
+    static constexpr uint8_t kPhysBitLAlt   = kModSideBitLAlt;
+    static constexpr uint8_t kPhysBitRAlt   = kModSideBitRAlt;
+    static constexpr uint8_t kPhysBitLShift = kModSideBitLShift;
+    static constexpr uint8_t kPhysBitRShift = kModSideBitRShift;
+    static constexpr uint8_t kPhysBitLWin   = kModSideBitLWin;
+    static constexpr uint8_t kPhysBitRWin   = kModSideBitRWin;
+
+    /// 安全自愈时间窗常量（单一事实源）
+    static constexpr uint64_t kSoftReleaseWindowMs = 1500;
+    static constexpr uint64_t kPhysicalModStaleHealMs = 150;
+    static constexpr uint64_t kConsumedContextVkTtlMs = 1500;
+
+    /// 纯算法：判定进程可执行路径/文件名是否属于 Tools3000 自身录键宿主（Tools3000.exe / Tools3000_GpuiHost.exe）
+    static bool isTools3000CaptureProcessName(std::wstring_view imagePathOrName) noexcept;
+
+    /// 纯算法：判定上下文快捷键已消费键码记录是否仍在 TTL 有效期内（超时自动自愈防吞后续打字）
+    static bool isConsumedContextVkAlive(uint64_t consumedTickMs, uint64_t nowTickMs) noexcept;
+
+    /// 纯算法：计算需无条件自愈清零的陈旧物理修饰键位图（逻辑松开超过 150ms 即自愈，绝不被软释放掩码抑制 30 秒）
+    static uint8_t computeStalePhysicalModBitsToHeal(
+        uint8_t curPhysBits,
+        uint8_t liveLogicalMask,
+        uint8_t softReleasedMask,
+        uint64_t nowTickMs,
+        uint64_t softReleasedTickMs,
+        uint64_t lastPhysicalModDownTickMs) noexcept;
 
     /// 通知钩子引擎：以下修饰键因我方 SendInput 合成（如粘贴队列或键盘映射）被临时软弹起，
     /// 在用户物理松开前保持其物理真态参与钩子热键与改键连射判定（绝不漏出裸字母、绝不激活菜单栏）。
@@ -149,7 +172,11 @@ public:
 
     /// 注册由底层键盘钩子接管的快捷键 (针对 F1/F3 等系统抢占热键或单功能键)
     /// @param highPriority true 表示瞬态高优先上下文热键（如长截图运行期热键），同键撞车时严格优先于普通全局钩子热键
-    bool registerHookHotkey(int id, const HotkeyDef& def, const std::string& name, HotkeyCallback cb, bool highPriority = false);
+    /// @param allowDuringFullscreen true 表示该钩子热键已通过全屏分级放行/豁免，在全屏游戏免打扰期间仍允许触发
+    bool registerHookHotkey(int id, const HotkeyDef& def, const std::string& name, HotkeyCallback cb, bool highPriority = false, bool allowDuringFullscreen = false);
+
+    /// 动态更新已注册钩子热键在全屏挂起期间的放行标记
+    void setHookHotkeyAllowDuringFullscreen(int id, bool allow);
 
     /// 注销底层键盘钩子接管的快捷键
     void unregisterHookHotkey(int id);
@@ -178,6 +205,10 @@ public:
     void setScrollCaptureOverlayVisible(bool visible) noexcept;
     bool isAnyCaptureOverlayVisible() const noexcept;
 
+    /// 屏幕实时画图绘画态原子标记：绘画期间供鼠标水波纹/流光/双击 Ctrl 聚光灯 1ns 零锁自动静默（穿透态复位放行）
+    void setScreenAnnotatorDrawing(bool drawing) noexcept;
+    bool isScreenAnnotatorDrawing() const noexcept;
+
     /// 受控自动化测试按键注入入口（严格仅在 TOOLS3000_ALLOW_INJECTED_KEYBOARD=1 时生效，供无活动输入桌面的后台 CI 会话驱动完整回显管线）
     bool injectTestKeyEvent(DWORD vkCode, UINT scanCode, bool isKeyUp, DWORD flags = LLKHF_INJECTED);
 
@@ -188,6 +219,7 @@ private:
     static LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
     void inputThreadWorker(HANDLE readyEvent);
     void reclaimRetiredCallbacksLocked() noexcept;
+    void rebuildHookHotkeyIndicesLocked() noexcept;
 
     struct HookHotkeyEntry {
         int id = 0;
@@ -195,6 +227,7 @@ private:
         std::string name;
         HotkeyCallback callback;
         bool highPriority = false;
+        bool allowDuringFullscreen = false;
     };
 
     using KeycastCallbackFn = std::function<void(const std::string&)>;
@@ -227,6 +260,7 @@ private:
     std::atomic<bool> m_recordingMode{false};
     std::atomic<bool> m_captureOverlayVisible{false};
     std::atomic<bool> m_scrollCaptureOverlayVisible{false};
+    std::atomic<bool> m_screenAnnotatorDrawing{false};
     std::atomic<bool> m_realLCtrlDown{false};
     std::atomic<bool> m_realRCtrlDown{false};
     std::atomic<bool> m_syntheticAltGrCtrlDown{false};
@@ -235,6 +269,7 @@ private:
     // 被我方 SendInput 临时软释放的修饰键掩码（仅在对应物理位仍为 1 且处于有效时间窗内时生效）
     std::atomic<uint8_t> m_softReleasedModMask{0};
     std::atomic<uint64_t> m_softReleasedTickMs{0};
+    std::atomic<uint64_t> m_lastPhysicalModDownTickMs{0};
     std::atomic<uint8_t> m_testModifierMask{0}; // 0x01:Ctrl, 0x02:Alt, 0x04:Shift, 0x08:Win
     std::atomic<uint8_t> m_filterMode{0}; // 0: smart_shortcuts, 1: all_keys, 2: shortcuts_only
     std::atomic<bool> m_includeFunctionKeys{false};
@@ -257,7 +292,7 @@ private:
     std::unique_ptr<ContextPriorityInterceptorFn> m_contextPriorityInterceptorHolder;
     std::vector<std::unique_ptr<ContextPriorityInterceptorFn>> m_retiredContextPriorityInterceptors;
     std::atomic<bool> m_hasConsumedContextVk{false};
-    std::unordered_set<DWORD> m_consumedContextVks;
+    std::unordered_map<DWORD, uint64_t> m_consumedContextVks;
     std::mutex m_contextConsumeMutex;
     std::atomic<uint64_t> m_packedSearchPreviewShortcut{0};
 
@@ -285,6 +320,10 @@ private:
     std::unique_ptr<DirectTypeInterceptorFn> m_directTypeInterceptorHolder;
     std::vector<std::unique_ptr<DirectTypeInterceptorFn>> m_retiredDirectTypeInterceptors;
 
+    std::atomic<DirectTypeInterceptorFn*> m_explorerDirectTypeInterceptorPtr{nullptr};
+    std::unique_ptr<DirectTypeInterceptorFn> m_explorerDirectTypeInterceptorHolder;
+    std::vector<std::unique_ptr<DirectTypeInterceptorFn>> m_retiredExplorerDirectTypeInterceptors;
+
     mutable std::mutex m_callbackMutex;
     std::atomic<bool> m_hasNativeCaptureConsumedVks{false};
     std::unordered_map<DWORD, uint64_t> m_nativeCaptureConsumedVks;
@@ -296,7 +335,9 @@ private:
     std::atomic<bool> m_comboTriggered{false};
 
     std::atomic<bool> m_hasHookHotkeys{false};
+    std::atomic<bool> m_hasFullscreenAllowedHookHotkeys{false};
     std::atomic<uint8_t> m_doubleTapMask{0};
+    std::atomic<uint8_t> m_fullscreenAllowedDoubleTapMask{0};
     std::atomic<bool> m_doubleTapMouseAbort{false};
     std::atomic<bool> m_doubleTapResetPending{false};
     std::atomic<uint64_t> m_lastSeenSidecarAltComboSeq{0};

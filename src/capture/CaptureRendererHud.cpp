@@ -40,6 +40,97 @@ namespace tools3000::capture {
 
 using namespace renderer_detail;
 
+namespace {
+
+/// 在标注层最顶层绘制全标注智能橡皮擦（高对比黑白双环圆形笔刷光标）或自由涂抹画笔实时半径圈
+void renderEraserAndBrushCursorOverlay(ID2D1RenderTarget* rt,
+                                       const CaptureState& state,
+                                       const D2D1_RECT_F& activeSelectionRect,
+                                       float radiusScale) {
+    if (!rt) return;
+    if (!state.isMarkupToolActive ||
+        state.isManipulating ||
+        state.isAdjustingSelection ||
+        state.isDraggingToolbar ||
+        state.isSizeMenuOpen ||
+        state.dropdownMenu.type != DropdownType::None ||
+        state.stylePopover.type != StylePopoverType::None ||
+        state.sliderPopup.type != SliderPopupType::None ||
+        state.openSubmenu != SubmenuType::None) {
+        return;
+    }
+
+    const bool showEraserRing = (state.currentTool == MarkupTool::Eraser);
+    const bool showEffectBrushRing =
+        state.effectFreehandMode &&
+        (state.currentTool == MarkupTool::Mosaic ||
+         state.currentTool == MarkupTool::Blur ||
+         state.currentTool == MarkupTool::Inpaint);
+    if (!showEraserRing && !showEffectBrushRing) {
+        return;
+    }
+
+    const float cx = static_cast<float>(state.currentCursor.x);
+    const float cy = static_cast<float>(state.currentCursor.y);
+    const auto inRect = [&](const D2D1_RECT_F& r) {
+        return r.right > r.left && cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom;
+    };
+    if (!inRect(activeSelectionRect) ||
+        inRect(state.primaryToolbarRect) ||
+        inRect(state.secondaryToolbarRect) ||
+        inRect(state.selectionSideRect) ||
+        inRect(state.sizeHudRect) ||
+        (state.qrResultPopup.visible && inRect(state.qrResultPopup.panelRect))) {
+        return;
+    }
+    if (state.isLongImageMode() &&
+        (!inRect(state.longCanvas.stageRect) ||
+         inRect(state.longCanvas.topHeaderRect) ||
+         inRect(state.longCanvas.minimapPanelRect))) {
+        return;
+    }
+
+    const float safeScale = (std::max)(0.1f, radiusScale);
+    const float radius = (showEraserRing
+        ? static_cast<float>(std::clamp(state.eraserRadius, 8, 60))
+        : (static_cast<float>(std::clamp(state.effectBrushWidth, 8, 64)) * 0.5f)) * safeScale;
+
+    if (showEraserRing) {
+        const D2D1_POINT_2F centerPt = D2D1::Point2F(cx, cy);
+        const D2D1_ELLIPSE innerEll = D2D1::Ellipse(centerPt, radius, radius);
+        const D2D1_ELLIPSE outerEll = D2D1::Ellipse(centerPt, radius + 1.15f, radius + 1.15f);
+
+        ComPtr<ID2D1SolidColorBrush> fillBr, darkBr, whiteBr;
+        rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f), fillBr.GetAddressOf());
+        rt->CreateSolidColorBrush(
+            D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.72f), darkBr.GetAddressOf());
+        rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f), whiteBr.GetAddressOf());
+
+        if (fillBr) rt->FillEllipse(innerEll, fillBr.Get());
+        if (darkBr) rt->DrawEllipse(outerEll, darkBr.Get(), 1.5f);
+        if (whiteBr) rt->DrawEllipse(innerEll, whiteBr.Get(), 1.25f);
+        // 中心极克制 1.5px 准星小点（外炭黑底衬 + 纯白核，纯黑纯白底均锐利可见）
+        if (darkBr) rt->FillEllipse(D2D1::Ellipse(centerPt, 1.5f, 1.5f), darkBr.Get());
+        if (whiteBr) rt->FillEllipse(D2D1::Ellipse(centerPt, 0.85f, 0.85f), whiteBr.Get());
+        return;
+    }
+
+    const D2D1_ELLIPSE ell = D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius);
+    ComPtr<ID2D1SolidColorBrush> fillBr, haloBr, ringBr;
+    rt->CreateSolidColorBrush(
+        state.currentTool == MarkupTool::Inpaint
+            ? D2D1::ColorF(0.16f, 0.80f, 0.56f, 0.14f)
+            : D2D1::ColorF(0.23f, 0.51f, 0.96f, 0.14f),
+        fillBr.GetAddressOf());
+    rt->CreateSolidColorBrush(D2D1::ColorF(0.05f, 0.08f, 0.14f, 0.65f), haloBr.GetAddressOf());
+    rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.94f), ringBr.GetAddressOf());
+    if (fillBr) rt->FillEllipse(ell, fillBr.Get());
+    if (haloBr) rt->DrawEllipse(ell, haloBr.Get(), 2.6f);
+    if (ringBr) rt->DrawEllipse(ell, ringBr.Get(), 1.3f);
+}
+
+} // namespace
+
 void CaptureRenderer::drawDynamicMagnifier(CaptureState& state) {
     if (!m_renderTarget || !hasScreenContent() || !m_d2dFactory) return;
     if (!state.isMarkupToolActive || state.currentTool != MarkupTool::Magnifier) return;
@@ -1123,7 +1214,7 @@ void CaptureRenderer::drawCrosshair(float x, float y, CaptureState* pState) {
             auto badgeRect = D2D1::RectF(badgeX, badgeY, badgeX + badgeW, badgeY + badgeH);
             auto badgeRound = D2D1::RoundedRect(badgeRect, 6.0f * scale, 6.0f * scale);
 
-            const auto pal = FloatingGlassBar::resolveHudPalette();
+            const auto pal = FloatingGlassBar::resolveThemePalette();
             Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> shadowBrush, bgBrush, borderBrush, textBrush, colorChipBrush;
             m_renderTarget->CreateSolidColorBrush(
                 D2D1::ColorF(0.06f, 0.09f, 0.16f, pal.isDark ? 0.24f : 0.09f), shadowBrush.GetAddressOf());
@@ -1268,13 +1359,17 @@ void CaptureRenderer::updateShortcutHintAvoidance(const CaptureState& state) {
 }
 
 bool CaptureRenderer::sampleScreenColor(int x, int y, int& r, int& g, int& b, CaptureState& state) const {
-    if (state.frozenScreen.empty()) return false;
-    if (x < 0 || y < 0 || x >= state.frozenScreen.cols || y >= state.frozenScreen.rows) return false;
-    if (state.frozenScreen.channels() == 4) {
-        const cv::Vec4b& px = state.frozenScreen.at<cv::Vec4b>(y, x);
+    const cv::Mat& base = state.activeBaseImage();
+    if (base.empty()) return false;
+    const POINT org = state.activeBaseOrigin();
+    const int lx = x - org.x;
+    const int ly = y - org.y;
+    if (lx < 0 || ly < 0 || lx >= base.cols || ly >= base.rows) return false;
+    if (base.channels() == 4) {
+        const cv::Vec4b& px = base.at<cv::Vec4b>(ly, lx);
         b = px[0]; g = px[1]; r = px[2];
-    } else if (state.frozenScreen.channels() == 3) {
-        const cv::Vec3b& px = state.frozenScreen.at<cv::Vec3b>(y, x);
+    } else if (base.channels() == 3) {
+        const cv::Vec3b& px = base.at<cv::Vec3b>(ly, lx);
         b = px[0]; g = px[1]; r = px[2];
     } else {
         return false;
@@ -1441,7 +1536,7 @@ void CaptureRenderer::drawLongCanvasTopHeader(const D2D1_RECT_F& docSelRect, Cap
     state.longCanvas.topHeaderRect = headerRect;
 
     const auto pal = FloatingGlassBar::resolveThemePalette();
-    drawGlassPanel(headerRect, 11.0f * scale, false);
+    drawGlassPanel(headerRect, 12.0f * scale, false);
 
     ComPtr<ID2D1SolidColorBrush> priText, secText, chipBg, chipHoverBg, chipBorder, accentText, disabledText, dividerBr;
     m_renderTarget->CreateSolidColorBrush(pal.primaryText, priText.GetAddressOf());
@@ -1486,11 +1581,8 @@ void CaptureRenderer::drawLongCanvasTopHeader(const D2D1_RECT_F& docSelRect, Cap
     }
     curX += sizeW + 7.0f * scale;
 
-    if (dividerBr) {
-        m_renderTarget->DrawLine(D2D1::Point2F(curX, barTop + 9.0f * scale),
-                                 D2D1::Point2F(curX, barTop + barH - 9.0f * scale),
-                                 dividerBr.Get(), 1.0f * scale);
-    }
+    FloatingGlassBar::drawSeparator(
+        m_renderTarget.Get(), curX, barTop + 9.0f * scale, barTop + barH - 9.0f * scale, 1.0f, pal.isDark);
     curX += 7.0f * scale;
 
     state.longCanvas.hoveredHeaderBtn = -1;
@@ -1569,18 +1661,14 @@ void CaptureRenderer::drawLongCanvasMinimap(const D2D1_RECT_F& docSelRect, Captu
     }
 
     const auto pal = FloatingGlassBar::resolveThemePalette();
-    ComPtr<ID2D1SolidColorBrush> panelBg, panelBorder, trimMaskBr, cropBarBr, viewFillBr, viewBorderBr;
-    m_renderTarget->CreateSolidColorBrush(pal.panelBg, panelBg.GetAddressOf());
-    m_renderTarget->CreateSolidColorBrush(pal.panelBorder, panelBorder.GetAddressOf());
+    ComPtr<ID2D1SolidColorBrush> trimMaskBr, cropBarBr, viewFillBr, viewBorderBr;
     m_renderTarget->CreateSolidColorBrush(D2D1::ColorF(0.03f, 0.05f, 0.09f, 0.72f), trimMaskBr.GetAddressOf());
     m_renderTarget->CreateSolidColorBrush(pal.accent, cropBarBr.GetAddressOf());
     m_renderTarget->CreateSolidColorBrush(pal.accentSoftBg, viewFillBr.GetAddressOf());
     m_renderTarget->CreateSolidColorBrush(
         pal.isDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f) : pal.accentText, viewBorderBr.GetAddressOf());
 
-    const auto panelRound = D2D1::RoundedRect(panel, 11.0f * scale, 11.0f * scale);
-    if (panelBg) m_renderTarget->FillRoundedRectangle(panelRound, panelBg.Get());
-    if (panelBorder) m_renderTarget->DrawRoundedRectangle(panelRound, panelBorder.Get(), 1.0f * scale);
+    FloatingGlassBar::drawGlassPanel(m_renderTarget.Get(), panel, 12.0f * scale, pal.isDark, scale);
 
     const int topRow = std::clamp(static_cast<int>(std::lround(docSelRect.top)), 0, state.longCanvas.docHeight);
     const int botRow = std::clamp(static_cast<int>(std::lround(docSelRect.bottom)), topRow, state.longCanvas.docHeight);
@@ -1893,6 +1981,8 @@ void CaptureRenderer::renderLongImageStudio(CaptureState& state) {
         selScreenRect, effRadiusScreen, state.effectiveCornerRadius(), scale, state.isAdjustingCornerRadius,
         state.cornerDragStartPos, selectionCornerCursor, 64.0f, state.cornerDragIndex);
 
+    renderEraserAndBrushCursorOverlay(m_renderTarget.Get(), state, selScreenRect, z);
+
     m_renderTarget->PopAxisAlignedClip();
 
     // 3. 实时光学放大镜瞄准器 + 顶部快捷导航舱 + 右侧全景缩略导航条 + 全功能标准主/副/侧边工具栏
@@ -1915,8 +2005,9 @@ void CaptureRenderer::renderLongImageStudio(CaptureState& state) {
 void CaptureRenderer::render(CaptureState& state) {
     if (!m_renderTarget && m_hwnd && IsWindow(m_hwnd)) {
         if (!createRenderResources(state)) return;
-        if (!state.frozenScreen.empty()) {
-            updateScreenBitmap(state.frozenScreen);
+        const cv::Mat& activeImg = state.activeBaseImage();
+        if (!activeImg.empty()) {
+            updateScreenBitmap(activeImg);
         }
         if (state.historyMode) {
             updateHistoryBitmap(state);
@@ -1929,19 +2020,38 @@ void CaptureRenderer::render(CaptureState& state) {
         if (hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
             LOG_WARN("CaptureRenderer: EndDraw device lost (hr=0x{:08X}), scheduling target recovery", static_cast<uint32_t>(hr));
             const HWND savedHwnd = m_hwnd;
+            const bool savedLayered = m_useLayeredDcTarget;
             releaseWindowResources();
             m_hwnd = savedHwnd;
+            m_useLayeredDcTarget = savedLayered;
             m_markupCacheDirty = true;
             m_needsRender = true;
-            if (m_hwnd && IsWindow(m_hwnd)) {
-                InvalidateRect(m_hwnd, nullptr, FALSE);
-            }
+            invalidate();
         }
     };
 
     applyThemeColors();
-    m_renderTarget->BeginDraw();
-    m_renderTarget->Clear(D2D1::ColorF(0, 0, 0, 0));
+    if (m_useLayeredDcTarget) {
+        if (!beginLayeredFrame(state)) return;
+    } else {
+        m_lastFloatingToastRect = {};
+        m_renderTarget->BeginDraw();
+        m_renderTarget->Clear(D2D1::ColorF(0, 0, 0, 0));
+    }
+
+    auto finishFrame = [&]() {
+        recoverFromDeviceLoss(m_useLayeredDcTarget ? commitLayeredFrame(state) : m_renderTarget->EndDraw());
+    };
+
+    const FloatingGlassBar::GlassBackdropContext glassBackdropCtx{
+        m_d2dFactory.Get(),
+        m_blurredBackdropBitmap.Get(),
+        m_renderTarget->GetSize(),
+    };
+    const FloatingGlassBar::ScopedGlassBackdrop glassBackdropScope(
+        (m_blurredBackdropBitmap && !state.historyMode && !state.isLongImageMode())
+            ? &glassBackdropCtx
+            : nullptr);
 
     if (state.isLongImageMode()) {
         renderLongImageStudio(state);
@@ -2038,23 +2148,30 @@ void CaptureRenderer::render(CaptureState& state) {
         return;
     }
 
-    // 绘制冻结的屏幕（单纹理快路径或超宽多 4K / 8192 上限显卡二维瓦片回退）
-    if (m_screenBitmap) {
-        auto size = m_renderTarget->GetSize();
-        m_renderTarget->DrawBitmap(m_screenBitmap.Get(),
-                                   D2D1::RectF(0, 0, size.width, size.height));
-    } else if (!m_screenTiles.empty() && m_screenTilesW > 0 && m_screenTilesH > 0) {
-        auto size = m_renderTarget->GetSize();
-        const D2D1_RECT_F fullDst = D2D1::RectF(0.0f, 0.0f, size.width, size.height);
-        const D2D1_RECT_F fullSrc = D2D1::RectF(
-            0.0f, 0.0f, static_cast<float>(m_screenTilesW), static_cast<float>(m_screenTilesH));
-        drawTiledRegion(m_screenTiles, m_screenTilesW, m_screenTilesH,
-                        fullDst, fullSrc, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    // 绘制冻结的屏幕（单纹理快路径或超宽多 4K / 8192 上限显卡二维瓦片回退；非模态贴图编辑保持桌面 100% 透明不铺底）
+    if (!state.modelessPinEdit) {
+        if (m_screenBitmap) {
+            auto size = m_renderTarget->GetSize();
+            m_renderTarget->DrawBitmap(m_screenBitmap.Get(),
+                                       D2D1::RectF(0, 0, size.width, size.height));
+        } else if (!m_screenTiles.empty() && m_screenTilesW > 0 && m_screenTilesH > 0) {
+            auto size = m_renderTarget->GetSize();
+            const D2D1_RECT_F fullDst = D2D1::RectF(0.0f, 0.0f, size.width, size.height);
+            const D2D1_RECT_F fullSrc = D2D1::RectF(
+                0.0f, 0.0f, static_cast<float>(m_screenTilesW), static_cast<float>(m_screenTilesH));
+            drawTiledRegion(m_screenTiles, m_screenTilesW, m_screenTilesH,
+                            fullDst, fullSrc, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
     }
 
     state.loupeHudRect = D2D1::RectF(0, 0, 0, 0);
     state.hierarchyBadgeRect = D2D1::RectF(0, 0, 0, 0);
 
+    if (state.collage.active()) {
+        drawCollage(state);
+        recoverFromDeviceLoss(m_renderTarget->EndDraw());
+        return;
+    }
     if ((int)state.state.load() == (int)OverlayState::Selecting && state.dragging) {
         // 正在拖拽选区
         float x1 = static_cast<float>(std::min(state.dragStart.x, state.dragEnd.x));
@@ -2063,7 +2180,11 @@ void CaptureRenderer::render(CaptureState& state) {
         float y2 = static_cast<float>(std::max(state.dragStart.y, state.dragEnd.y));
 
         D2D1_RECT_F selRect = D2D1::RectF(x1, y1, x2, y2);
-        drawDimOverlay(selRect, state);
+        if (state.modelessPinEdit) {
+            drawModelessPinBackdrop(selRect, state);
+        } else {
+            drawDimOverlay(selRect, state);
+        }
         if (state.beautyShell.enabled && state.mode != OverlayMode::RecordRegion) {
             drawBeautyShellPreview(selRect, state);
         }
@@ -2080,7 +2201,11 @@ void CaptureRenderer::render(CaptureState& state) {
         float y2 = static_cast<float>(std::max(state.dragStart.y, state.dragEnd.y));
 
         D2D1_RECT_F selRect = D2D1::RectF(x1, y1, x2, y2);
-        drawDimOverlay(selRect, state);
+        if (state.modelessPinEdit) {
+            drawModelessPinBackdrop(selRect, state);
+        } else {
+            drawDimOverlay(selRect, state);
+        }
 
         // 如果启用了美化外壳模式，必须在标注之前绘制底板与圆角原图，作为底层画布，绝不可覆盖标注！
         if (state.beautyShell.enabled && state.mode != OverlayMode::RecordRegion) {
@@ -2096,6 +2221,9 @@ void CaptureRenderer::render(CaptureState& state) {
 
         drawSmartAlignmentGuides(selRect, state);
         drawSelection(selRect, state);
+
+        renderEraserAndBrushCursorOverlay(m_renderTarget.Get(), state, selRect, 1.0f);
+
         drawSizeInfo(selRect, state);
         drawQrChip(selRect, state);
         drawToolbar(selRect, state);
@@ -2260,7 +2388,7 @@ void CaptureRenderer::render(CaptureState& state) {
                         alphaMultiplier = static_cast<float>(remaining) / 300.0f;
                     }
 
-                    const auto pal = FloatingGlassBar::resolveHudPalette();
+                    const auto pal = FloatingGlassBar::resolveThemePalette();
                     const float badgeRadius = 9.5f * scale;
                     ComPtr<ID2D1SolidColorBrush> badgeShadow, badgeBg, badgeBorder, badgeDot;
                     m_renderTarget->CreateSolidColorBrush(
@@ -2344,7 +2472,7 @@ void CaptureRenderer::render(CaptureState& state) {
     // 渲染微晶浮层数值反馈 (Toast)
     drawFloatingToast(state);
 
-    recoverFromDeviceLoss(m_renderTarget->EndDraw());
+    finishFrame();
 }
 
 void CaptureRenderer::drawRecordModeDock(CaptureState& state) {

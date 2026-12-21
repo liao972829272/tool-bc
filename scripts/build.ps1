@@ -222,11 +222,21 @@ function Invoke-BuildArch {
         $BuiltBinDir = Join-Path $BuildDir "bin"
     }
     $RustTargetTriple = if ($TargetArch -eq "arm64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
-    $GpuiReleaseCandidates = @(
-        (Join-Path $ProjectRoot "src\ui_gpui\target\$RustTargetTriple\release\Tools3000_GpuiHost.exe"),
-        (Join-Path $ProjectRoot "src\ui_gpui\target\release\Tools3000_GpuiHost.exe")
-    )
-    $GpuiReleaseExe = $GpuiReleaseCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    $HostArchLower = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) { "arm64" } else { "x64" }
+    $GpuiReleaseCandidates = if ($TargetArch -ne $HostArchLower) {
+        @((Join-Path $ProjectRoot "target\$RustTargetTriple\release\Tools3000_GpuiHost.exe"))
+    } else {
+        @(
+            (Join-Path $ProjectRoot "target\release\Tools3000_GpuiHost.exe"),
+            (Join-Path $ProjectRoot "target\$RustTargetTriple\release\Tools3000_GpuiHost.exe")
+        )
+    }
+    $GpuiReleaseItem = $GpuiReleaseCandidates |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        ForEach-Object { Get-Item -LiteralPath $_ } |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1
+    $GpuiReleaseExe = if ($GpuiReleaseItem) { $GpuiReleaseItem.FullName } else { $null }
     if ($GpuiReleaseExe) {
         Copy-Item -LiteralPath $GpuiReleaseExe -Destination (Join-Path $BuiltBinDir "Tools3000_GpuiHost.exe") -Force
         Write-Host "[OK] 已同步 GPUI 0.3.0 原生宿主至输出目录: $BuiltBinDir\Tools3000_GpuiHost.exe" -ForegroundColor Cyan
@@ -401,6 +411,13 @@ function Invoke-BuildArch {
         $FontTargetDir = Join-Path $ResourceTarget "fonts"
         New-Item -ItemType Directory -Path $FontTargetDir -Force | Out-Null
         Copy-Item -LiteralPath $FontSource -Destination (Join-Path $FontTargetDir "noto-sans-sc-500.woff2") -Force
+        $OpenCcSource = Join-Path $ResourceSource "opencc\t3k_opencc.bin"
+        if (-not (Test-Path -LiteralPath $OpenCcSource -PathType Leaf)) {
+            Write-Error-Exit "打包缺少必需 OpenCC 词典资源: $OpenCcSource"
+        }
+        $OpenCcTargetDir = Join-Path $ResourceTarget "opencc"
+        New-Item -ItemType Directory -Path $OpenCcTargetDir -Force | Out-Null
+        Copy-Item -LiteralPath $OpenCcSource -Destination (Join-Path $OpenCcTargetDir "t3k_opencc.bin") -Force
 
         if (Test-Path (Join-Path $ProjectRoot "LICENSE")) {
             Copy-Item (Join-Path $ProjectRoot "LICENSE") $PackageDir -Force
@@ -423,6 +440,7 @@ function Invoke-BuildArch {
         $RequiredPackageArtifacts = @(
             "Tools3000.exe", "Tools3000_Service.exe", "Tools3000Core.dll", "Tools3000_GpuiHost.exe",
             "resources\fonts\noto-sans-sc-500.woff2",
+            "resources\opencc\t3k_opencc.bin",
             "plugins\Plugin_Gesture.dll", "plugins\Plugin_Gesture.plugin.json",
             "plugins\Plugin_Capture.dll", "plugins\Plugin_Capture.plugin.json",
             "plugins\Plugin_Keycast.dll", "plugins\Plugin_Keycast.plugin.json",

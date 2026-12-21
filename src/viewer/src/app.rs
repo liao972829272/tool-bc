@@ -26,11 +26,11 @@ use crate::folder::{is_supported_image_path, normalize_full_path, scan_sibling_i
 use crate::i18n::ViewerLanguage;
 use crate::integration::{
     copy_frame_and_file_to_clipboard, copy_path_to_clipboard, load_default_window_mode,
-    load_default_zoom_mode, load_saved_window_rect, move_to_recycle_bin,
+    load_default_zoom_mode, load_saved_window_rect, move_to_recycle_bin, ocr_image_via_tools3000,
     open_viewer_settings_in_tools3000, open_with_system_dialog, pin_image_via_tools3000,
     reveal_in_explorer, save_default_window_mode, save_default_zoom_mode,
     save_frame_as_png_dialog, save_window_rect, set_as_desktop_wallpaper, show_native_context_menu,
-    ContextMenuState,
+    ContextMenuState, TOOLS3000_HOST_NOT_FOUND_ERR,
 };
 use crate::panorama::PanoramaCamera;
 use crate::physics::exp_smooth;
@@ -52,18 +52,20 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ScreenToClient, MONITORINFO,
+    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ScreenToClient, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi,
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
     VK_F11, VK_F5, VK_HOME, VK_LEFT, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
     VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
@@ -1418,6 +1420,10 @@ impl ViewerApp {
                         }
                         self.memory_trim_dirty = true;
                     }
+                    // 慢解码图片就绪后才启动叠化，避免把等待时间算入动画。
+                    if is_new && self.slide_is_crossfade && self.slide_progress < 1.0 {
+                        self.slide_started_at = Instant::now();
+                    }
                     self.current_image = Some(img);
                     self.current_error = None;
                 }
@@ -1509,6 +1515,21 @@ impl ViewerApp {
 
         self.pre_slideshow_window_mode = self.window_mode;
         self.pre_slideshow_fullscreen = self.is_fullscreen;
+        // 小窗移除标题栏后，窗口中心已经不是原照片的客户区中心。
+        let mut client_origin = POINT::default();
+        let old_client = if from_windowed
+            && unsafe { ClientToScreen(self.hwnd, &mut client_origin).as_bool() }
+        {
+            let mut rect = RECT::default();
+            unsafe { GetClientRect(self.hwnd, &mut rect) }.ok().map(|_| RECT {
+                left: client_origin.x,
+                top: client_origin.y,
+                right: client_origin.x + rect.right,
+                bottom: client_origin.y + rect.bottom,
+            })
+        } else {
+            None
+        };
         if from_windowed && !self.hwnd.is_invalid() {
             unsafe {
                 self.saved_windowed_maximized = IsZoomed(self.hwnd).as_bool();
@@ -1537,28 +1558,36 @@ impl ViewerApp {
             }
         }
 
+        // 立即播放时结束上一次手动翻页，避免两种过渡同时抢占首帧。
+        self.slide_progress = 1.0;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.clear_outgoing_slide();
+        }
         self.phase = LifecyclePhase::Slideshow;
         self.is_fullscreen = true;
         self.slideshow_paused = false;
-        // 1.00s 双场景熄灯叠化完成后首张稳看 ~2.0s 即顺滑触发首场 1.05s 光学叠化切换
+        // 双场景叠化完成后首张稳看 ~2.0s 即顺滑触发首场 1.05s 光学叠化切换
         self.slideshow_step_accum_ms = 1200.0;
         self.toast = None;
         self.zoom_badge_shown_at = None;
         self.hovered = HitTarget::None;
         self.ui_opacity = 0.0;
         self.last_activity = Instant::now() - Duration::from_secs(10);
-        let (dx_comp, dy_comp) = self.sync_monitor_bounds_and_dpi(self.hwnd, self.dpi, false);
+        let compensation = self.sync_monitor_bounds_and_dpi(self.hwnd, self.dpi, false);
         self.transitioning_window_mode = false;
 
-        if from_windowed {
-            // 小窗口直切全屏幻灯片：直接纯净暗幕渐显，不叠加不同窗口样式间的旧窗框错位残影
-            self.slideshow_portal = None;
-        } else {
-            // 依据新旧物理 RECT 中心坐标差补偿 X/Y，100% 兼容任务栏位于底/顶/左/右四种方位
-            portal.pan_x += dx_comp;
-            portal.pan_y += dy_comp;
-            self.slideshow_portal = Some(portal);
-        }
+        // 全屏窗口与原窗口的中心点可能不同，保留原位图在屏幕上的位置。
+        let (dx_comp, dy_comp) = old_client
+            .and_then(|old| {
+                let mut new = RECT::default();
+                unsafe { GetWindowRect(self.hwnd, &mut new) }.ok()?;
+                Some(compute_window_center_compensation_dip(old, new, self.dpi))
+            })
+            .unwrap_or(compensation);
+        portal.pan_x += dx_comp;
+        portal.pan_y += dy_comp;
+        self.slideshow_portal = Some(portal);
+        self.last_tick = Instant::now();
 
         let (iw, ih) = self.current_image_dims();
         if iw > 0.0 && ih > 0.0 {
@@ -1579,6 +1608,12 @@ impl ViewerApp {
     fn stop_slideshow_gracefully(&mut self) {
         if !self.is_slideshow() {
             return;
+        }
+        // 退出时不让上一张幻灯片继续参与工作区的回程叠化。
+        self.slide_progress = 1.0;
+        self.slide_is_crossfade = false;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.clear_outgoing_slide();
         }
         if self.pre_slideshow_window_mode == WindowMode::Windowed {
             self.phase = LifecyclePhase::Viewing;
@@ -2363,6 +2398,18 @@ impl ViewerApp {
                     }
                 }
             }
+            ToolbarAction::OcrImage => {
+                self.touch_activity();
+                if let Some(path) = self.current_path().cloned() {
+                    match ocr_image_via_tools3000(&path) {
+                        Ok(()) => self.show_toast(s.toast_ocr_sending),
+                        Err(err) if err == TOOLS3000_HOST_NOT_FOUND_ERR => {
+                            self.show_toast(s.toast_tools3000_missing);
+                        }
+                        Err(_) => self.show_toast(s.toast_ocr_failed),
+                    }
+                }
+            }
             ToolbarAction::OpenViewerSettings => {
                 self.touch_activity();
                 match open_viewer_settings_in_tools3000() {
@@ -2488,7 +2535,8 @@ impl ViewerApp {
 
     fn on_tick(&mut self) {
         let now = Instant::now();
-        let dt = now.duration_since(self.last_tick).as_secs_f32().clamp(0.0005, 0.05);
+        let elapsed_sec = now.duration_since(self.last_tick).as_secs_f32();
+        let dt = elapsed_sec.clamp(0.0005, 0.05);
         self.last_tick = now;
 
         // 1. 向心坍缩退出 (`Closing` 175ms)：优先级最高，动画抵达 1.0 时销毁窗口干净退出进程
@@ -2560,7 +2608,10 @@ impl ViewerApp {
         }
 
         // 3. 切图微位移 (165ms) / 幻灯片光学双图层交叉叠化 (1050ms)
-        if self.slide_progress < 1.0 {
+        let waiting_for_slide = self.slide_is_crossfade
+            && self.current_image.is_none()
+            && self.current_error.is_none();
+        if self.slide_progress < 1.0 && !waiting_for_slide {
             let elapsed = now.duration_since(self.slide_started_at).as_secs_f32();
             let dur = if self.slide_is_crossfade {
                 SLIDESHOW_CROSSFADE_DURATION_SEC
@@ -2580,10 +2631,11 @@ impl ViewerApp {
             dirty = true;
         }
 
-        // 4. 幻灯片原版实测双向整屏叠化：进入 1.00s 线性双场景交叉叠化，退出 0.30s 利落逆向叠化回工作区
+        // 4. 进出放映按时间线性叠化，退出时更快
         if self.is_slideshow() {
             if self.cinema_dim < 1.0 {
-                self.cinema_dim = (self.cinema_dim + dt / SLIDESHOW_ENTER_DIM_DURATION_SEC).min(1.0);
+                self.cinema_dim =
+                    (self.cinema_dim + elapsed_sec / SLIDESHOW_ENTER_DIM_DURATION_SEC).min(1.0);
                 if self.cinema_dim >= 1.0 {
                     self.slideshow_portal = None;
                 }
@@ -2591,7 +2643,8 @@ impl ViewerApp {
                 keep_ticking = true;
             }
         } else if self.cinema_dim > 0.0 {
-            self.cinema_dim = (self.cinema_dim - dt / SLIDESHOW_EXIT_DIM_DURATION_SEC).max(0.0);
+            self.cinema_dim =
+                (self.cinema_dim - elapsed_sec / SLIDESHOW_EXIT_DIM_DURATION_SEC).max(0.0);
             if self.cinema_dim <= 0.0 {
                 self.slideshow_portal = None;
             }
@@ -2601,8 +2654,11 @@ impl ViewerApp {
 
         if self.is_slideshow() && !self.slideshow_paused && self.siblings.len() > 1 {
             keep_ticking = true;
-            // 待 1.00s 熄灯全屏仪式完成且当前帧就绪后再推进轮播计时，确保首场叠化自然从容
-            if self.cinema_dim >= 0.99 && (self.current_image.is_some() || self.current_error.is_some()) {
+            // 待全屏叠化完成且当前帧就绪后再推进轮播计时，确保首场叠化自然从容
+            if self.cinema_dim >= 0.99
+                && self.slide_progress >= 1.0
+                && (self.current_image.is_some() || self.current_error.is_some())
+            {
                 self.slideshow_step_accum_ms += dt * 1000.0;
                 if self.slideshow_step_accum_ms >= SLIDESHOW_INTERVAL_MS as f32 {
                     self.slideshow_step_accum_ms = 0.0;
@@ -3502,6 +3558,14 @@ impl ViewerApp {
                 }
                 Some(LRESULT(0))
             }
+            WM_MOUSELEAVE => {
+                // 多屏时可从右上角直接进入相邻显示器，收回关闭按钮的高亮。
+                if self.hovered == HitTarget::ToolbarButton(ToolbarAction::CloseViewer) {
+                    self.hovered = HitTarget::None;
+                    self.ensure_anim_timer();
+                }
+                Some(LRESULT(0))
+            }
             WM_MOUSEMOVE => {
                 if self.is_closing() {
                     return Some(LRESULT(0));
@@ -3662,6 +3726,15 @@ impl ViewerApp {
                     self.layout
                         .hit_test(dx, dy, self.image_screen_rect(), self.ui_opacity > 0.05);
                 if prev_hover != self.hovered {
+                    if self.hovered == HitTarget::ToolbarButton(ToolbarAction::CloseViewer) {
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            ..Default::default()
+                        };
+                        unsafe { let _ = TrackMouseEvent(&mut track); }
+                    }
                     self.ensure_anim_timer();
                     self.render_now();
                 }
@@ -4236,8 +4309,10 @@ impl ViewerApp {
                     x if x == b'W' as u16 && !ctrl => {
                         self.execute_action(ToolbarAction::FitToWidth)
                     }
-                    x if x == b'O' as u16 => {
-                        self.execute_action(ToolbarAction::OpenImageFile)
+                    x if resolve_ocr_or_open_shortcut(x, ctrl, shift).is_some() => {
+                        if let Some(act) = resolve_ocr_or_open_shortcut(x, ctrl, shift) {
+                            self.execute_action(act);
+                        }
                     }
                     x if x == b'H' as u16 && !ctrl => {
                         self.execute_action(ToolbarAction::FlipHorizontal)
@@ -4537,6 +4612,21 @@ unsafe extern "system" fn viewer_wnd_proc(
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// 统一裁决 OCR 识字 (`Ctrl+Shift+O` 或单键 `T`) 与打开文件 (`O` / `Ctrl+O`) 快捷键，杜绝 `O` 截胡 `Ctrl+Shift+O`
+pub(crate) fn resolve_ocr_or_open_shortcut(
+    vk: u16,
+    ctrl: bool,
+    shift: bool,
+) -> Option<ToolbarAction> {
+    if (vk == b'O' as u16 && ctrl && shift) || (vk == b'T' as u16 && !ctrl && !shift) {
+        Some(ToolbarAction::OcrImage)
+    } else if vk == b'O' as u16 {
+        Some(ToolbarAction::OpenImageFile)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -4940,5 +5030,41 @@ mod tests {
         assert!(((detached.left + detached.right) / 2 - 960).abs() <= 1);
         assert!(detached.top >= work.top && detached.bottom <= work.bottom);
         assert!(detached.left >= work.left && detached.right <= work.right);
+    }
+
+    #[test]
+    fn ocr_shortcuts_do_not_conflict_with_open_file_or_pin() {
+        // Ctrl+Shift+O 与单键 T 精准触发 OCR，绝不被 O (打开文件) 截胡
+        assert_eq!(
+            super::resolve_ocr_or_open_shortcut(b'O' as u16, true, true),
+            Some(ToolbarAction::OcrImage)
+        );
+        assert_eq!(
+            super::resolve_ocr_or_open_shortcut(b'T' as u16, false, false),
+            Some(ToolbarAction::OcrImage)
+        );
+        // 带修饰键的 T 不误触发
+        assert_eq!(
+            super::resolve_ocr_or_open_shortcut(b'T' as u16, true, false),
+            None
+        );
+        assert_eq!(
+            super::resolve_ocr_or_open_shortcut(b'T' as u16, false, true),
+            None
+        );
+        // 普通 O / Ctrl+O 仍保持打开本地图片
+        assert_eq!(
+            super::resolve_ocr_or_open_shortcut(b'O' as u16, false, false),
+            Some(ToolbarAction::OpenImageFile)
+        );
+        assert_eq!(
+            super::resolve_ocr_or_open_shortcut(b'O' as u16, true, false),
+            Some(ToolbarAction::OpenImageFile)
+        );
+        // P (PinToScreen) 与其他按键不受影响
+        assert_eq!(
+            super::resolve_ocr_or_open_shortcut(b'P' as u16, false, false),
+            None
+        );
     }
 }

@@ -3,15 +3,20 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "ui/QuickTranslatePopupWindow.h"
+#include "ui/QuickTranslateAppearance.h"
+#include "ui/QuickTranslateZhConvertHelper.h"
 
 #include "core/config/ConfigManager.h"
 #include "core/events/EventBus.h"
 #include "core/events/MainThreadDispatcher.h"
 #include "core/i18n/UiI18n.h"
 #include "core/logger/Logger.h"
+#include "core/translate/TranslateDictionaryAndTts.h"
 #include "core/translate/TranslationService.h"
 #include "core/utils/DragCursorUtils.h"
+#include "core/utils/DpiUtils.h"
 #include "core/utils/DWriteFontUtils.h"
+#include "core/utils/DWriteLayoutUtils.h"
 #include "core/utils/ThemeUtils.h"
 #include "core/utils/TraceId.h"
 #include "core/utils/UiThreadJoin.h"
@@ -36,35 +41,7 @@ namespace tools3000::ui {
 
 namespace {
 
-constexpr const wchar_t* kPopupClassName = L"Tools3000_QuickTranslatePopup";
-constexpr UINT_PTR kTimerLoadingAnim = 1;
-constexpr UINT_PTR kTimerCopyReset = 2;
-constexpr UINT_PTR kTimerDebounce = 3;
-constexpr UINT kControlIdSourceEdit = 1001;
-constexpr UINT_PTR kEditSubclassId = 2001;
-constexpr UINT kDebounceMs = 500;
-constexpr int kMaxSourceLines = 5;
-constexpr float kSourceLineHeightDip = 19.0f;
-constexpr float kSourceMinHeightDip = 20.0f;
-constexpr float kSourceClearAreaDip = 26.0f;
-
-constexpr const char* kCfgQuickSourceLang = "/translate/quickSourceLang";
-constexpr const char* kCfgQuickTargetLang = "/translate/quickTargetLang";
-
-constexpr UINT kMenuIdAuto = 1000;
-constexpr UINT kMenuIdLangBase = 1100;
-constexpr UINT kMenuIdOpenSettings = 1200;
-
-constexpr float kCardWidthDip = 468.0f;
-constexpr float kMinCardHeightDip = 172.0f;
-constexpr float kMaxCardHeightDip = 500.0f;
-constexpr float kOuterPadDip = 16.0f;
-constexpr float kHeaderHeightDip = 44.0f;
-constexpr float kFooterHeightDip = 46.0f;
-constexpr float kSectionGapDip = 10.0f;
-constexpr float kCornerRadiusDip = 12.0f;
-constexpr int kCursorOffsetDip = 16;
-constexpr int kWorkAreaMarginDip = 12;
+using namespace popup;
 
 struct LangMenuEntry {
     const char* code;
@@ -149,87 +126,6 @@ std::string formatUserFacingError(const tools3000::core::translate::TranslationB
     return zh ? "翻译服务暂时不可用，请点击重试。" : "Translation service temporarily unavailable. Click Retry.";
 }
 
-struct PopupPalette {
-    D2D1_COLOR_F bg{};
-    D2D1_COLOR_F sourceBoxBg{};
-    D2D1_COLOR_F border{};
-    D2D1_COLOR_F divider{};
-    D2D1_COLOR_F titleText{};
-    D2D1_COLOR_F sourceText{};
-    D2D1_COLOR_F bodyText{};
-    D2D1_COLOR_F mutedText{};
-    D2D1_COLOR_F errorText{};
-    D2D1_COLOR_F badgeBg{};
-    D2D1_COLOR_F badgeBorder{};
-    D2D1_COLOR_F badgeText{};
-    D2D1_COLOR_F pillBg{};
-    D2D1_COLOR_F pillBorder{};
-    D2D1_COLOR_F btnBg{};
-    D2D1_COLOR_F btnHoverBg{};
-    D2D1_COLOR_F accent{};
-    D2D1_COLOR_F accentHover{};
-    D2D1_COLOR_F accentText{};
-    D2D1_COLOR_F scrollTrack{};
-    D2D1_COLOR_F scrollThumb{};
-
-    static PopupPalette current() {
-        const bool dark = tools3000::core::NativeThemePalette::isEffectiveDarkMode();
-        const auto acc = tools3000::core::NativeThemePalette::getEffectiveAccentColorRGB();
-        PopupPalette p{};
-        p.accent = D2D1::ColorF(acc.r, acc.g, acc.b, 1.0f);
-        p.accentHover = D2D1::ColorF(
-            (std::min)(1.0f, acc.r * 1.12f + 0.04f),
-            (std::min)(1.0f, acc.g * 1.12f + 0.04f),
-            (std::min)(1.0f, acc.b * 1.12f + 0.04f),
-            1.0f);
-        p.accentText = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f);
-        if (dark) {
-            p.bg          = D2D1::ColorF(24.0f / 255.0f, 27.0f / 255.0f, 36.0f / 255.0f, 1.0f);
-            p.sourceBoxBg = D2D1::ColorF(34.0f / 255.0f, 39.0f / 255.0f, 52.0f / 255.0f, 1.0f);
-            p.border      = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f);
-            p.divider     = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.09f);
-            p.titleText   = D2D1::ColorF(241.0f / 255.0f, 245.0f / 255.0f, 249.0f / 255.0f, 0.96f);
-            p.sourceText  = D2D1::ColorF(148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 0.96f);
-            p.bodyText    = D2D1::ColorF(248.0f / 255.0f, 250.0f / 255.0f, 252.0f / 255.0f, 0.98f);
-            p.mutedText   = D2D1::ColorF(148.0f / 255.0f, 163.0f / 255.0f, 184.0f / 255.0f, 0.86f);
-            p.errorText   = D2D1::ColorF(248.0f / 255.0f, 113.0f / 255.0f, 113.0f / 255.0f, 0.98f);
-            p.badgeBg     = D2D1::ColorF(acc.r, acc.g, acc.b, 0.20f);
-            p.badgeBorder = D2D1::ColorF(acc.r, acc.g, acc.b, 0.42f);
-            p.badgeText   = D2D1::ColorF(
-                (std::min)(1.0f, acc.r * 0.55f + 0.45f),
-                (std::min)(1.0f, acc.g * 0.55f + 0.45f),
-                (std::min)(1.0f, acc.b * 0.55f + 0.45f),
-                1.0f);
-            p.pillBg      = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.07f);
-            p.pillBorder  = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f);
-            p.btnBg       = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.07f);
-            p.btnHoverBg  = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.15f);
-            p.scrollTrack = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.06f);
-            p.scrollThumb = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.26f);
-        } else {
-            p.bg          = D2D1::ColorF(252.0f / 255.0f, 253.0f / 255.0f, 255.0f / 255.0f, 1.0f);
-            p.sourceBoxBg = D2D1::ColorF(241.0f / 255.0f, 245.0f / 255.0f, 249.0f / 255.0f, 1.0f);
-            p.border      = D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.14f);
-            p.divider     = D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.08f);
-            p.titleText   = D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.96f);
-            p.sourceText  = D2D1::ColorF(71.0f / 255.0f, 85.0f / 255.0f, 105.0f / 255.0f, 0.95f);
-            p.bodyText    = D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.98f);
-            p.mutedText   = D2D1::ColorF(100.0f / 255.0f, 116.0f / 255.0f, 139.0f / 255.0f, 0.90f);
-            p.errorText   = D2D1::ColorF(220.0f / 255.0f, 38.0f / 255.0f, 38.0f / 255.0f, 0.96f);
-            p.badgeBg     = D2D1::ColorF(acc.r, acc.g, acc.b, 0.12f);
-            p.badgeBorder = D2D1::ColorF(acc.r, acc.g, acc.b, 0.32f);
-            p.badgeText   = D2D1::ColorF(acc.r * 0.85f, acc.g * 0.85f, acc.b * 0.85f, 1.0f);
-            p.pillBg      = D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.05f);
-            p.pillBorder  = D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.12f);
-            p.btnBg       = D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.06f);
-            p.btnHoverBg  = D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.12f);
-            p.scrollTrack = D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.06f);
-            p.scrollThumb = D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.25f);
-        }
-        return p;
-    }
-};
-
 }  // namespace
 
 QuickTranslatePopupWindow& QuickTranslatePopupWindow::instance() {
@@ -311,6 +207,9 @@ std::string QuickTranslatePopupWindow::formatProviderDisplayLabel(
         if (providerUsed == "edge_free" || providerUsed == "edge") return "Edge Translate";
         if (providerUsed == "google_free" || providerUsed == "google") return "Google Translate";
         if (providerUsed == "deepl") return "DeepL";
+        if (providerUsed == "claude" || providerUsed == "claude_cache") {
+            return settings.claudeModel.empty() ? "Claude" : settings.claudeModel;
+        }
         if (providerUsed == "index_translate") return "Index-Translate";
         if (providerUsed == "openai_compatible" || providerUsed == "openai_cache") {
             if (tools3000::core::translate::TranslationService::isKeylessPublicOpenAiUrl(settings.openaiBaseUrl)) {
@@ -331,6 +230,9 @@ std::string QuickTranslatePopupWindow::formatProviderDisplayLabel(
     }
     if (kind == tools3000::core::translate::TranslationProviderKind::DeepL) {
         return "DeepL";
+    }
+    if (kind == tools3000::core::translate::TranslationProviderKind::Claude) {
+        return settings.claudeModel.empty() ? "Claude" : settings.claudeModel;
     }
     if (kind == tools3000::core::translate::TranslationProviderKind::AutoFree) {
         if (settings.freePrimary == tools3000::core::translate::TranslationConstants::kFreePrimaryGoogle) {
@@ -353,6 +255,9 @@ std::string QuickTranslatePopupWindow::formatLanguagePillLabel(
     bool isChineseUi,
     bool isAutoTarget,
     std::string_view detectedLang) {
+    if (QuickTranslateZhConvertHelper::isZhConvertTargetCode(langCode)) {
+        return QuickTranslateZhConvertHelper::formatPillLabel(langCode, isChineseUi, isAutoTarget);
+    }
     const std::string canon = tools3000::core::translate::TranslationService::canonicalizeLanguageCode(langCode);
     if (canon.empty() || canon == "auto") {
         if (!detectedLang.empty()) {
@@ -433,14 +338,14 @@ std::string QuickTranslatePopupWindow::nextQuickTargetLanguage(std::string_view 
 }
 
 void QuickTranslatePopupWindow::loadQuickLanguagePrefs(std::string& outSource, std::string& outTarget) const {
-    // 每次新划词均回归智能双向自动互译（或设置页显式配置的目标语种），绝不因历史临时切换而永久锁死单向
     outSource = "auto";
     outTarget = "auto";
+    QuickTranslateZhConvertHelper::loadPersistedTargetPref(outTarget);
 }
 
 void QuickTranslatePopupWindow::saveQuickLanguagePrefs(
-    std::string_view /*sourcePref*/, std::string_view /*targetPref*/) const {
-    // 浮窗内点击交换按钮或临时切换语种仅作用于当前浮窗会话，不再持久化锁死 /translate/quickTargetLang
+    std::string_view /*sourcePref*/, std::string_view targetPref) const {
+    QuickTranslateZhConvertHelper::savePersistedTargetPref(targetPref);
 }
 
 bool QuickTranslatePopupWindow::initialize(HINSTANCE hInstance) {
@@ -491,6 +396,11 @@ bool QuickTranslatePopupWindow::initialize(HINSTANCE hInstance) {
 void QuickTranslatePopupWindow::shutdown() {
     hideProviderTip();
     m_shuttingDown.store(true, std::memory_order_release);
+    tools3000::core::translate::TtsPlayer::instance().stop();
+    {
+        std::lock_guard lock(m_callbackMutex);
+        m_openTranslatorCb = nullptr;
+    }
     {
         std::lock_guard lock(m_workerMutex);
         cancelActiveWorkerLocked();
@@ -506,6 +416,7 @@ void QuickTranslatePopupWindow::shutdown() {
     m_btnFormat.Reset();
     m_bodyLayout.Reset();
     m_sourceEditHwnd = nullptr;
+    m_dictLayout.Reset();
 
     if (HWND hwnd = m_hwnd.exchange(nullptr, std::memory_order_acq_rel)) {
         KillTimer(hwnd, kTimerLoadingAnim);
@@ -613,6 +524,11 @@ void QuickTranslatePopupWindow::triggerQuickTranslate(
             std::string targetPref = "auto";
             loadQuickLanguagePrefs(sourcePref, targetPref);
 
+            if (QuickTranslateZhConvertHelper::isZhConvertTargetCode(targetPref)) {
+                dispatchZhConvertResultOnUiThread(reqId, cleaned, fromClipboard, targetPref, cursorPt, foregroundHwnd);
+                return;
+            }
+
             const bool lockTarget = (targetPref != "auto");
             const std::string uiLangTag = tools3000::core::UiI18n::getEffectiveLanguageTag();
             const std::string effectiveTarget = lockTarget
@@ -630,11 +546,17 @@ void QuickTranslatePopupWindow::triggerQuickTranslate(
 
             // 3. 1ms 内立即在 UI 线程弹出加载中轻量卡片
             tools3000::core::MainThreadDispatcher::instance().post(
-                [this, reqId, cleaned, fromClipboard, providerLabel, sourcePref, targetPref, effectiveTarget, cursorPt]() {
+                [this, reqId, cleaned, fromClipboard, providerLabel, sourcePref, targetPref, effectiveTarget, cursorPt, foregroundHwnd]() {
+                    m_sourceHwnd = foregroundHwnd;
                     presentLoadingOnUiThread(
                         reqId, cleaned, fromClipboard, providerLabel,
                         sourcePref, targetPref, effectiveTarget, cursorPt, false);
                 });
+
+            // 3b. 若原文为单个英文词，后台并发查询词典（绝不阻塞主翻译链路）
+            if (tools3000::core::translate::TranslateDictionary::isLookupEligibleWord(cleaned)) {
+                startAsyncWordLookup(reqId, cleaned, cancelFlag);
+            }
 
             // 4. 异步调用统一 TranslationService 单一事实源：
             //    自动模式下严禁把 previewTarget 回填进 targetLangOverride，避免二次 resolveEffectiveTargetLanguage 导致方向翻转
@@ -695,6 +617,8 @@ void QuickTranslatePopupWindow::triggerQuickTranslate(
                 const std::string finalTarget = res.effectiveTargetLang.empty() ? effectiveTarget : res.effectiveTargetLang;
                 const std::string finalDetected = res.detectedSourceLang;
                 const std::string translated = res.translations[0];
+                tools3000::core::translate::TranslateVault::instance().addHistory(
+                    cleaned, translated, finalDetected, finalTarget, res.providerUsed, settings.promptPreset);
                 LOG_INFO("Global translate completed: reqId={}, providerUsed={}, outChars={}",
                          reqId, res.providerUsed, translated.size());
                 tools3000::core::MainThreadDispatcher::instance().post(
@@ -735,6 +659,10 @@ void QuickTranslatePopupWindow::translateTextAsync(
     }
 
     const uint64_t reqId = m_requestSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (QuickTranslateZhConvertHelper::isZhConvertTargetCode(targetLangOverride)) {
+        dispatchZhConvertResultOnUiThread(reqId, cleaned, fromClipboard, targetLangOverride, anchorPt, m_sourceHwnd, preserveManualEdit);
+        return;
+    }
     auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
     const std::string traceId = tools3000::core::TraceId::current();
 
@@ -763,6 +691,10 @@ void QuickTranslatePopupWindow::translateTextAsync(
                 reqId, cleaned, fromClipboard, providerLabel,
                 sourcePref, targetPref, effectiveTarget, anchorPt, preserveManualEdit);
         });
+
+    if (tools3000::core::translate::TranslateDictionary::isLookupEligibleWord(cleaned)) {
+        startAsyncWordLookup(reqId, cleaned, cancelFlag);
+    }
 
     std::jthread prevWorker;
     {
@@ -832,6 +764,8 @@ void QuickTranslatePopupWindow::translateTextAsync(
                 const std::string finalTarget = res.effectiveTargetLang.empty() ? effectiveTarget : res.effectiveTargetLang;
                 const std::string finalDetected = res.detectedSourceLang;
                 const std::string translated = res.translations[0];
+                tools3000::core::translate::TranslateVault::instance().addHistory(
+                    cleaned, translated, finalDetected, finalTarget, res.providerUsed, settings.promptPreset);
                 tools3000::core::MainThreadDispatcher::instance().post(
                     [this, reqId, translated, finalDetected, finalTarget, finalProvider, finalDetail]() {
                         presentResultOnUiThread(reqId, translated, finalDetected, finalTarget, finalProvider, finalDetail);
@@ -884,6 +818,10 @@ void QuickTranslatePopupWindow::ensureWindowCreated() {
     // 本浮窗是可交互 ID2D1HwndRenderTarget 弹窗，叠加 WS_EX_LAYERED 会导致客户区全透明成空框且鼠标点击穿透。
     SetPropW(hwnd, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE));
     tools3000::core::WinUtils::allowWindowCapture(hwnd);
+    m_dpiScale = std::clamp(
+        tools3000::core::WinUtils::getUiScale(hwnd),
+        tools3000::core::dpi::MinUserUiScale,
+        tools3000::core::dpi::MaxEffectiveUiScale);
     createSourceEdit(hwnd);
     m_hwnd.store(hwnd, std::memory_order_release);
 }
@@ -1038,6 +976,10 @@ void QuickTranslatePopupWindow::handleSourceEditChanged() {
         }
         invalidateInFlightOnUiThread();
         m_sourceTextUtf8.clear();
+    m_dictPhoneticUtf8.clear();
+    m_dictSummaryUtf8.clear();
+    m_dictLayout.Reset();
+    m_isSavedInVocab = false;
         m_translatedTextUtf8.clear();
         m_errorTextUtf8.clear();
         m_loadingStageTextUtf8.clear();
@@ -1058,6 +1000,10 @@ void QuickTranslatePopupWindow::handleSourceEditChanged() {
     // 文本已变：立即让旧的翻译请求与结果失效，避免旧结果覆盖当前输入
     invalidateInFlightOnUiThread();
     m_manualInput = true;
+    m_dictPhoneticUtf8.clear();
+    m_dictSummaryUtf8.clear();
+    m_dictLayout.Reset();
+    m_isSavedInVocab = false;
     m_fromClipboard = false;
     m_sourceTextUtf8 = cleaned;
     // 文本已变，旧译文不再可信
@@ -1095,6 +1041,10 @@ void QuickTranslatePopupWindow::translateSourceEditNow(bool bypassCache) {
     if (cleaned.empty()) {
         invalidateInFlightOnUiThread();
         m_sourceTextUtf8.clear();
+    m_dictPhoneticUtf8.clear();
+    m_dictSummaryUtf8.clear();
+    m_dictLayout.Reset();
+    m_isSavedInVocab = false;
         m_translatedTextUtf8.clear();
         m_errorTextUtf8.clear();
         m_loadingStageTextUtf8.clear();
@@ -1106,134 +1056,9 @@ void QuickTranslatePopupWindow::translateSourceEditNow(bool bypassCache) {
         return;
     }
 
-    m_sourceTextUtf8 = cleaned;
-
-    const uint64_t reqId = m_requestSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
-    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
-    const std::string traceId = tools3000::core::TraceId::current();
-
-    auto& svc = tools3000::core::translate::TranslationService::instance();
-    const auto settings = svc.loadSettings();
-    const std::string sourcePref = m_sourceLangPref.empty() ? "auto" : m_sourceLangPref;
-    const std::string targetPref = m_targetLangPref.empty() ? "auto" : m_targetLangPref;
-    const bool lockTarget = (targetPref != "auto");
-    const std::string uiLangTag = tools3000::core::UiI18n::getEffectiveLanguageTag();
-    const std::string effectiveTarget = lockTarget
-        ? targetPref
-        : tools3000::core::translate::TranslationService::resolveEffectiveTargetLanguage(
-              {cleaned},
-              settings.targetLang,
-              settings.secondaryTargetLang,
-              uiLangTag);
-    const std::string providerLabel = formatProviderDisplayLabel(settings);
-
-    // 在 UI 线程同步进入 Loading 状态，避免防抖后旧译文/空白闪烁
-    m_activeUiRequestId = reqId;
-    m_translatedTextUtf8.clear();
-    m_errorTextUtf8.clear();
-    m_loadingStageTextUtf8.clear();
-    m_providerLabelUtf8 = providerLabel;
-    hideProviderTip();
-    m_providerDetailUtf8.clear();
-    m_effectiveTargetLang = effectiveTarget.empty() ? "zh-CN" : effectiveTarget;
-    if (sourcePref != "auto") {
-        m_detectedSourceLang = sourcePref;
-    }
-    m_copiedFeedbackActive = false;
-    m_loadingFrame = 0;
-    m_scrollY = 0.0f;
-    m_state.store(PopupState::Loading, std::memory_order_release);
-    rebuildLayoutsAndResize(false);
-    if (hwnd && IsWindow(hwnd)) {
-        SetTimer(hwnd, kTimerLoadingAnim, 50, nullptr);
-    }
-    render();
-
-    std::jthread prevWorker;
-    {
-        std::lock_guard lock(m_workerMutex);
-        cancelActiveWorkerLocked();
-        m_activeCancelFlag = cancelFlag;
-        prevWorker = std::move(m_workerThread);
-        m_workerThread = std::jthread([this, reqId, cleaned, sourcePref, targetPref, effectiveTarget, lockTarget, uiLangTag,
-                                       settings, providerLabel, bypassCache, cancelFlag, traceId]() {
-            tools3000::core::TraceId::setCurrent(traceId);
-            if (cancelFlag->load(std::memory_order_acquire)) return;
-
-            tools3000::core::translate::TranslationBatchRequest req;
-            req.texts = {cleaned};
-            req.sourceLangOverride = sourcePref;
-            req.targetLangOverride = lockTarget ? targetPref : std::string{};
-            req.lockTargetLanguage = lockTarget;
-            req.uiLanguageCode = uiLangTag;
-            req.bypassCache = bypassCache;
-            req.onStage = [this, reqId, settings](
-                              tools3000::core::translate::TranslationStage stage,
-                              uint32_t current,
-                              uint32_t total,
-                              const std::string& detail) {
-                const bool zhUi = tools3000::core::isUiLanguageChinese();
-                const std::string provName =
-                    tools3000::core::translate::TranslationService::formatProviderShortName(detail, zhUi);
-                std::string msgUtf8;
-                std::string nextProvLabel;
-                if (stage == tools3000::core::translate::TranslationStage::SwitchingFallback) {
-                    msgUtf8 = zhUi
-                        ? ("主通道响应较慢，已自动切换至 " + provName + "...")
-                        : ("Primary route slow, switching to " + provName + "...");
-                    nextProvLabel = formatProviderDisplayLabel(settings, detail);
-                } else if (stage == tools3000::core::translate::TranslationStage::RetryingTransient) {
-                    msgUtf8 = zhUi
-                        ? ("网络波动，正在自动重试 (" + provName + ")...")
-                        : ("Route busy, retrying (" + provName + ")...");
-                } else if (stage == tools3000::core::translate::TranslationStage::BatchProgress && total > 1) {
-                    const uint32_t idx = (std::min)(current + 1u, total);
-                    msgUtf8 = zhUi
-                        ? ("长文本分批翻译中（第 " + std::to_string(idx) + "/" + std::to_string(total) + " 批）...")
-                        : ("Translating batch " + std::to_string(idx) + "/" + std::to_string(total) + "...");
-                } else {
-                    return;
-                }
-                tools3000::core::MainThreadDispatcher::instance().post(
-                    [this, reqId, msgUtf8 = std::move(msgUtf8), nextProvLabel = std::move(nextProvLabel)]() {
-                        updateLoadingStageOnUiThread(reqId, msgUtf8, nextProvLabel);
-                    });
-            };
-            const auto res = tools3000::core::translate::TranslationService::instance().translateBatch(
-                req, cancelFlag.get());
-
-            if (cancelFlag->load(std::memory_order_acquire) ||
-                m_shuttingDown.load(std::memory_order_acquire)) {
-                return;
-            }
-            if (res.success && !res.translations.empty() && !res.translations[0].empty()) {
-                const bool zhUi = tools3000::core::isUiLanguageChinese();
-                std::string finalProvider;
-                std::string finalDetail;
-                tools3000::core::translate::TranslationService::formatProviderSummary(
-                    settings, res, zhUi, finalProvider, finalDetail);
-                if (finalProvider.empty()) {
-                    finalProvider = formatProviderDisplayLabel(settings, res.providerUsed);
-                }
-                const std::string finalTarget = res.effectiveTargetLang.empty() ? effectiveTarget : res.effectiveTargetLang;
-                const std::string finalDetected = res.detectedSourceLang;
-                const std::string translated = res.translations[0];
-                tools3000::core::MainThreadDispatcher::instance().post(
-                    [this, reqId, translated, finalDetected, finalTarget, finalProvider, finalDetail]() {
-                        presentResultOnUiThread(reqId, translated, finalDetected, finalTarget, finalProvider, finalDetail);
-                    });
-            } else {
-                const std::string errMsg = formatUserFacingError(res);
-                tools3000::core::MainThreadDispatcher::instance().post(
-                    [this, reqId, errMsg, providerLabel]() {
-                        presentErrorOnUiThread(reqId, errMsg, providerLabel);
-                    });
-            }
-        });
-    }
-    if (prevWorker.joinable()) {
-        prevWorker.detach();
-    }
+    // Share the upstream dictionary, OpenCC and cancellation path without resetting the editor.
+    translateTextAsync(cleaned, false, m_anchorPt, bypassCache, m_targetLangPref, m_sourceLangPref,
+                       /*preserveManualEdit=*/true);
 }
 
 void QuickTranslatePopupWindow::clearSourceAndTranslation() {
@@ -1244,6 +1069,10 @@ void QuickTranslatePopupWindow::clearSourceAndTranslation() {
     }
     invalidateInFlightOnUiThread();
     m_sourceTextUtf8.clear();
+    m_dictPhoneticUtf8.clear();
+    m_dictSummaryUtf8.clear();
+    m_dictLayout.Reset();
+    m_isSavedInVocab = false;
     m_translatedTextUtf8.clear();
     m_errorTextUtf8.clear();
     m_loadingStageTextUtf8.clear();
@@ -1475,222 +1304,6 @@ float QuickTranslatePopupWindow::measureBadgeTextWidth(const std::wstring& text)
     return static_cast<float>(text.size()) * 11.0f;
 }
 
-void QuickTranslatePopupWindow::rebuildLayoutsAndResize(bool repositionAtAnchor) {
-    HWND hwnd = m_hwnd.load(std::memory_order_acquire);
-    if (!hwnd || !IsWindow(hwnd) || !m_dwriteFactory) {
-        return;
-    }
-
-    HMONITOR mon = MonitorFromPoint(m_anchorPt, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    if (!mon || !GetMonitorInfoW(mon, &mi)) {
-        mi.rcWork = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    }
-
-    UINT dpiX = 96;
-    UINT dpiY = 96;
-    if (mon && SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) && dpiX >= 96) {
-        m_dpiScale = static_cast<float>(dpiX) / 96.0f;
-    } else {
-        m_dpiScale = tools3000::core::WinUtils::getDpiScale(hwnd);
-    }
-
-    if (!m_bodyFormat) {
-        rebuildTextFormats();
-    }
-    // 每次布局前同步输入框的字体/配色，确保 DPI 与主题变化后视觉一致
-    ensureSourceEditStyling();
-
-    const float contentWidth = kCardWidthDip - kOuterPadDip * 2.0f;
-
-    // 1. 原文输入框高度自适应：默认 1 行，最多 5 行，超出由 EDIT 内部滚动
-    const std::wstring srcWide = readSourceEditWide();
-    float srcHeight = kSourceMinHeightDip;
-    if (m_sourceFormat) {
-        Microsoft::WRL::ComPtr<IDWriteTextLayout> measureLayout;
-        if (SUCCEEDED(m_dwriteFactory->CreateTextLayout(
-                srcWide.c_str(), static_cast<UINT32>(srcWide.size()),
-                m_sourceFormat.Get(),
-                (std::max)(40.0f, contentWidth - 9.0f - 8.0f - kSourceClearAreaDip), 4000.0f,
-                measureLayout.GetAddressOf())) &&
-            measureLayout) {
-            DWRITE_TEXT_METRICS tm{};
-            if (SUCCEEDED(measureLayout->GetMetrics(&tm))) {
-                srcHeight = std::clamp(tm.height + 4.0f, kSourceMinHeightDip,
-                                       kSourceLineHeightDip * static_cast<float>(kMaxSourceLines));
-            }
-        }
-    }
-    const float sourceBoxHeight = srcHeight + 14.0f;
-
-    // 2. 主体译文/状态布局
-    const PopupState st = m_state.load(std::memory_order_acquire);
-    const bool zh = tools3000::core::isUiLanguageChinese();
-    std::wstring bodyWide;
-    if (st == PopupState::Loading) {
-        if (!m_loadingStageTextUtf8.empty()) {
-            bodyWide = tools3000::core::WinUtils::utf8ToWstring(m_loadingStageTextUtf8);
-        } else {
-            bodyWide = (zh ? std::wstring(L"正在使用 ") : std::wstring(L"Translating via ")) +
-                       tools3000::core::WinUtils::utf8ToWstring(m_providerLabelUtf8) +
-                       (zh ? std::wstring(L" 翻译...") : std::wstring(L"..."));
-        }
-    } else if (st == PopupState::Error) {
-        bodyWide = tools3000::core::WinUtils::utf8ToWstring(m_errorTextUtf8);
-    } else if (st == PopupState::Empty) {
-        bodyWide = zh
-            ? std::wstring(L"在输入框中输入文字，停止输入后自动翻译")
-            : std::wstring(L"Type in the box above to translate automatically");
-    } else if (st == PopupState::Pending) {
-        bodyWide = zh
-            ? std::wstring(L"等待输入完成，即将自动翻译...")
-            : std::wstring(L"Waiting for typing to finish...");
-    } else {
-        bodyWide = tools3000::core::WinUtils::utf8ToWstring(m_translatedTextUtf8);
-    }
-
-    m_bodyLayout.Reset();
-    float bodyNaturalHeight = 32.0f;
-    if (m_bodyFormat) {
-        if (SUCCEEDED(m_dwriteFactory->CreateTextLayout(
-                bodyWide.c_str(), static_cast<UINT32>(bodyWide.size()),
-                m_bodyFormat.Get(), contentWidth - 8.0f, 4000.0f,
-                m_bodyLayout.GetAddressOf())) &&
-            m_bodyLayout) {
-            DWRITE_TEXT_METRICS tm{};
-            if (SUCCEEDED(m_bodyLayout->GetMetrics(&tm))) {
-                bodyNaturalHeight = (std::max)(26.0f, tm.height + 6.0f);
-            }
-        }
-    }
-    m_bodyContentHeight = bodyNaturalHeight;
-
-    const float fixedChromeHeight = kHeaderHeightDip + kSectionGapDip + sourceBoxHeight + kSectionGapDip + kFooterHeightDip + 10.0f;
-    const float desiredHeightDip = std::clamp(fixedChromeHeight + bodyNaturalHeight, kMinCardHeightDip, kMaxCardHeightDip);
-    const float bodyViewportH = (std::max)(44.0f, desiredHeightDip - fixedChromeHeight);
-
-    const float bodyTopDip = kHeaderHeightDip + kSectionGapDip + sourceBoxHeight + kSectionGapDip;
-    m_sourceCardRect = D2D1::RectF(
-        kOuterPadDip, kHeaderHeightDip + kSectionGapDip,
-        kCardWidthDip - kOuterPadDip, bodyTopDip - kSectionGapDip);
-    {
-        const float clearSize = 18.0f;
-        const float clearCx = m_sourceCardRect.right - 10.0f - clearSize * 0.5f;
-        const float clearCy = m_sourceCardRect.top + 9.0f + clearSize * 0.5f;
-        m_clearSourceBtnRect = D2D1::RectF(
-            clearCx - clearSize * 0.5f, clearCy - clearSize * 0.5f,
-            clearCx + clearSize * 0.5f, clearCy + clearSize * 0.5f);
-    }
-    m_bodyViewportRect = D2D1::RectF(
-        kOuterPadDip, bodyTopDip,
-        kCardWidthDip - kOuterPadDip, bodyTopDip + bodyViewportH);
-    m_maxScrollY = (std::max)(0.0f, m_bodyContentHeight - bodyViewportH);
-    m_scrollY = std::clamp(m_scrollY, 0.0f, m_maxScrollY);
-
-    // 3. 顶栏交互式语种三件套（源语种下拉 + 一键互译交换 + 目标语种下拉）精确测宽布局
-    const std::string srcLabelUtf8 = formatLanguagePillLabel(m_sourceLangPref, zh, false, m_detectedSourceLang);
-    const std::string dstLabelUtf8 = formatLanguagePillLabel(
-        m_effectiveTargetLang, zh, m_targetLangPref == "auto");
-    const std::wstring srcLabelW = tools3000::core::WinUtils::utf8ToWstring(srcLabelUtf8);
-    const std::wstring dstLabelW = tools3000::core::WinUtils::utf8ToWstring(dstLabelUtf8);
-
-    constexpr float pillH = 26.0f;
-    const float pillTop = (kHeaderHeightDip - pillH) * 0.5f;
-    const float srcPillW = std::clamp(measureBadgeTextWidth(srcLabelW) + 26.0f, 62.0f, 118.0f);
-    const float dstPillW = std::clamp(measureBadgeTextWidth(dstLabelW) + 26.0f, 62.0f, 118.0f);
-    constexpr float swapW = 26.0f;
-    constexpr float langGap = 5.0f;
-
-    m_sourceLangRect = D2D1::RectF(kOuterPadDip, pillTop, kOuterPadDip + srcPillW, pillTop + pillH);
-    m_swapLangRect = D2D1::RectF(
-        m_sourceLangRect.right + langGap, pillTop,
-        m_sourceLangRect.right + langGap + swapW, pillTop + pillH);
-    m_targetLangRect = D2D1::RectF(
-        m_swapLangRect.right + langGap, pillTop,
-        m_swapLangRect.right + langGap + dstPillW, pillTop + pillH);
-
-    constexpr float iconBtnSize = 26.0f;
-    const float topBtnY = (kHeaderHeightDip - iconBtnSize) * 0.5f;
-    m_closeBtnRect = D2D1::RectF(
-        kCardWidthDip - kOuterPadDip - iconBtnSize, topBtnY,
-        kCardWidthDip - kOuterPadDip, topBtnY + iconBtnSize);
-    m_pinBtnRect = D2D1::RectF(
-        m_closeBtnRect.left - 6.0f - iconBtnSize, topBtnY,
-        m_closeBtnRect.left - 6.0f, topBtnY + iconBtnSize);
-    m_headerDragRect = D2D1::RectF(m_targetLangRect.right + 4.0f, 0.0f, m_pinBtnRect.left - 4.0f, kHeaderHeightDip);
-    m_providerRect = D2D1::RectF(
-        m_targetLangRect.right + 10.0f, 10.0f,
-        (std::max)(m_targetLangRect.right + 10.0f, m_pinBtnRect.left - 8.0f), 34.0f);
-
-    // 4. 底栏按钮
-    const float footerTopDip = desiredHeightDip - kFooterHeightDip;
-    const float btnH = 28.0f;
-    const float btnY = footerTopDip + (kFooterHeightDip - btnH) * 0.5f;
-    const float copyW = 104.0f;
-    const float retryW = 68.0f;
-    m_copyBtnRect = D2D1::RectF(
-        kCardWidthDip - kOuterPadDip - copyW, btnY,
-        kCardWidthDip - kOuterPadDip, btnY + btnH);
-    m_retryBtnRect = D2D1::RectF(
-        m_copyBtnRect.left - 8.0f - retryW, btnY,
-        m_copyBtnRect.left - 8.0f, btnY + btnH);
-
-    const int physW = static_cast<int>(std::lround(kCardWidthDip * m_dpiScale));
-    const int physH = static_cast<int>(std::lround(desiredHeightDip * m_dpiScale));
-    m_clientW = physW;
-    m_clientH = physH;
-
-    RECT targetRect{};
-    if (repositionAtAnchor) {
-        targetRect = computePopupPlacement(m_anchorPt, physW, physH, mi.rcWork);
-    } else {
-        RECT curRect{};
-        if (GetWindowRect(hwnd, &curRect)) {
-            const int x = std::clamp(static_cast<int>(curRect.left),
-                                     static_cast<int>(mi.rcWork.left) + kWorkAreaMarginDip,
-                                     (std::max)(static_cast<int>(mi.rcWork.left) + kWorkAreaMarginDip,
-                                                static_cast<int>(mi.rcWork.right) - physW - kWorkAreaMarginDip));
-            const int y = std::clamp(static_cast<int>(curRect.top),
-                                     static_cast<int>(mi.rcWork.top) + kWorkAreaMarginDip,
-                                     (std::max)(static_cast<int>(mi.rcWork.top) + kWorkAreaMarginDip,
-                                                static_cast<int>(mi.rcWork.bottom) - physH - kWorkAreaMarginDip));
-            targetRect = RECT{x, y, x + physW, y + physH};
-        } else {
-            targetRect = computePopupPlacement(m_anchorPt, physW, physH, mi.rcWork);
-        }
-    }
-
-    SetWindowPos(
-        hwnd, HWND_TOPMOST,
-        targetRect.left, targetRect.top,
-        physW, physH,
-        SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
-    tools3000::core::WinUtils::applyUniversalRoundedCorners(
-        hwnd, physW, physH, static_cast<int>(std::lround(kCornerRadiusDip * m_dpiScale)));
-
-    // 5. 将原生 EDIT 子控件贴合到原文卡片内部
-    if (m_sourceEditHwnd && IsWindow(m_sourceEditHwnd)) {
-        const float editLeftDip = m_sourceCardRect.left + 9.0f;
-        const float editTopDip = m_sourceCardRect.top + 7.0f;
-        const float editRightDip = m_sourceCardRect.right - 8.0f - kSourceClearAreaDip;
-        const float editWidthDip = (std::max)(40.0f, editRightDip - editLeftDip);
-        const float editHeightDip = (std::max)(kSourceMinHeightDip, srcHeight);
-        const int ex = static_cast<int>(std::lround(editLeftDip * m_dpiScale));
-        const int ey = static_cast<int>(std::lround(editTopDip * m_dpiScale));
-        const int ew = (std::max)(1, static_cast<int>(std::lround(editWidthDip * m_dpiScale)));
-        const int eh = (std::max)(1, static_cast<int>(std::lround(editHeightDip * m_dpiScale)));
-        SetWindowPos(m_sourceEditHwnd, HWND_TOP, ex, ey, ew, eh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    }
-
-    if (m_renderTarget) {
-        m_renderTarget->SetDpi(96.0f * m_dpiScale, 96.0f * m_dpiScale);
-        m_renderTarget->Resize(D2D1::SizeU(
-            static_cast<UINT32>((std::max)(1, physW)),
-            static_cast<UINT32>((std::max)(1, physH))));
-    }
-}
-
 void QuickTranslatePopupWindow::presentLoadingOnUiThread(
     uint64_t requestId,
     const std::string& sourceText,
@@ -1729,6 +1342,10 @@ void QuickTranslatePopupWindow::presentLoadingOnUiThread(
     m_providerLabelUtf8 = providerLabel;
     hideProviderTip();
     m_providerDetailUtf8.clear();
+    m_dictPhoneticUtf8.clear();
+    m_dictSummaryUtf8.clear();
+    m_dictLayout.Reset();
+    m_isSavedInVocab = tools3000::core::translate::TranslateVault::instance().isInVocab(sourceText);
     if (!preserveManualEdit) {
         m_sourceLangPref = sourcePref.empty() ? "auto" : sourcePref;
     }
@@ -1740,6 +1357,7 @@ void QuickTranslatePopupWindow::presentLoadingOnUiThread(
     m_detectedSourceLang = (m_sourceLangPref != "auto") ? m_sourceLangPref : std::string();
     m_fromClipboard = fromClipboard && !preserveManualEdit;
     m_copiedFeedbackActive = false;
+    m_pressedButton = HitButton::None;
     m_loadingFrame = 0;
     m_scrollY = 0.0f;
     m_anchorPt = anchorPt;
@@ -1766,6 +1384,10 @@ void QuickTranslatePopupWindow::presentEmptyOnUiThread(uint64_t requestId, POINT
     const bool wasVisible = (IsWindowVisible(hwnd) != FALSE);
     m_activeUiRequestId = requestId;
     m_sourceTextUtf8.clear();
+    m_dictPhoneticUtf8.clear();
+    m_dictSummaryUtf8.clear();
+    m_dictLayout.Reset();
+    m_isSavedInVocab = false;
     m_translatedTextUtf8.clear();
     m_loadingStageTextUtf8.clear();
     m_errorTextUtf8.clear();
@@ -1885,6 +1507,76 @@ void QuickTranslatePopupWindow::presentErrorOnUiThread(
     render();
 }
 
+void QuickTranslatePopupWindow::presentDictPreviewOnUiThread(
+    uint64_t requestId,
+    const std::string& phoneticLine,
+    const std::string& summaryLine) {
+    if (m_shuttingDown.load(std::memory_order_acquire)) return;
+    if (requestId != m_activeUiRequestId) return;
+    HWND hwnd = m_hwnd.load(std::memory_order_acquire);
+    if (!hwnd || !IsWindow(hwnd) || m_state.load(std::memory_order_acquire) == PopupState::Hidden) {
+        return;
+    }
+
+    m_dictPhoneticUtf8 = phoneticLine;
+    m_dictSummaryUtf8 = summaryLine;
+    rebuildLayoutsAndResize(false);
+    render();
+}
+
+void QuickTranslatePopupWindow::startAsyncWordLookup(
+    uint64_t requestId,
+    const std::string& cleanedWord,
+    std::shared_ptr<std::atomic<bool>> cancelFlag) {
+    std::thread([this, requestId, cleanedWord, cancelFlag]() {
+        if ((cancelFlag && cancelFlag->load(std::memory_order_acquire)) ||
+            m_shuttingDown.load(std::memory_order_acquire)) {
+            return;
+        }
+        const auto lookup = tools3000::core::translate::TranslateDictionary::lookupWord(cleanedWord, 4500);
+        if (!lookup.success ||
+            (cancelFlag && cancelFlag->load(std::memory_order_acquire)) ||
+            m_shuttingDown.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        std::string phonetic;
+        if (!lookup.phoneticUs.empty() && !lookup.phoneticUk.empty() && lookup.phoneticUs != lookup.phoneticUk) {
+            phonetic = "US " + lookup.phoneticUs + " / UK " + lookup.phoneticUk;
+        } else if (!lookup.phoneticUs.empty()) {
+            phonetic = lookup.phoneticUs;
+        } else if (!lookup.phoneticUk.empty()) {
+            phonetic = lookup.phoneticUk;
+        }
+
+        std::string summary;
+        if (!phonetic.empty()) {
+            summary = phonetic;
+        }
+        if (!lookup.meanings.empty()) {
+            const auto& m = lookup.meanings[0];
+            if (!m.definitions.empty()) {
+                if (!summary.empty()) summary += "  ";
+                if (!m.partOfSpeech.empty()) {
+                    summary += "[" + m.partOfSpeech + "] ";
+                }
+                summary += m.definitions[0];
+            }
+        }
+        if (summary.empty()) return;
+
+        tools3000::core::MainThreadDispatcher::instance().post(
+            [this, requestId, phonetic = std::move(phonetic), summary = std::move(summary)]() {
+                presentDictPreviewOnUiThread(requestId, phonetic, summary);
+            });
+    }).detach();
+}
+
+void QuickTranslatePopupWindow::setOpenTranslatorWindowCallback(OpenTranslatorWindowCallback cb) {
+    std::lock_guard lock(m_callbackMutex);
+    m_openTranslatorCb = std::move(cb);
+}
+
 void QuickTranslatePopupWindow::reloadTheme() {
     HWND hwnd = m_hwnd.load(std::memory_order_acquire);
     if (hwnd && IsWindow(hwnd) && IsWindowVisible(hwnd)) {
@@ -1899,6 +1591,7 @@ void QuickTranslatePopupWindow::hide() {
         std::lock_guard lock(m_workerMutex);
         cancelActiveWorkerLocked();
     }
+    tools3000::core::translate::TtsPlayer::instance().stop();
     m_state.store(PopupState::Hidden, std::memory_order_release);
     m_pinned = false;
     m_menuOpen = false;
@@ -1909,8 +1602,16 @@ void QuickTranslatePopupWindow::hide() {
     m_swallowReturnChar = false;
     m_hoveredButton = HitButton::None;
     hideProviderTip();
+    m_isSavedInVocab = false;
+    m_hoveredButton = HitButton::None;
+    m_pressedButton = HitButton::None;
     m_providerDetailUtf8.clear();
+    m_dictPhoneticUtf8.clear();
+    m_dictSummaryUtf8.clear();
     if (HWND hwnd = m_hwnd.load(std::memory_order_acquire); hwnd && IsWindow(hwnd)) {
+        if (GetCapture() == hwnd) {
+            ReleaseCapture();
+        }
         KillTimer(hwnd, kTimerLoadingAnim);
         KillTimer(hwnd, kTimerCopyReset);
         cancelDebounceTranslation();
@@ -1918,6 +1619,7 @@ void QuickTranslatePopupWindow::hide() {
     }
     discardDeviceResources();
     m_bodyLayout.Reset();
+    m_dictLayout.Reset();
 }
 
 bool QuickTranslatePopupWindow::isVisible() const noexcept {
@@ -1936,6 +1638,9 @@ QuickTranslatePopupWindow::HitButton QuickTranslatePopupWindow::hitTestButton(PO
     if (hasRawSourceInput() && pointInD2DRect(m_clearSourceBtnRect, x, y)) {
         return HitButton::ClearSource;
     }
+    if (pointInD2DRect(m_speakBtnRect, x, y)) return HitButton::Speak;
+    if (pointInD2DRect(m_vocabBtnRect, x, y)) return HitButton::ToggleVocab;
+    if (pointInD2DRect(m_expandBtnRect, x, y)) return HitButton::OpenFullWindow;
     if (m_state.load(std::memory_order_acquire) == PopupState::Ready && pointInD2DRect(m_copyBtnRect, x, y)) {
         return HitButton::Copy;
     }
@@ -1952,6 +1657,58 @@ QuickTranslatePopupWindow::HitButton QuickTranslatePopupWindow::hitTestButton(PO
         return HitButton::ProviderBadge;
     }
     return HitButton::None;
+}
+
+D2D1_RECT_F QuickTranslatePopupWindow::buttonRectFor(HitButton btn) const noexcept {
+    switch (btn) {
+        case HitButton::SourceLang:     return m_sourceLangRect;
+        case HitButton::SwapLang:       return m_swapLangRect;
+        case HitButton::TargetLang:     return m_targetLangRect;
+        case HitButton::Close:          return m_closeBtnRect;
+        case HitButton::Pin:            return m_pinBtnRect;
+        case HitButton::ClearSource:    return m_clearSourceBtnRect;
+        case HitButton::Speak:          return m_speakBtnRect;
+        case HitButton::ToggleVocab:    return m_vocabBtnRect;
+        case HitButton::OpenFullWindow: return m_expandBtnRect;
+        case HitButton::Copy:           return m_copyBtnRect;
+        case HitButton::Retry:          return m_retryBtnRect;
+        default:                        return D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+
+bool QuickTranslatePopupWindow::isButtonHitWithSlop(HitButton btn, POINT clientPt, float slopDip) const noexcept {
+    if (!isActionableButton(btn)) return false;
+    const PopupState st = m_state.load(std::memory_order_acquire);
+    if (btn == HitButton::Copy && st != PopupState::Ready) return false;
+    if (btn == HitButton::Retry && st == PopupState::Loading) return false;
+    const HitButton strictHit = hitTestButton(clientPt);
+    if (strictHit == btn) return true;
+    if (isActionableButton(strictHit) && strictHit != btn) return false;
+    const D2D1_RECT_F rc = buttonRectFor(btn);
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return false;
+    const float safeScale = (std::max)(0.5f, m_dpiScale);
+    const float x = static_cast<float>(clientPt.x) / safeScale;
+    const float y = static_cast<float>(clientPt.y) / safeScale;
+    const float slop = (std::max)(0.0f, slopDip);
+    return x >= rc.left - slop && x <= rc.right + slop &&
+           y >= rc.top - slop && y <= rc.bottom + slop;
+}
+
+void QuickTranslatePopupWindow::executeButtonAction(HitButton btn) {
+    switch (btn) {
+        case HitButton::SourceLang:     showSourceLanguageMenu(); break;
+        case HitButton::SwapLang:       swapLanguages(); break;
+        case HitButton::TargetLang:     showTargetLanguageMenu(); break;
+        case HitButton::Close:          hide(); break;
+        case HitButton::Pin:            m_pinned = !m_pinned; render(); break;
+        case HitButton::Copy:           copyTranslationToClipboard(); break;
+        case HitButton::Retry:          triggerRetry(); break;
+        case HitButton::ClearSource:    clearSourceAndTranslation(); break;
+        case HitButton::Speak:          triggerSpeak(); break;
+        case HitButton::ToggleVocab:    toggleSaveToVocab(); break;
+        case HitButton::OpenFullWindow: openInFullTranslatorWindow(); break;
+        default: break;
+    }
 }
 
 void QuickTranslatePopupWindow::copyTranslationToClipboard() {
@@ -1971,6 +1728,11 @@ void QuickTranslatePopupWindow::copyTranslationToClipboard() {
 }
 
 void QuickTranslatePopupWindow::triggerRetry() {
+    if (!m_manualInput && QuickTranslateZhConvertHelper::isZhConvertTargetCode(m_targetLangPref) &&
+        m_state.load(std::memory_order_acquire) == PopupState::Ready) {
+        replaceSourceSelection();
+        return;
+    }
     if (m_sourceEditHwnd && IsWindow(m_sourceEditHwnd)) {
         translateSourceEditNow(/*bypassCache=*/true);
         return;
@@ -1979,6 +1741,62 @@ void QuickTranslatePopupWindow::triggerRetry() {
     translateTextAsync(
         m_sourceTextUtf8, m_fromClipboard, m_anchorPt,
         /*bypassCache=*/true, m_targetLangPref, m_sourceLangPref);
+}
+
+void QuickTranslatePopupWindow::triggerSpeak() {
+    if (m_sourceTextUtf8.empty() && m_translatedTextUtf8.empty()) return;
+    const bool isWord = tools3000::core::translate::TranslateDictionary::isLookupEligibleWord(m_sourceTextUtf8);
+    if (isWord) {
+        tools3000::core::translate::TtsPlayer::instance().speakAsync(m_sourceTextUtf8, "en-US", 0);
+        return;
+    }
+    if (m_state.load(std::memory_order_acquire) == PopupState::Ready && !m_translatedTextUtf8.empty()) {
+        tools3000::core::translate::TtsPlayer::instance().speakAsync(m_translatedTextUtf8, m_effectiveTargetLang, 0);
+    } else if (!m_sourceTextUtf8.empty()) {
+        tools3000::core::translate::TtsPlayer::instance().speakAsync(m_sourceTextUtf8, m_detectedSourceLang, 0);
+    }
+}
+
+void QuickTranslatePopupWindow::toggleSaveToVocab() {
+    if (m_sourceTextUtf8.empty()) return;
+    bool savedNow = false;
+    const std::string translation = m_translatedTextUtf8;
+    const bool ok = tools3000::core::translate::TranslateVault::instance().toggleVocab(
+        m_sourceTextUtf8,
+        m_dictPhoneticUtf8,
+        translation,
+        m_dictSummaryUtf8,
+        &savedNow,
+        m_detectedSourceLang,
+        m_effectiveTargetLang);
+    if (ok) {
+        m_isSavedInVocab = savedNow;
+        render();
+        const bool zh = tools3000::core::isUiLanguageChinese();
+        const wchar_t* msg = savedNow
+            ? tools3000::core::trWCstrFor(zh, L"已收藏到生词本", L"Saved to vocabulary")
+            : tools3000::core::trWCstrFor(zh, L"已从生词本移出", L"Removed from vocabulary");
+        tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{msg});
+    }
+}
+
+void QuickTranslatePopupWindow::openInFullTranslatorWindow() {
+    OpenTranslatorWindowCallback cb;
+    {
+        std::lock_guard lock(m_callbackMutex);
+        cb = m_openTranslatorCb;
+    }
+    const std::string srcText = m_sourceTextUtf8;
+    const std::string srcLang = m_sourceLangPref;
+    const std::string dstLang = m_effectiveTargetLang;
+    if (cb) {
+        if (!m_pinned) {
+            hide();
+        }
+        cb(srcText, srcLang, dstLang);
+    } else {
+        LOG_WARN("QuickTranslatePopupWindow: openTranslatorWindow callback not registered");
+    }
 }
 
 void QuickTranslatePopupWindow::applyLanguageSelection(
@@ -2031,6 +1849,12 @@ void QuickTranslatePopupWindow::swapLanguages() {
         currentSource = sanitizeAndTrimInput(readSourceEditUtf8());
     }
     if (currentSource.empty()) return;
+    if (QuickTranslateZhConvertHelper::isZhConvertTargetCode(m_targetLangPref)) {
+        const std::string nextTarget = QuickTranslateZhConvertHelper::swapZhConvertTargetCode(
+            m_targetLangPref, m_effectiveTargetLang);
+        applyLanguageSelection("auto", nextTarget, /*swapTextWithResult=*/true);
+        return;
+    }
     const auto settings = tools3000::core::translate::TranslationService::instance().loadSettings();
     const bool explicitSourceBefore = (m_sourceLangPref != "auto");
     const LanguagePair next = computeSwappedLanguagePair(
@@ -2126,6 +1950,8 @@ void QuickTranslatePopupWindow::showTargetLanguageMenu() {
             zh ? entry.zhMenu : entry.enMenu);
     }
 
+    QuickTranslateZhConvertHelper::appendMenuItems(menu, m_targetLangPref, zh);
+
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(
         menu,
@@ -2148,7 +1974,9 @@ void QuickTranslatePopupWindow::showTargetLanguageMenu() {
     m_menuOpen = false;
     SetForegroundWindow(hwnd);
 
-    if (cmd == kMenuIdAuto) {
+    if (const std::string zhTarget = QuickTranslateZhConvertHelper::resolveMenuCommand(cmd); !zhTarget.empty()) {
+        applyLanguageSelection("auto", zhTarget);
+    } else if (cmd == kMenuIdAuto) {
         applyLanguageSelection(m_sourceLangPref, "auto");
     } else if (cmd >= kMenuIdLangBase && cmd < kMenuIdLangBase + kSupportedLanguages.size()) {
         const auto& chosen = kSupportedLanguages[cmd - kMenuIdLangBase];
@@ -2228,299 +2056,6 @@ void QuickTranslatePopupWindow::showProviderTip() {
     }
     ShowWindow(tip, SW_SHOWNOACTIVATE);
     UpdateWindow(tip);
-}
-
-void QuickTranslatePopupWindow::render() {
-    HWND hwnd = m_hwnd.load(std::memory_order_acquire);
-    if (!hwnd || !IsWindow(hwnd) || m_state.load(std::memory_order_acquire) == PopupState::Hidden) {
-        return;
-    }
-    if (!createDeviceResources() || !m_renderTarget) {
-        return;
-    }
-
-    const auto palette = PopupPalette::current();
-    const bool zh = tools3000::core::isUiLanguageChinese();
-    const float w = static_cast<float>(m_clientW) / (std::max)(0.5f, m_dpiScale);
-    const float h = static_cast<float>(m_clientH) / (std::max)(0.5f, m_dpiScale);
-
-    m_renderTarget->BeginDraw();
-    m_renderTarget->Clear(palette.bg);
-
-    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
-    m_renderTarget->CreateSolidColorBrush(palette.border, brush.GetAddressOf());
-    if (!brush) {
-        m_renderTarget->EndDraw();
-        return;
-    }
-
-    // 1. 精致描边外框
-    brush->SetColor(palette.border);
-    m_renderTarget->DrawRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), kCornerRadiusDip, kCornerRadiusDip),
-        brush.Get(), 1.0f);
-
-    // 2. 顶栏交互式语言三件套：[源语种 ▾] [⇄] [目标语种 ▾]
-    auto drawLangPill = [&](const D2D1_RECT_F& rc, const std::wstring& label, bool accentStyle, bool hovered) {
-        if (hovered) {
-            brush->SetColor(palette.accent);
-        } else if (accentStyle) {
-            brush->SetColor(palette.badgeBg);
-        } else {
-            brush->SetColor(palette.pillBg);
-        }
-        m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(rc, 6.0f, 6.0f), brush.Get());
-
-        brush->SetColor(hovered ? palette.accent : (accentStyle ? palette.badgeBorder : palette.pillBorder));
-        m_renderTarget->DrawRoundedRectangle(D2D1::RoundedRect(rc, 6.0f, 6.0f), brush.Get(), 1.0f);
-
-        const D2D1_COLOR_F fg = hovered
-            ? palette.accentText
-            : (accentStyle ? palette.badgeText : palette.titleText);
-        if (m_badgeFormat) {
-            const D2D1_RECT_F textRc = D2D1::RectF(rc.left + 8.0f, rc.top, rc.right - 16.0f, rc.bottom);
-            m_badgeFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            brush->SetColor(fg);
-            m_renderTarget->DrawTextW(
-                label.c_str(), static_cast<UINT32>(label.size()),
-                m_badgeFormat.Get(), textRc, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-        }
-
-        // 矢量向下展开小三角 (chevron)
-        const float cx = rc.right - 9.5f;
-        const float cy = (rc.top + rc.bottom) * 0.5f + 0.5f;
-        brush->SetColor(fg);
-        m_renderTarget->DrawLine(D2D1::Point2F(cx - 3.0f, cy - 1.8f), D2D1::Point2F(cx, cy + 1.5f), brush.Get(), 1.4f);
-        m_renderTarget->DrawLine(D2D1::Point2F(cx, cy + 1.5f), D2D1::Point2F(cx + 3.0f, cy - 1.8f), brush.Get(), 1.4f);
-    };
-
-    const std::wstring srcLabelW = tools3000::core::WinUtils::utf8ToWstring(
-        formatLanguagePillLabel(m_sourceLangPref, zh, false, m_detectedSourceLang));
-    const std::wstring dstLabelW = tools3000::core::WinUtils::utf8ToWstring(
-        formatLanguagePillLabel(m_effectiveTargetLang, zh, m_targetLangPref == "auto"));
-
-    drawLangPill(m_sourceLangRect, srcLabelW, m_sourceLangPref != "auto", m_hoveredButton == HitButton::SourceLang);
-
-    // 2a. 中间一键互译交换按钮（矢量双向水平箭头）
-    {
-        const bool hovered = (m_hoveredButton == HitButton::SwapLang);
-        if (hovered) {
-            brush->SetColor(palette.btnHoverBg);
-            m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(m_swapLangRect, 6.0f, 6.0f), brush.Get());
-        }
-        const float cx = (m_swapLangRect.left + m_swapLangRect.right) * 0.5f;
-        const float cy = (m_swapLangRect.top + m_swapLangRect.bottom) * 0.5f;
-        brush->SetColor(hovered ? palette.accent : palette.mutedText);
-        // 上箭头向右 (->)
-        m_renderTarget->DrawLine(D2D1::Point2F(cx - 5.5f, cy - 2.6f), D2D1::Point2F(cx + 5.5f, cy - 2.6f), brush.Get(), 1.4f);
-        m_renderTarget->DrawLine(D2D1::Point2F(cx + 2.8f, cy - 5.0f), D2D1::Point2F(cx + 5.5f, cy - 2.6f), brush.Get(), 1.4f);
-        m_renderTarget->DrawLine(D2D1::Point2F(cx + 2.8f, cy - 0.2f), D2D1::Point2F(cx + 5.5f, cy - 2.6f), brush.Get(), 1.4f);
-        // 下箭头向左 (<-)
-        m_renderTarget->DrawLine(D2D1::Point2F(cx + 5.5f, cy + 2.6f), D2D1::Point2F(cx - 5.5f, cy + 2.6f), brush.Get(), 1.4f);
-        m_renderTarget->DrawLine(D2D1::Point2F(cx - 2.8f, cy + 0.2f), D2D1::Point2F(cx - 5.5f, cy + 2.6f), brush.Get(), 1.4f);
-        m_renderTarget->DrawLine(D2D1::Point2F(cx - 2.8f, cy + 5.0f), D2D1::Point2F(cx - 5.5f, cy + 2.6f), brush.Get(), 1.4f);
-    }
-
-    drawLangPill(m_targetLangRect, dstLabelW, true, m_hoveredButton == HitButton::TargetLang);
-
-    // 2b. 顶栏中部：低噪微署名引擎短名 + 来源标签（兼拖拽区，悬停提亮并展示完整来源明细）
-    const std::wstring sourceTag = m_fromClipboard
-        ? tools3000::core::trW(L"剪贴板", L"Clipboard")
-        : (m_manualInput ? tools3000::core::trW(L"输入", L"Input")
-                         : tools3000::core::trW(L"划词", L"Selection"));
-    const std::wstring providerWide = tools3000::core::WinUtils::utf8ToWstring(m_providerLabelUtf8) +
-                                      L" · " + sourceTag;
-    const D2D1_RECT_F providerRc = D2D1::RectF(
-        m_targetLangRect.right + 10.0f, 10.0f,
-        (std::max)(m_targetLangRect.right + 10.0f, m_pinBtnRect.left - 8.0f), 34.0f);
-    m_providerRect = providerRc;
-    if (m_badgeFormat && providerRc.right > providerRc.left + 20.0f) {
-        const bool providerHovered = (m_hoveredButton == HitButton::ProviderBadge);
-        m_badgeFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        D2D1_COLOR_F provColor = providerHovered ? palette.titleText : palette.mutedText;
-        provColor.a *= providerHovered ? 0.96f : 0.72f;
-        brush->SetColor(provColor);
-        m_renderTarget->DrawTextW(
-            providerWide.c_str(), static_cast<UINT32>(providerWide.size()),
-            m_badgeFormat.Get(), providerRc, brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    }
-
-    // 2c. 顶栏纯矢量按钮：图钉固定 + 关闭 X
-    auto drawIconButtonBg = [&](const D2D1_RECT_F& rc, bool active, bool hovered) {
-        if (active) {
-            brush->SetColor(palette.badgeBg);
-            m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(rc, 6.0f, 6.0f), brush.Get());
-        } else if (hovered) {
-            brush->SetColor(palette.btnHoverBg);
-            m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(rc, 6.0f, 6.0f), brush.Get());
-        }
-    };
-
-    drawIconButtonBg(m_pinBtnRect, m_pinned, m_hoveredButton == HitButton::Pin);
-    {
-        const float cx = (m_pinBtnRect.left + m_pinBtnRect.right) * 0.5f;
-        const float cy = (m_pinBtnRect.top + m_pinBtnRect.bottom) * 0.5f;
-        brush->SetColor(m_pinned ? palette.accent : palette.mutedText);
-        m_renderTarget->DrawLine(D2D1::Point2F(cx - 4.0f, cy - 4.5f), D2D1::Point2F(cx + 4.0f, cy - 4.5f), brush.Get(), 1.5f);
-        m_renderTarget->DrawLine(D2D1::Point2F(cx - 3.0f, cy - 4.5f), D2D1::Point2F(cx - 3.0f, cy + 0.5f), brush.Get(), 1.4f);
-        m_renderTarget->DrawLine(D2D1::Point2F(cx + 3.0f, cy - 4.5f), D2D1::Point2F(cx + 3.0f, cy + 0.5f), brush.Get(), 1.4f);
-        m_renderTarget->DrawLine(D2D1::Point2F(cx - 5.0f, cy + 0.5f), D2D1::Point2F(cx + 5.0f, cy + 0.5f), brush.Get(), 1.5f);
-        m_renderTarget->DrawLine(D2D1::Point2F(cx, cy + 0.5f), D2D1::Point2F(cx, cy + 5.5f), brush.Get(), 1.6f);
-    }
-
-    drawIconButtonBg(m_closeBtnRect, false, m_hoveredButton == HitButton::Close);
-    {
-        const float cx = (m_closeBtnRect.left + m_closeBtnRect.right) * 0.5f;
-        const float cy = (m_closeBtnRect.top + m_closeBtnRect.bottom) * 0.5f;
-        brush->SetColor(m_hoveredButton == HitButton::Close ? palette.titleText : palette.mutedText);
-        m_renderTarget->DrawLine(D2D1::Point2F(cx - 4.5f, cy - 4.5f), D2D1::Point2F(cx + 4.5f, cy + 4.5f), brush.Get(), 1.6f);
-        m_renderTarget->DrawLine(D2D1::Point2F(cx + 4.5f, cy - 4.5f), D2D1::Point2F(cx - 4.5f, cy + 4.5f), brush.Get(), 1.6f);
-    }
-
-    // 顶栏底部分割线
-    brush->SetColor(palette.divider);
-    m_renderTarget->DrawLine(
-        D2D1::Point2F(kOuterPadDip, kHeaderHeightDip),
-        D2D1::Point2F(w - kOuterPadDip, kHeaderHeightDip),
-        brush.Get(), 1.0f);
-
-    // 3. 原文可编辑卡片（仅绘制卡片背景与右侧清空按钮，文字由原生 EDIT 子控件承载）
-    const D2D1_RECT_F sourceBoxRc = m_sourceCardRect;
-    brush->SetColor(palette.sourceBoxBg);
-    m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(sourceBoxRc, 8.0f, 8.0f), brush.Get());
-    if (hasRawSourceInput()) {
-        const bool clearHovered = (m_hoveredButton == HitButton::ClearSource);
-        if (clearHovered) {
-            brush->SetColor(palette.btnHoverBg);
-            m_renderTarget->FillEllipse(
-                D2D1::Ellipse(
-                    D2D1::Point2F((m_clearSourceBtnRect.left + m_clearSourceBtnRect.right) * 0.5f,
-                                  (m_clearSourceBtnRect.top + m_clearSourceBtnRect.bottom) * 0.5f),
-                    10.0f, 10.0f),
-                brush.Get());
-        }
-        const float ccx = (m_clearSourceBtnRect.left + m_clearSourceBtnRect.right) * 0.5f;
-        const float ccy = (m_clearSourceBtnRect.top + m_clearSourceBtnRect.bottom) * 0.5f;
-        brush->SetColor(clearHovered ? palette.titleText : palette.mutedText);
-        const float r = 3.6f;
-        m_renderTarget->DrawLine(D2D1::Point2F(ccx - r, ccy - r), D2D1::Point2F(ccx + r, ccy + r), brush.Get(), 1.5f);
-        m_renderTarget->DrawLine(D2D1::Point2F(ccx + r, ccy - r), D2D1::Point2F(ccx - r, ccy + r), brush.Get(), 1.5f);
-    }
-
-    // 4. 译文 / 加载态 / 错误态主区域（带裁剪滚动、纯矢量加载旋转圆弧与细圆角滚动条）
-    const PopupState st = m_state.load(std::memory_order_acquire);
-    if (m_bodyLayout) {
-        m_renderTarget->PushAxisAlignedClip(m_bodyViewportRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        float bodyTextLeft = m_bodyViewportRect.left + 2.0f;
-        if (st == PopupState::Loading && m_d2dFactory) {
-            const float sr = 6.5f;
-            const float scx = m_bodyViewportRect.left + 10.0f;
-            const float scy = m_bodyViewportRect.top + 11.5f;
-            const float sw = 1.8f;
-            brush->SetColor(palette.scrollTrack);
-            m_renderTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(scx, scy), sr, sr), brush.Get(), sw);
-            constexpr float kPi = 3.14159265f;
-            const float a0 = static_cast<float>(m_loadingFrame) * 0.34f;
-            const float a1 = a0 + 1.45f * kPi;
-            Microsoft::WRL::ComPtr<ID2D1PathGeometry> arcGeo;
-            if (SUCCEEDED(m_d2dFactory->CreatePathGeometry(arcGeo.GetAddressOf())) && arcGeo) {
-                Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
-                if (SUCCEEDED(arcGeo->Open(sink.GetAddressOf())) && sink) {
-                    sink->BeginFigure(D2D1::Point2F(scx + sr * std::cos(a0), scy + sr * std::sin(a0)),
-                                      D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink->AddArc(D2D1::ArcSegment(
-                        D2D1::Point2F(scx + sr * std::cos(a1), scy + sr * std::sin(a1)),
-                        D2D1::SizeF(sr, sr), 0.0f,
-                        D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
-                    sink->EndFigure(D2D1_FIGURE_END_OPEN);
-                    if (SUCCEEDED(sink->Close())) {
-                        brush->SetColor(palette.accent);
-                        m_renderTarget->DrawGeometry(arcGeo.Get(), brush.Get(), sw);
-                    }
-                }
-            }
-            bodyTextLeft = m_bodyViewportRect.left + 24.0f;
-        }
-        if (st == PopupState::Error) {
-            brush->SetColor(palette.errorText);
-        } else if (st == PopupState::Loading) {
-            brush->SetColor(palette.mutedText);
-        } else {
-            brush->SetColor(palette.bodyText);
-        }
-        m_renderTarget->DrawTextLayout(
-            D2D1::Point2F(bodyTextLeft, m_bodyViewportRect.top - m_scrollY),
-            m_bodyLayout.Get(), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-        m_renderTarget->PopAxisAlignedClip();
-    }
-
-    if (m_maxScrollY > 1.0f) {
-        const float trackH = m_bodyViewportRect.bottom - m_bodyViewportRect.top;
-        const float thumbH = (std::max)(24.0f, trackH * (trackH / (std::max)(trackH, m_bodyContentHeight)));
-        const float thumbY = m_bodyViewportRect.top + (m_scrollY / m_maxScrollY) * (trackH - thumbH);
-        const D2D1_RECT_F trackRc = D2D1::RectF(
-            m_bodyViewportRect.right - 4.0f, m_bodyViewportRect.top,
-            m_bodyViewportRect.right, m_bodyViewportRect.bottom);
-        const D2D1_RECT_F thumbRc = D2D1::RectF(
-            m_bodyViewportRect.right - 4.0f, thumbY,
-            m_bodyViewportRect.right, thumbY + thumbH);
-        brush->SetColor(palette.scrollTrack);
-        m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(trackRc, 2.0f, 2.0f), brush.Get());
-        brush->SetColor(palette.scrollThumb);
-        m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(thumbRc, 2.0f, 2.0f), brush.Get());
-    }
-
-    // 5. 底栏分割线 + 快捷提示 + 重试 & 复制按钮
-    const float footerTop = h - kFooterHeightDip;
-    brush->SetColor(palette.divider);
-    m_renderTarget->DrawLine(
-        D2D1::Point2F(kOuterPadDip, footerTop),
-        D2D1::Point2F(w - kOuterPadDip, footerTop),
-        brush.Get(), 1.0f);
-
-    if (m_badgeFormat) {
-        const std::wstring hint = zh
-            ? L"Enter 翻译 · Shift+Enter 换行 · Esc"
-            : L"Enter translate · Shift+Enter newline · Esc";
-        m_badgeFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        brush->SetColor(palette.mutedText);
-        m_renderTarget->DrawTextW(
-            hint.c_str(), static_cast<UINT32>(hint.size()),
-            m_badgeFormat.Get(),
-            D2D1::RectF(kOuterPadDip, footerTop, m_retryBtnRect.left - 8.0f, h),
-            brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    }
-
-    if (st == PopupState::Ready || st == PopupState::Error || st == PopupState::Empty || st == PopupState::Pending) {
-        brush->SetColor(m_hoveredButton == HitButton::Retry ? palette.btnHoverBg : palette.btnBg);
-        m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(m_retryBtnRect, 6.0f, 6.0f), brush.Get());
-        if (m_btnFormat) {
-            const std::wstring retryLabel = zh ? L"翻译" : L"Translate";
-            brush->SetColor(palette.titleText);
-            m_renderTarget->DrawTextW(
-                retryLabel.c_str(), static_cast<UINT32>(retryLabel.size()),
-                m_btnFormat.Get(), m_retryBtnRect, brush.Get());
-        }
-    }
-
-    if (st == PopupState::Ready) {
-        brush->SetColor(m_hoveredButton == HitButton::Copy ? palette.accentHover : palette.accent);
-        m_renderTarget->FillRoundedRectangle(D2D1::RoundedRect(m_copyBtnRect, 6.0f, 6.0f), brush.Get());
-        if (m_btnFormat) {
-            const std::wstring copyLabel = m_copiedFeedbackActive
-                ? (zh ? L"已复制" : L"Copied")
-                : (zh ? L"复制译文" : L"Copy Result");
-            brush->SetColor(palette.accentText);
-            m_renderTarget->DrawTextW(
-                copyLabel.c_str(), static_cast<UINT32>(copyLabel.size()),
-                m_btnFormat.Get(), m_copyBtnRect, brush.Get());
-        }
-    }
-
-    const HRESULT hr = m_renderTarget->EndDraw();
-    if (hr == D2DERR_RECREATE_TARGET) {
-        discardDeviceResources();
-    }
 }
 
 LRESULT CALLBACK QuickTranslatePopupWindow::windowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -2632,7 +2167,12 @@ LRESULT QuickTranslatePopupWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wPa
                 m_trackingMouseLeave = true;
             }
             const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            const HitButton next = hitTestButton(pt);
+            if (m_pressedButton != HitButton::None && (wParam & MK_LBUTTON) == 0) {
+                m_pressedButton = HitButton::None;
+            }
+            const HitButton next = (m_pressedButton != HitButton::None)
+                ? (isButtonHitWithSlop(m_pressedButton, pt, 4.0f) ? m_pressedButton : HitButton::None)
+                : hitTestButton(pt);
             if (next != m_hoveredButton) {
                 if (next == HitButton::ProviderBadge) showProviderTip();
                 else hideProviderTip();
@@ -2696,37 +2236,11 @@ LRESULT QuickTranslatePopupWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wPa
         case WM_LBUTTONDOWN: {
             const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             const HitButton btn = hitTestButton(pt);
-            if (btn == HitButton::SourceLang) {
-                showSourceLanguageMenu();
-                return 0;
-            }
-            if (btn == HitButton::SwapLang) {
-                swapLanguages();
-                return 0;
-            }
-            if (btn == HitButton::TargetLang) {
-                showTargetLanguageMenu();
-                return 0;
-            }
-            if (btn == HitButton::Close) {
-                hide();
-                return 0;
-            }
-            if (btn == HitButton::Pin) {
-                m_pinned = !m_pinned;
+            if (isActionableButton(btn)) {
+                m_pressedButton = btn;
+                m_hoveredButton = btn;
+                SetCapture(hwnd);
                 render();
-                return 0;
-            }
-            if (btn == HitButton::Copy) {
-                copyTranslationToClipboard();
-                return 0;
-            }
-            if (btn == HitButton::Retry) {
-                triggerRetry();
-                return 0;
-            }
-            if (btn == HitButton::ClearSource) {
-                clearSourceAndTranslation();
                 return 0;
             }
             const float xDip = static_cast<float>(pt.x) / (std::max)(0.5f, m_dpiScale);
@@ -2741,12 +2255,51 @@ LRESULT QuickTranslatePopupWindow::handleMessage(HWND hwnd, UINT msg, WPARAM wPa
             }
             return 0;
         }
+        case WM_LBUTTONUP: {
+            const HitButton pressed = m_pressedButton;
+            m_pressedButton = HitButton::None;
+            if (GetCapture() == hwnd) {
+                ReleaseCapture();
+            }
+            if (pressed != HitButton::None) {
+                const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                m_hoveredButton = hitTestButton(pt);
+                if (isButtonHitWithSlop(pressed, pt, 4.0f)) {
+                    executeButtonAction(pressed);
+                } else {
+                    render();
+                }
+            }
+            return 0;
+        }
+        case WM_CAPTURECHANGED:
+        case WM_CANCELMODE: {
+            const bool hadPressed = (m_pressedButton != HitButton::None);
+            m_pressedButton = HitButton::None;
+            if (msg == WM_CANCELMODE && GetCapture() == hwnd) {
+                ReleaseCapture();
+            }
+            if (hadPressed) {
+                render();
+            }
+            return 0;
+        }
         case WM_DPICHANGED: {
             hideProviderTip();
-            const UINT newDpi = HIWORD(wParam);
-            if (newDpi >= 96) {
-                m_dpiScale = static_cast<float>(newDpi) / 96.0f;
+            HMONITOR targetMon = nullptr;
+            if (const auto* suggested = reinterpret_cast<const RECT*>(lParam)) {
+                targetMon = MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST);
             }
+            if (!targetMon) {
+                targetMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            }
+            const float rawScale = targetMon
+                ? tools3000::core::WinUtils::getUiScaleForMonitor(targetMon)
+                : tools3000::core::WinUtils::getUiScale(hwnd);
+            m_dpiScale = std::clamp(
+                rawScale,
+                tools3000::core::dpi::MinUserUiScale,
+                tools3000::core::dpi::MaxEffectiveUiScale);
             rebuildTextFormats();
             rebuildLayoutsAndResize(false);
             render();

@@ -8,13 +8,19 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "capture/PinWindow.h"
+#include "capture/PinFoldThumbnailPolicy.h"
+#include "capture/PinRecycleBin.h"
+#include "capture/PinGifDecoder.h"
+#include "capture/PinOleDragDrop.h"
 #include "capture/PinZoomStage.h"
 #include "core/i18n/UiI18n.h"
 #include "capture/PinWindowInternal.h"
+#include "capture/CaptureFilenameTemplate.h"
 #include "capture/WatermarkRenderer.h"
 #include "capture/ScreenCapture.h"
 #include "capture/ClipboardUtils.h"
 #include "capture/CaptureOverlay.h"
+#include "capture/CollageEditorWindow.h"
 #include "capture/CaptureVectorIcons.h"
 #include "capture/FloatingGlassBar.h"
 #include "capture/TextAnnotationHelper.h"
@@ -30,6 +36,9 @@
 #include "capture/PinGroupBarOverlay.h"
 #include "capture/PinContextMenu.h"
 #include "capture/PinFloatingBarWindow.h"
+#include "capture/PinNotePopup.h"
+#include "capture/PinNoteCaptionWindow.h"
+#include "capture/PinFileNamingPolicy.h"
 #include "capture/PinBorderChromeWindow.h"
 #include "core/events/EventBus.h"
 #include "core/hotkey/HotkeyManager.h"
@@ -60,6 +69,7 @@
 #include <vector>
 #include <d2d1_1.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <windowsx.h>
 
@@ -92,15 +102,64 @@ uint64_t effectiveHotPixelBudgetBytes() noexcept {
         ? overrideVal
         : tools3000::core::currentAdaptiveResourceBudgets().pinHotPixelBudgetBytes;
 }
+
+bool launchGifPinViaDispatcher(const std::wstring& gifPath) {
+    return PinWindow::createFromGifFile(gifPath) != nullptr;
+}
+
+struct PinGifLauncherAutoRegistrar {
+    PinGifLauncherAutoRegistrar() noexcept {
+        PinGifLauncher::registerHandler(&launchGifPinViaDispatcher);
+    }
+    ~PinGifLauncherAutoRegistrar() noexcept {
+        PinGifLauncher::registerHandler(nullptr);
+    }
+} s_pinGifLauncherAutoRegistrar;
+
+POINT healRestoredPinPosition(int x, int y, int winW, int winH) noexcept {
+    const int safeW = (std::max)(16, winW);
+    const int safeH = (std::max)(16, winH);
+    const POINT center{x + safeW / 2, y + safeH / 2};
+    HMONITOR mon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+    const RECT work = tools3000::core::dpi::workArea(mon);
+    const int workW = (std::max)(1, static_cast<int>(work.right - work.left));
+    const int workH = (std::max)(1, static_cast<int>(work.bottom - work.top));
+
+    const RECT targetRc{x, y, x + safeW, y + safeH};
+    RECT inter{};
+    const int minVisibleW = (std::min)(48, safeW);
+    const int minVisibleH = (std::min)(48, safeH);
+    if (IntersectRect(&inter, &targetRc, &work) &&
+        (inter.right - inter.left) >= minVisibleW &&
+        (inter.bottom - inter.top) >= minVisibleH) {
+        return POINT{x, y};
+    }
+
+    int healedX = x;
+    int healedY = y;
+    if (safeW >= workW) {
+        healedX = work.left;
+    } else {
+        healedX = std::clamp(x, static_cast<int>(work.left), static_cast<int>(work.right) - safeW);
+    }
+    if (safeH >= workH) {
+        healedY = work.top;
+    } else {
+        healedY = std::clamp(y, static_cast<int>(work.top), static_cast<int>(work.bottom) - safeH);
+    }
+    return POINT{healedX, healedY};
+}
 } // namespace
 
 void PinWindow::resetModuleShutdown() noexcept {
     s_ocrShuttingDown.store(false, std::memory_order_release);
     PinOcrScheduler::instance().resetShutdownGate();
+    PinGifLauncher::registerHandler(&launchGifPinViaDispatcher);
 }
 
 void PinWindow::beginModuleShutdown() noexcept {
     s_ocrShuttingDown.store(true, std::memory_order_release);
+    PinGifLauncher::registerHandler(nullptr);
     PinFloatingBarWindow::instance().setCursorRestRescueCallback(nullptr);
 }
 
@@ -228,7 +287,7 @@ void PinWindow::ensureImagesMaterialized() const noexcept {
 bool PinWindow::compressCpuImagesToCold() {
     if (!isAlive() || m_isDragging || m_zoomAnimating ||
         m_editingTextReplaceIdx >= 0 || m_grayscale ||
-        isTranslationInFlight()) {
+        isTranslationInFlight() || (isAnimatedGif() && !m_folded)) {
         return false;
     }
 
@@ -275,17 +334,21 @@ bool PinWindow::compressCpuImagesToCold() {
 
 void PinWindow::enterHiddenDormantState() {
     m_trackingMouseLeave = false;
+    stopGifAnimTimer();
     if (m_hwnd) {
+        KillTimer(m_hwnd, kTimerIdColorToast);
         PinFloatingBarWindow::instance().hideIfOwnedBy(m_hwnd);
+        PinNoteCaptionWindow::instance().hideIfOwnedBy(m_hwnd);
         PinBorderChromeWindow::instance().hideIfOwnedBy(m_hwnd);
     }
     stopZoomAnimation(false);
     m_bitmap.Reset();
+    m_foldPreviewBitmap.Reset();
     m_bitmapTiles.clear();
     m_uploadedBitmapWidth = 0;
     m_uploadedBitmapHeight = 0;
     tools3000::core::gpu::trimD2DRenderTargetResources(m_renderTarget.Get());
-    m_renderTarget.Reset();
+    resetRenderTargets();
     (void)compressCpuImagesToCold();
 }
 
@@ -358,6 +421,7 @@ std::shared_ptr<PinWindow> PinWindow::create(const cv::Mat& image, int x, int y,
     const int initW = (std::max)(1, static_cast<int>(std::lround(static_cast<double>(image.cols) * safeInitialScale)));
     const int initH = (std::max)(1, static_cast<int>(std::lround(static_cast<double>(image.rows) * safeInitialScale)));
     pin->m_sourceImage = image.clone();  // 保存原图，供右键"复制到剪贴板"
+    pin->m_usePerPixelAlpha = imageHasRealTransparency(image);
     if (!cleanBaseImage.empty() &&
         cleanBaseImage.cols == image.cols &&
         cleanBaseImage.rows == image.rows) {
@@ -454,10 +518,11 @@ void PinWindow::releaseGraphicsResources() noexcept {
     }
     m_bitmapTiles.clear();
     m_bitmap.Reset();
+    m_foldPreviewBitmap.Reset();
     m_uploadedBitmapWidth = 0;
     m_uploadedBitmapHeight = 0;
     tools3000::core::gpu::trimD2DRenderTargetResources(m_renderTarget.Get());
-    m_renderTarget.Reset();
+    resetRenderTargets();
     m_uiLeadTextFormat.Reset();
     m_uiCenterTextFormat.Reset();
     m_dwriteFactory.Reset();
@@ -480,6 +545,13 @@ void PinWindow::close() {
         PinOcrScheduler::instance().cancelPending(m_pinInstanceId);
     }
     stopZoomAnimation(false);
+    stopGifAnimTimer();
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        KillTimer(m_hwnd, kTimerIdColorToast);
+    }
+    if (m_cropMode) {
+        cancelCropMode();
+    }
     if (m_editingTextReplaceIdx >= 0) {
         if (m_hwnd && IsWindow(m_hwnd)) {
             KillTimer(m_hwnd, 3);
@@ -489,9 +561,12 @@ void PinWindow::close() {
         m_editingTextReplaceWasNew = false;
         clearTextReplaceToolbarRects();
     }
+    pushSnapshotToRecycleBin();
     PinContextMenu::instance().dismiss();
     if (m_hwnd) {
+        if (PinNotePopup::instance().isOwnedBy(m_hwnd)) PinNotePopup::instance().close(false);
         PinFloatingBarWindow::instance().hideIfOwnedBy(m_hwnd);
+        PinNoteCaptionWindow::instance().hideIfOwnedBy(m_hwnd);
         PinBorderChromeWindow::instance().hideIfOwnedBy(m_hwnd);
     }
     clearTranslationState();
@@ -505,6 +580,8 @@ void PinWindow::close() {
         m_cleanBaseVault.clear();
         m_vaultSharesCleanWithSource = false;
     }
+    m_gifFrames.clear();
+    m_gifFrameDelaysMs.clear();
     m_markupElements.clear();
     if (hwndToDestroy && IsWindow(hwndToDestroy)) {
         DestroyWindow(hwndToDestroy);
@@ -536,16 +613,26 @@ void PinWindow::close() {
 
 void PinWindow::closeAll() {
     PinContextMenu::instance().dismiss();
+    PinNotePopup::instance().close(false);
     PinFloatingBarWindow::instance().hide();
+    PinNoteCaptionWindow::instance().hideAll();
     PinBorderChromeWindow::instance().hide();
     std::vector<std::shared_ptr<PinWindow>> targets = std::move(s_instances);
     s_instances.clear();
+    const bool shuttingDown = s_ocrShuttingDown.load(std::memory_order_acquire);
+    if (shuttingDown) {
+        PinRecycleBin::instance().clear();
+    }
     for (auto& pin : targets) {
         if (pin) {
             if (pin->m_pinInstanceId != 0) {
                 PinOcrScheduler::instance().cancelPending(pin->m_pinInstanceId);
             }
             pin->stopZoomAnimation(false);
+            pin->stopGifAnimTimer();
+            if (!shuttingDown) {
+                pin->pushSnapshotToRecycleBin();
+            }
             pin->clearTranslationState();
             {
                 std::lock_guard<std::mutex> vLock(pin->m_imageVaultMutex);
@@ -555,6 +642,8 @@ void PinWindow::closeAll() {
                 pin->m_cleanBaseVault.clear();
                 pin->m_vaultSharesCleanWithSource = false;
             }
+            pin->m_gifFrames.clear();
+            pin->m_gifFrameDelaysMs.clear();
             pin->m_markupElements.clear();
             pin->releaseGraphicsResources();
             HWND hwndToDestroy = std::exchange(pin->m_hwnd, nullptr);
@@ -569,6 +658,8 @@ void PinWindow::closeAll() {
     s_createdGroups.fill(false);
     PinGroupBarOverlay::instance().shutdown();
     if (s_ocrShuttingDown.load(std::memory_order_acquire)) {
+        PinNotePopup::instance().shutdown();
+        PinNoteCaptionWindow::instance().shutdown();
         PinFloatingBarWindow::instance().shutdown();
         PinBorderChromeWindow::instance().shutdown();
         PinZoomStage::unregisterWindowClass();
@@ -596,6 +687,8 @@ void PinWindow::closeAllExcept(const PinWindow* keepPin) {
             PinOcrScheduler::instance().cancelPending(pin->m_pinInstanceId);
         }
         pin->stopZoomAnimation(false);
+        pin->stopGifAnimTimer();
+        pin->pushSnapshotToRecycleBin();
         pin->clearTranslationState();
         {
             std::lock_guard<std::mutex> vLock(pin->m_imageVaultMutex);
@@ -605,6 +698,8 @@ void PinWindow::closeAllExcept(const PinWindow* keepPin) {
             pin->m_cleanBaseVault.clear();
             pin->m_vaultSharesCleanWithSource = false;
         }
+        pin->m_gifFrames.clear();
+        pin->m_gifFrameDelaysMs.clear();
         pin->m_markupElements.clear();
         pin->releaseGraphicsResources();
         HWND hwndToDestroy = std::exchange(pin->m_hwnd, nullptr);
@@ -685,10 +780,45 @@ void PinWindow::setShowShadow(bool show) {
         }
         syncPinZOrderPool();
     }
+    PinSessionStore::instance().scheduleSave();
 }
 
 bool PinWindow::showShadow() const {
     return m_showShadow;
+}
+
+void PinWindow::setAlwaysOnTop(bool alwaysOnTop) {
+    if (!m_hwnd || !IsWindow(m_hwnd)) {
+        m_alwaysOnTop = alwaysOnTop;
+        return;
+    }
+    if (m_alwaysOnTop == alwaysOnTop) {
+        return;
+    }
+    if (m_zoomAnimating || m_zoomStageActive) {
+        stopZoomAnimation(true);
+    }
+    m_alwaysOnTop = alwaysOnTop;
+    SetWindowPos(
+        m_hwnd,
+        alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+        0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (alwaysOnTop) {
+        syncPinZOrderPool(m_hwnd);
+    } else {
+        // 取消置顶后仍维持当前激活贴图位于普通窗口帯最前，且同步将其光边与悬浮栏降入普通帯
+        syncPinZOrderPool(m_hwnd);
+    }
+    render();
+    PinSessionStore::instance().scheduleSave();
+    LOG_INFO("PinWindow: alwaysOnTop set to {}", alwaysOnTop ? "true" : "false");
+    const bool isZh = tools3000::core::isUiLanguageChinese();
+    tools3000::core::EventBus::instance().publish(
+        tools3000::core::ShowToastEvent{
+            alwaysOnTop
+                ? std::wstring(tools3000::core::trWCstrFor(isZh, L"贴图已恢复始终置顶", L"Pin always on top enabled"))
+                : std::wstring(tools3000::core::trWCstrFor(isZh, L"贴图已取消置顶（普通窗口层级）", L"Pin always on top disabled (normal window layer)"))});
 }
 
 HWND PinWindow::findLowestVisiblePinHwnd() noexcept {
@@ -728,33 +858,67 @@ void PinWindow::syncPinZOrderPool(HWND raisedPinHwnd) noexcept {
         ~SyncGuard() noexcept { flag = false; }
     } guard{s_inZOrderSync};
 
+    auto isTopmostHwnd = [](HWND h) noexcept -> bool {
+        return h && IsWindow(h) && ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+    };
+
     const HWND activeMenuRoot = PinContextMenu::instance().activeRootHwnd();
-    const bool menuValid = (activeMenuRoot && IsWindow(activeMenuRoot) &&
-                            (GetWindowLongPtrW(activeMenuRoot, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+    const bool menuValid = isTopmostHwnd(activeMenuRoot);
 
     const auto& floatingBar = PinFloatingBarWindow::instance();
     const HWND barHwnd = floatingBar.isVisible() ? floatingBar.hwnd() : nullptr;
-    const bool barValid = (barHwnd && IsWindow(barHwnd) && IsWindowVisible(barHwnd) &&
-                           (GetWindowLongPtrW(barHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+    const HWND barOwner = floatingBar.ownerHwnd();
+    const bool barValid = (barHwnd && IsWindow(barHwnd) && IsWindowVisible(barHwnd));
 
     if (raisedPinHwnd && IsWindow(raisedPinHwnd) && IsWindowVisible(raisedPinHwnd)) {
-        // 维护池顶边界：[活动菜单] > [悬浮工具栏] > [本次置前的贴图本体]
-        HWND insertAfter = HWND_TOPMOST;
-        if (barValid) {
-            if (menuValid) {
-                SetWindowPos(barHwnd, activeMenuRoot, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        const bool raisedTopmost = isTopmostHwnd(raisedPinHwnd);
+        const bool barOwnedByRaised = (barValid && barOwner == raisedPinHwnd);
+        if (raisedTopmost) {
+            // 置顶帯池顶边界：[活动菜单] > [宿主悬浮栏(若归属本贴图)] > [本次置前贴图本体]
+            // 关键修复：必须先把归属本贴图的 barHwnd 抬至顶部，绝不能把 raisedPinHwnd 插到还停在下层贴图底下的旧 barHwnd 后面！
+            HWND insertAfter = menuValid ? activeMenuRoot : HWND_TOPMOST;
+            if (barOwnedByRaised) {
+                if (!isTopmostHwnd(barHwnd)) {
+                    SetWindowPos(barHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                SetWindowPos(barHwnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                insertAfter = barHwnd;
             }
-            insertAfter = barHwnd;
-        } else if (menuValid) {
-            insertAfter = activeMenuRoot;
+            SetWindowPos(raisedPinHwnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if (barValid && !barOwnedByRaised && barOwner && IsWindow(barOwner)) {
+                const bool otherOwnerTopmost = isTopmostHwnd(barOwner);
+                if (isTopmostHwnd(barHwnd) != otherOwnerTopmost) {
+                    SetWindowPos(barHwnd, otherOwnerTopmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+                                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                SetWindowPos(barHwnd,
+                             PinFloatingBarWindow::resolveInsertAfter(barHwnd, barOwner, activeMenuRoot),
+                             0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        } else {
+            // 普通帯（#204 取消置顶贴图）：严格留在普通窗口帯顶部，绝不升回 HWND_TOPMOST
+            HWND insertAfter = HWND_TOP;
+            if (barOwnedByRaised) {
+                if (isTopmostHwnd(barHwnd)) {
+                    SetWindowPos(barHwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                SetWindowPos(barHwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                insertAfter = barHwnd;
+            }
+            SetWindowPos(raisedPinHwnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
-        SetWindowPos(raisedPinHwnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    } else if (barValid) {
-        SetWindowPos(barHwnd, menuValid ? activeMenuRoot : HWND_TOPMOST,
+    } else if (barValid && barOwner && IsWindow(barOwner)) {
+        const bool ownerTopmost = isTopmostHwnd(barOwner);
+        if (isTopmostHwnd(barHwnd) != ownerTopmost) {
+            SetWindowPos(barHwnd, ownerTopmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+                         0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        SetWindowPos(barHwnd,
+                     PinFloatingBarWindow::resolveInsertAfter(barHwnd, barOwner, activeMenuRoot),
                      0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
-    // 维护池底边界：所有贴图外扩投影/光环统一沉降到最低可见贴图本体的正下方
+    // 单图紧锚同步：每张可见贴图的外扩光环/投影严格紧贴其宿主本体正下方且与宿主同帯
     const HWND lowestPin = findLowestVisiblePinHwnd();
     PinBorderChromeWindow::instance().syncAllChromeZOrder(lowestPin);
 }
@@ -804,6 +968,7 @@ void PinWindow::toggleHideAll() {
 
     if (!show) {
         PinFloatingBarWindow::instance().hide();
+        PinNoteCaptionWindow::instance().hideAll();
         PinBorderChromeWindow::instance().hide();
     }
 
@@ -819,6 +984,9 @@ void PinWindow::toggleHideAll() {
             ShowWindow(pin->m_hwnd, matchFilter ? SW_SHOWNOACTIVATE : SW_HIDE);
             if (matchFilter) {
                 pin->render();
+                if (pin->isGifPlaying() && !pin->m_folded) {
+                    pin->scheduleNextGifFrameTimer();
+                }
                 ++affectedCount;
             }
         } else {
@@ -846,72 +1014,137 @@ void PinWindow::toggleHideAll() {
     LOG_INFO("所有贴图已{}", show ? "显示" : "隐藏");
 }
 
-void PinWindow::arrangeAll() {
+std::vector<cv::Mat> PinWindow::collectVisiblePinImages() {
+    std::vector<cv::Mat> result;
+    result.reserve((std::min)(s_instances.size(), static_cast<size_t>(24)));
+    for (const auto& pin : s_instances) {
+        if (result.size() >= 24) break;
+        if (!pin || !pin->isAlive() || !pin->m_hwnd || !IsWindow(pin->m_hwnd)) continue;
+        if (s_activeGroupFilter != PinGroupConstants::kFilterAllGroups &&
+            pin->m_groupId != s_activeGroupFilter) {
+            continue;
+        }
+        const cv::Mat& img = pin->sourceImage();
+        if (!img.empty() && img.cols >= 2 && img.rows >= 2) {
+            result.push_back(img.clone());
+        }
+    }
+    return result;
+}
+
+void PinWindow::openCollageFromVisiblePins() {
+    auto imgs = collectVisiblePinImages();
+    if (imgs.size() >= 2) {
+        const auto initMode = (imgs.size() >= 4) ? CollageLayoutMode::Grid2 : CollageLayoutMode::Vertical;
+        CollageEditorWindow::instance().openWithImages(std::move(imgs), initMode);
+    } else {
+        const bool isZh = tools3000::core::isUiLanguageChinese();
+        tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{
+            tools3000::core::trWCstrFor(isZh, L"至少需要 2 张贴图才能合并拼图", L"At least 2 pins are required for collage")});
+    }
+}
+
+bool PinWindow::matchesUndoCloseHotkey(WPARAM vk, bool ctrl, bool alt, bool shift) {
+    const auto hk = tools3000::core::HotkeyManager::instance().getHotkeyDef("Pin Undo Close");
+    if (!hk.has_value() || hk->isEmpty() || hk->isDoubleTap() || hk->virtualKey != static_cast<UINT>(vk)) {
+        return false;
+    }
+    const auto curMods = static_cast<tools3000::core::ModKey>(
+        (ctrl ? MOD_CONTROL : 0) | (alt ? MOD_ALT : 0) | (shift ? MOD_SHIFT : 0));
+    return hk->modifiers == curMods;
+}
+
+void PinWindow::arrangeAll(int groupFilter) {
     if (s_instances.empty()) return;
     s_allHidden = false;
-    s_activeGroupFilter = PinGroupConstants::kFilterAllGroups;
 
-    HWND anchorHwnd = nullptr;
+    const int effectiveFilter = (groupFilter == kArrangeUseActiveFilter)
+        ? s_activeGroupFilter
+        : ((groupFilter == PinGroupConstants::kFilterAllGroups)
+               ? PinGroupConstants::kFilterAllGroups
+               : PinGroupPalette::normalizeGroupId(groupFilter));
+    s_activeGroupFilter = effectiveFilter;
+
+    std::vector<std::shared_ptr<PinWindow>> targets;
+    targets.reserve(s_instances.size());
     bool hasGroupedPins = false;
-    for (const auto& pin : s_instances) {
-        if (!pin || !pin->m_hwnd || !IsWindow(pin->m_hwnd)) continue;
-        anchorHwnd = pin->m_hwnd;
+    for (auto& pin : s_instances) {
+        if (!pin || !pin->isAlive() || !pin->m_hwnd || !IsWindow(pin->m_hwnd)) continue;
         if (pin->m_groupId >= PinGroupConstants::kMinGroupId) {
             hasGroupedPins = true;
         }
+        const bool matchFilter = (effectiveFilter == PinGroupConstants::kFilterAllGroups) ||
+                                 (pin->m_groupId == effectiveFilter);
+        if (matchFilter) {
+            targets.push_back(pin);
+        } else {
+            ShowWindow(pin->m_hwnd, SW_HIDE);
+        }
+    }
+    if (targets.empty()) {
+        refreshGroupBar();
+        return;
     }
 
+    const HWND anchorHwnd = targets.back()->m_hwnd;
     const HMONITOR mon = anchorHwnd
         ? MonitorFromWindow(anchorHwnd, MONITOR_DEFAULTTOPRIMARY)
         : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     const RECT wa = tools3000::core::dpi::workArea(mon);
-    const float monScale = std::clamp(tools3000::core::dpi::scaleForMonitor(mon), 1.0f, 4.0f);
+    const float monScale = std::clamp(tools3000::core::WinUtils::getUiScaleForMonitor(mon), 1.0f, 4.0f);
 
-    const int cascadeStep = static_cast<int>(std::lround(32.0f * monScale));
-    const int noteGap = static_cast<int>(std::lround(10.0f * monScale));
-    const int marginX = static_cast<int>(std::lround(36.0f * monScale));
-    const int topStart = wa.top + static_cast<int>(std::lround((hasGroupedPins ? 58.0f : 36.0f) * monScale));
-    int curX = wa.left + marginX;
-    int curY = topStart;
-    int colMaxWidth = static_cast<int>(std::lround(220.0f * monScale));
-    int countInCol = 0;
-    int i = 0;
-
-    for (auto& pin : s_instances) {
-        if (!pin || !pin->m_hwnd) continue;
+    std::vector<PinGridItemInput> layoutInputs;
+    layoutInputs.reserve(targets.size());
+    for (const auto& pin : targets) {
         if (pin->m_zoomAnimating || pin->m_zoomStageActive) {
             pin->stopZoomAnimation(true);
         }
         RECT rc{};
         GetWindowRect(pin->m_hwnd, &rc);
-        const int winW = (std::max)(1, static_cast<int>(rc.right - rc.left));
-        const int winH = (std::max)(1, static_cast<int>(rc.bottom - rc.top));
-
-        const bool isCompactNote = pin->isGeneratedCard() || pin->m_folded || winH <= static_cast<int>(110.0f * monScale);
-        if (countInCol > 0 && (curY + winH > wa.bottom - 24 || countInCol >= 12)) {
-            curX += colMaxWidth + static_cast<int>(std::lround(18.0f * monScale));
-            if (curX + winW > wa.right - 20) {
-                curX = wa.left + marginX + ((i / 12) % 4) * cascadeStep;
-            }
-            curY = topStart;
-            colMaxWidth = static_cast<int>(std::lround(220.0f * monScale));
-            countInCol = 0;
+        const int curW = (std::max)(1, static_cast<int>(rc.right - rc.left));
+        const int curH = (std::max)(1, static_cast<int>(rc.bottom - rc.top));
+        if (pin->m_folded) {
+            layoutInputs.push_back(PinGridItemInput{curW, curH, /*preserveSize=*/true});
+        } else {
+            const int baseW = pin->m_origWidth > 0 ? pin->m_origWidth : curW;
+            const int baseH = pin->m_origHeight > 0 ? pin->m_origHeight : curH;
+            layoutInputs.push_back(PinGridItemInput{baseW, baseH, /*preserveSize=*/false});
         }
-
-        const int px = isCompactNote ? curX : (curX + countInCol * static_cast<int>(std::lround(16.0f * monScale)));
-        const int py = curY;
-
-        ShowWindow(pin->m_hwnd, SW_SHOWNOACTIVATE);
-        SetWindowPos(pin->m_hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-
-        colMaxWidth = (std::max)(colMaxWidth, winW);
-        curY += isCompactNote ? (winH + noteGap) : cascadeStep;
-        ++countInCol;
-        ++i;
     }
+
+    const auto cells = computeAdaptiveGridTileLayout(wa, layoutInputs, monScale, hasGroupedPins);
+    for (size_t idx = 0; idx < targets.size() && idx < cells.size(); ++idx) {
+        auto& pin = targets[idx];
+        const auto& cell = cells[idx];
+        ShowWindow(pin->m_hwnd, SW_SHOWNOACTIVATE);
+        if (pin->m_folded) {
+            SetWindowPos(pin->m_hwnd, pin->m_alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+                         cell.x, cell.y, cell.width, cell.height, SWP_NOACTIVATE);
+            pin->updateWindowCornerRegion();
+            pin->resizeRenderTarget(static_cast<UINT>(cell.width), static_cast<UINT>(cell.height));
+            pin->render();
+        } else {
+            const float newScale = (pin->m_origWidth > 0 && pin->m_origHeight > 0)
+                ? std::clamp(
+                      (std::min)(static_cast<float>(cell.width) / static_cast<float>(pin->m_origWidth),
+                                 static_cast<float>(cell.height) / static_cast<float>(pin->m_origHeight)),
+                      0.1f, 5.0f)
+                : pin->m_scale;
+            pin->m_scale = newScale;
+            pin->m_zoomCurScale = static_cast<double>(newScale);
+            pin->m_zoomTargetScale = static_cast<double>(newScale);
+            SetWindowPos(pin->m_hwnd, pin->m_alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+                         cell.x, cell.y, cell.width, cell.height, SWP_NOACTIVATE);
+            pin->updateWindowCornerRegion();
+            pin->resizeRenderTarget(static_cast<UINT>(cell.width), static_cast<UINT>(cell.height));
+            pin->syncUploadedTextureResolutionIfNeeded(cell.width, cell.height);
+            pin->render();
+        }
+    }
+
     syncPinZOrderPool();
     refreshGroupBar();
-    LOG_INFO("已整理 {} 张贴图", i);
+    LOG_INFO("已整理 {} 张贴图", targets.size());
 }
 
 size_t PinWindow::countInGroup(int groupId) noexcept {
@@ -939,18 +1172,17 @@ void PinWindow::refreshAllVisualsAndGroupBar() {
         if (pin->m_folded) {
             RECT curRc{};
             GetWindowRect(pin->m_hwnd, &curRc);
-            const float dpiScale = tools3000::core::dpi::scaleForWindow(pin->m_hwnd);
+            const float dpiScale = tools3000::core::WinUtils::getUiScale(pin->m_hwnd);
             pin->m_dpiScale = dpiScale;
             const SIZE foldSz = pin->computeFoldCapsuleSize(dpiScale);
             SetWindowPos(pin->m_hwnd, nullptr, curRc.left, curRc.top, foldSz.cx, foldSz.cy,
                          SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-            if (pin->m_renderTarget) {
-                pin->m_renderTarget->Resize(D2D1::SizeU(
-                    static_cast<UINT>(foldSz.cx), static_cast<UINT>(foldSz.cy)));
+            pin->resizeRenderTarget(static_cast<UINT>(foldSz.cx), static_cast<UINT>(foldSz.cy));
+            if (!pin->m_usePerPixelAlpha) {
+                tools3000::core::WinUtils::applyUniversalRoundedCorners(
+                    pin->m_hwnd, foldSz.cx, foldSz.cy,
+                    PinFoldThumbnailPolicy::computeThumbCornerRadiusPx(dpiScale));
             }
-            tools3000::core::WinUtils::applyUniversalRoundedCorners(
-                pin->m_hwnd, foldSz.cx, foldSz.cy,
-                static_cast<int>(std::round(8.0f * dpiScale)));
         }
         if (IsWindowVisible(pin->m_hwnd)) {
             pin->render();
@@ -1076,6 +1308,7 @@ void PinWindow::broadcastGroupStateChanged() {
         {"catalog", std::move(catalogJson)},
         {"groups", std::move(groupsJson)}
     });
+    PinSessionStore::instance().scheduleSave();
 }
 
 void PinWindow::refreshGroupBar() {
@@ -1159,6 +1392,9 @@ void PinWindow::setActiveGroupFilter(int groupFilter) {
         ShowWindow(pin->m_hwnd, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
         if (visible) {
             pin->render();
+            if (pin->isGifPlaying() && !pin->m_folded) {
+                pin->scheduleNextGifFrameTimer();
+            }
             if (!firstVisible) {
                 firstVisible = pin;
             }
@@ -1243,55 +1479,10 @@ int PinWindow::groupAllUngrouped() {
 void PinWindow::arrangeGroup(int groupId) {
     const int norm = PinGroupPalette::normalizeGroupId(groupId);
     if (norm == PinGroupConstants::kUngroupedId) {
-        arrangeAll();
+        arrangeAll(PinGroupConstants::kFilterAllGroups);
         return;
     }
-
-    std::vector<std::shared_ptr<PinWindow>> members;
-    for (auto& pin : s_instances) {
-        if (pin && pin->isAlive() && pin->m_hwnd && pin->m_groupId == norm) {
-            members.push_back(pin);
-        }
-    }
-    if (members.empty()) return;
-
-    s_allHidden = false;
-    const HMONITOR mon = MonitorFromWindow(members.back()->m_hwnd, MONITOR_DEFAULTTOPRIMARY);
-    const RECT wa = tools3000::core::dpi::workArea(mon);
-    const float monScale = std::clamp(tools3000::core::dpi::scaleForMonitor(mon), 1.0f, 4.0f);
-
-    const int gap = static_cast<int>(std::lround(16.0f * monScale));
-    const int marginX = static_cast<int>(std::lround(36.0f * monScale));
-    const int topStart = wa.top + static_cast<int>(std::lround(58.0f * monScale)); // 留出顶部 PinGroupBarOverlay 空间
-    int curX = wa.left + marginX;
-    int curY = topStart;
-    int rowMaxH = 0;
-
-    for (auto& pin : members) {
-        if (pin->m_zoomAnimating || pin->m_zoomStageActive) {
-            pin->stopZoomAnimation(true);
-        }
-        RECT rc{};
-        GetWindowRect(pin->m_hwnd, &rc);
-        const int w = (std::max)(1, static_cast<int>(rc.right - rc.left));
-        const int h = (std::max)(1, static_cast<int>(rc.bottom - rc.top));
-
-        if (curX > wa.left + marginX && curX + w > wa.right - static_cast<int>(std::lround(24.0f * monScale))) {
-            curX = wa.left + marginX;
-            curY += rowMaxH + gap;
-            rowMaxH = 0;
-        }
-        if (curY + h > wa.bottom - static_cast<int>(std::lround(20.0f * monScale)) && curY > topStart) {
-            curY = topStart + static_cast<int>(std::lround(24.0f * monScale));
-        }
-
-        ShowWindow(pin->m_hwnd, SW_SHOWNOACTIVATE);
-        SetWindowPos(pin->m_hwnd, HWND_TOPMOST, curX, curY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-        curX += w + gap;
-        rowMaxH = (std::max)(rowMaxH, h);
-    }
-    syncPinZOrderPool();
-    refreshGroupBar();
+    arrangeAll(norm);
 }
 
 size_t PinWindow::dissolveGroup(int groupId) {
@@ -1369,9 +1560,13 @@ size_t PinWindow::closeGroup(int groupId) {
     for (auto& pin : targets) {
         if (!pin) continue;
         pin->stopZoomAnimation(false);
+        pin->stopGifAnimTimer();
+        pin->pushSnapshotToRecycleBin();
         pin->clearTranslationState();
         pin->m_sourceImage.release();
         pin->m_cleanBaseImage.release();
+        pin->m_gifFrames.clear();
+        pin->m_gifFrameDelaysMs.clear();
         pin->m_markupElements.clear();
         pin->releaseGraphicsResources();
         HWND hwndToDestroy = std::exchange(pin->m_hwnd, nullptr);
@@ -1401,6 +1596,10 @@ size_t PinWindow::closeGroup(int groupId) {
 
 PinWindow::~PinWindow() {
     stopZoomAnimation(false);
+    stopGifAnimTimer();
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        KillTimer(m_hwnd, kTimerIdColorToast);
+    }
     releaseGraphicsResources();
     m_zoomTimerPeriod.reset();
     HWND hwndToDestroy = std::exchange(m_hwnd, nullptr);
@@ -1418,14 +1617,17 @@ void PinWindow::focusWindow() {
 }
 
 void PinWindow::focusWindowPreserveZOrder() {
+    if (PinNotePopup::instance().isOpen()) return;
     focusWindowInternal(/*raiseZOrder=*/false);
 }
 
 void PinWindow::focusWindowInternal(bool raiseZOrder) {
     if (!m_hwnd || !IsWindow(m_hwnd) || m_clickThrough) return;
 
-    auto isAliveVisiblePin = [](HWND candidate) noexcept -> bool {
+    auto isAliveVisiblePinInSameBand = [selfTopmost = m_alwaysOnTop](HWND candidate) noexcept -> bool {
         if (!candidate || !IsWindow(candidate) || !IsWindowVisible(candidate)) return false;
+        const bool candTopmost = (GetWindowLongPtrW(candidate, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        if (candTopmost != selfTopmost) return false;
         for (const auto& pin : s_instances) {
             if (pin && pin->isAlive() && pin->m_hwnd == candidate) {
                 return true;
@@ -1438,7 +1640,7 @@ void PinWindow::focusWindowInternal(bool raiseZOrder) {
     if (!raiseZOrder) {
         int guard = 0;
         for (HWND cur = GetWindow(m_hwnd, GW_HWNDPREV); cur && guard++ < 256; cur = GetWindow(cur, GW_HWNDPREV)) {
-            if (isAliveVisiblePin(cur)) {
+            if (isAliveVisiblePinInSameBand(cur)) {
                 prevAbovePin = cur;
                 break;
             }
@@ -1479,6 +1681,10 @@ void PinWindow::focusWindowInternal(bool raiseZOrder) {
                 AttachThreadInput(fgTid, selfTid, FALSE);
             }
         }
+    } else if (raiseZOrder) {
+        // 关键修复：此前悬停保序 (focusWindowPreserveZOrder) 已将 fg 切为 m_hwnd 时，
+        // 左键点击/开始拖动仍必须真正抬升至同帯最顶层，杜绝“拖动先截贴图反而从后截贴图底下钻过去”！
+        BringWindowToTop(m_hwnd);
     }
     SetActiveWindow(m_hwnd);
     SetFocus(m_hwnd);
@@ -1507,23 +1713,13 @@ void PinWindow::focusWindowInternal(bool raiseZOrder) {
     }
 }
 
-void PinWindow::applyLayeredOpacity() {
-    if (!m_hwnd) return;
-    if (m_zoomStageActive) {
-        SetLayeredWindowAttributes(m_hwnd, 0, 0, LWA_ALPHA);
-        return;
-    }
-    BYTE alpha = static_cast<BYTE>(std::clamp(m_opacity * 255.0f, 10.0f, 255.0f));
-    SetLayeredWindowAttributes(m_hwnd, 0, alpha, LWA_ALPHA);
-}
-
 void PinWindow::applySharpWindowCorners() {
     if (!m_hwnd || !IsWindow(m_hwnd)) return;
     SetWindowRgn(m_hwnd, nullptr, TRUE);
-    // DWMWA_NCRENDERING_POLICY = 2, DWMNCRP_ENABLED = 2 (enables soft outer DWM drop shadow against same-color backgrounds)
+    // DWMWA_NCRENDERING_POLICY = 2: 透明 Per-Pixel Alpha 贴图禁用系统矩形 DWM 阴影 (1)，不透明贴图启用 (2)
     constexpr DWORD kDwmNcRenderingPolicy = 2;
-    const DWORD ncrpEnabled = 2;
-    DwmSetWindowAttribute(m_hwnd, kDwmNcRenderingPolicy, &ncrpEnabled, sizeof(ncrpEnabled));
+    const DWORD ncrp = m_usePerPixelAlpha ? 1u : 2u;
+    DwmSetWindowAttribute(m_hwnd, kDwmNcRenderingPolicy, &ncrp, sizeof(ncrp));
     // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_DONOTROUND = 1
     constexpr DWORD kDwmWindowCornerPreference = 33;
     const DWORD pref = 1;
@@ -1532,15 +1728,19 @@ void PinWindow::applySharpWindowCorners() {
 
 void PinWindow::updateWindowCornerRegion() {
     if (!m_hwnd || !IsWindow(m_hwnd)) return;
+    if (m_usePerPixelAlpha) {
+        SetWindowRgn(m_hwnd, nullptr, TRUE);
+        return;
+    }
     RECT rc{};
     GetClientRect(m_hwnd, &rc);
     const int curW = (std::max)(1, static_cast<int>(rc.right - rc.left));
     const int curH = (std::max)(1, static_cast<int>(rc.bottom - rc.top));
 
     if (m_folded) {
-        const float dpiScale = tools3000::core::dpi::scaleForWindow(m_hwnd);
+        const float dpiScale = tools3000::core::WinUtils::getUiScale(m_hwnd);
         tools3000::core::WinUtils::applyUniversalRoundedCorners(
-            m_hwnd, curW, curH, static_cast<int>(std::lround(8.0f * dpiScale)));
+            m_hwnd, curW, curH, PinFoldThumbnailPolicy::computeThumbCornerRadiusPx(dpiScale));
         return;
     }
 
@@ -1612,6 +1812,7 @@ void PinWindow::setOpacity(float opacity) {
             render();
         }
     }
+    if (changed) PinSessionStore::instance().scheduleSave();
 }
 
 void PinWindow::setClickThrough(bool enable) {
@@ -1626,11 +1827,13 @@ void PinWindow::setClickThrough(bool enable) {
     SetWindowLongPtrW(m_hwnd, GWL_EXSTYLE, ex);
     m_clickThrough = enable;
     if (!enable) {
-        SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(m_hwnd, m_alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+                     0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     }
     applyLayeredOpacity();
     render();
     syncPinZOrderPool(enable ? nullptr : m_hwnd);
+    PinSessionStore::instance().scheduleSave();
     LOG_INFO("贴图鼠标穿透: {}", enable ? "开启" : "关闭");
     const bool isZh = tools3000::core::isUiLanguageChinese();
     tools3000::core::EventBus::instance().publish(
@@ -1680,11 +1883,17 @@ bool copyImageToClipboard(const cv::Mat& image, HWND ownerHwnd) {
     return ClipboardUtils::copyImageToClipboard(exported, L"", ownerHwnd);
 }
 
-bool savePinnedImage(HWND owner, const cv::Mat& image) {
+bool savePinnedImage(HWND owner, const cv::Mat& image, std::string_view noteUtf8) {
     if (image.empty()) return false;
     const bool zh = tools3000::core::isUiLanguageChinese();
 
-    const std::wstring defaultName = buildTimestampedCaptureFileName(L"Tools3000", L"png");
+    auto& cfg = tools3000::core::ConfigManager::instance();
+    const std::wstring defaultName = tools3000::core::WinUtils::utf8ToWstring(
+        PinFileNamingPolicy::buildPinExportFilename(
+            noteUtf8,
+            cfg.get<std::string>("/capture/saveAsFilenameTemplate", "Tools3000_{datetime}"),
+            cfg.get<std::string>("/capture/filenameTemplate", "Tools3000_{datetime}"),
+            "Tools3000", "png"));
 
     tools3000::core::FileDialogRequest req;
     req.mode = tools3000::core::FileDialogMode::SaveFile;
@@ -1795,7 +2004,7 @@ void PinWindow::renderCurrentZoomStageFrame() {
     frame.scale = static_cast<float>(m_zoomCurScale);
     frame.opacity = m_opacity;
     frame.cardCornerRadius = m_cardCornerRadius;
-    frame.dpiScale = tools3000::core::dpi::scaleForWindow(m_hwnd);
+    frame.dpiScale = tools3000::core::WinUtils::getUiScale(m_hwnd);
     m_dpiScale = frame.dpiScale;
     frame.focused = m_focused;
     frame.clickThrough = m_clickThrough;
@@ -1922,7 +2131,7 @@ bool PinWindow::startOrUpdateZoomStage(const RECT& currentPinRect, double initia
     firstFrame.scale = m_scale;
     firstFrame.opacity = m_opacity;
     firstFrame.cardCornerRadius = m_cardCornerRadius;
-    firstFrame.dpiScale = tools3000::core::dpi::scaleForWindow(m_hwnd);
+    firstFrame.dpiScale = tools3000::core::WinUtils::getUiScale(m_hwnd);
     m_dpiScale = firstFrame.dpiScale;
     firstFrame.focused = m_focused;
     firstFrame.clickThrough = m_clickThrough;
@@ -1939,8 +2148,9 @@ bool PinWindow::startOrUpdateZoomStage(const RECT& currentPinRect, double initia
     // 舞台首帧已提交并置顶显现：立即将原 PinWindow 视觉隐身但完整保留焦点与可见标志，同时隐藏外置装饰防缩放期间静止残留
     m_zoomStageActive = true;
     PinFloatingBarWindow::instance().hideIfOwnedBy(m_hwnd);
+    PinNoteCaptionWindow::instance().hideIfOwnedBy(m_hwnd);
     PinBorderChromeWindow::instance().hideIfOwnedBy(m_hwnd);
-    SetLayeredWindowAttributes(m_hwnd, 0, 0, LWA_ALPHA);
+    applyLayeredOpacity();
     return true;
 }
 
@@ -2151,7 +2361,7 @@ void PinWindow::finishZoomAnimationAtScale(double finalScale, bool updateHudBadg
         const UINT32 rtH = (std::min)(static_cast<UINT32>((std::max)(1, finalH)), maxRt);
         const D2D1_SIZE_U curPx = m_renderTarget->GetPixelSize();
         if (curPx.width != rtW || curPx.height != rtH) {
-            m_renderTarget->Resize(D2D1::SizeU(rtW, rtH));
+            resizeRenderTarget(rtW, rtH);
         }
     }
     // 滚轮缩放动画收敛交回原窗口前，按终态分辨率同步升级/调整 D2D 纹理，杜绝放大后仍拉伸旧 LOD 模糊纹理
@@ -2172,6 +2382,7 @@ void PinWindow::finishZoomAnimationAtScale(double finalScale, bool updateHudBadg
         }
         SetTimer(m_hwnd, kTimerIdZoomStageIdleRelease, 2500, nullptr);
     }
+    PinSessionStore::instance().scheduleSave();
 }
 
 void PinWindow::stopZoomAnimation(bool renderFinalSharpness, bool snapToTarget) {
@@ -2287,7 +2498,7 @@ void PinWindow::applyScaleAtAnchor(
         const UINT32 rtH = (std::min)(static_cast<UINT32>((std::max)(1, newH)), maxRt);
         const D2D1_SIZE_U curPx = m_renderTarget->GetPixelSize();
         if (curPx.width != rtW || curPx.height != rtH) {
-            m_renderTarget->Resize(D2D1::SizeU(rtW, rtH));
+            resizeRenderTarget(rtW, rtH);
         }
     }
     if (finalFrame) {
@@ -2378,9 +2589,7 @@ void PinWindow::setScale(float scale) {
         SetWindowPos(m_hwnd, nullptr, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         updateWindowCornerRegion();
 
-        if (m_renderTarget) {
-            m_renderTarget->Resize(D2D1::SizeU(w, h));
-        }
+        resizeRenderTarget(w, h);
         syncUploadedTextureResolutionIfNeeded(w, h);
         if (changed && IsWindowVisible(m_hwnd)) {
             showTransientHudBadge(
@@ -2390,6 +2599,7 @@ void PinWindow::setScale(float scale) {
         }
         render();
     }
+    if (changed) PinSessionStore::instance().scheduleSave();
 }
 
 void PinWindow::rotate(int angleDeg) {
@@ -2415,6 +2625,16 @@ void PinWindow::rotate(int angleDeg) {
     const bool sharedCleanBase = (!m_cleanBaseImage.empty() && m_cleanBaseImage.data == m_sourceImage.data);
     if (!PinInputController::applyRotation(m_sourceImage, m_colorBackup, m_origWidth, m_origHeight, angleDeg)) {
         return;
+    }
+    if (!m_gifFrames.empty()) {
+        for (auto& frame : m_gifFrames) {
+            if (frame.empty()) continue;
+            cv::Mat dummy;
+            int fw = frame.cols;
+            int fh = frame.rows;
+            PinInputController::applyRotation(frame, dummy, fw, fh, angleDeg);
+        }
+        m_gifSourcePath.clear();
     }
     if (sharedCleanBase) {
         m_cleanBaseImage = m_sourceImage;
@@ -2481,6 +2701,7 @@ void PinWindow::rotate(int angleDeg) {
     updateWindowCornerRegion();
     createRenderResources(m_sourceImage);
     render();
+    ++m_sessionContentRevision; PinSessionStore::instance().scheduleSave();
 }
 
 void PinWindow::flip(bool horizontal) {
@@ -2492,6 +2713,14 @@ void PinWindow::flip(bool horizontal) {
     const bool sharedCleanBase = (!m_cleanBaseImage.empty() && m_cleanBaseImage.data == m_sourceImage.data);
     if (!PinInputController::applyFlip(m_sourceImage, m_colorBackup, horizontal)) {
         return;
+    }
+    if (!m_gifFrames.empty()) {
+        for (auto& frame : m_gifFrames) {
+            if (frame.empty()) continue;
+            cv::Mat dummy;
+            PinInputController::applyFlip(frame, dummy, horizontal);
+        }
+        m_gifSourcePath.clear();
     }
     if (sharedCleanBase) {
         m_cleanBaseImage = m_sourceImage;
@@ -2546,6 +2775,7 @@ void PinWindow::flip(bool horizontal) {
     invalidateOcrStateAndRefreshIfSelecting();
     createRenderResources(m_sourceImage);
     render();
+    ++m_sessionContentRevision; PinSessionStore::instance().scheduleSave();
 }
 
 void PinWindow::invertColors() {
@@ -2575,8 +2805,14 @@ void PinWindow::invertColors() {
         invertMat(m_colorBackup);
     }
     m_inverted = !m_inverted;
-    createRenderResources(m_sourceImage);
+    if (m_folded) {
+        (void)prepareFoldPreviewCache(nullptr);
+        (void)compressCpuImagesToCold();
+    } else {
+        createRenderResources(m_sourceImage);
+    }
     render();
+    PinSessionStore::instance().scheduleSave();
 }
 
 void PinWindow::toggleGrayscale() {
@@ -2614,111 +2850,25 @@ void PinWindow::toggleGrayscale() {
         }
         m_grayscale = false;
     }
-    createRenderResources(m_sourceImage);
+    if (m_folded) {
+        (void)prepareFoldPreviewCache(nullptr);
+        (void)compressCpuImagesToCold();
+    } else {
+        createRenderResources(m_sourceImage);
+    }
     render();
+    PinSessionStore::instance().scheduleSave();
 }
 
 void PinWindow::resetScale() {
     setScale(1.0f);
 }
 
-void PinWindow::toggleFold() {
-    if (!m_hwnd) return;
-    endResizeDrag();
-    stopZoomAnimation(false);
-    const float dpiScale = m_hwnd ? tools3000::core::dpi::scaleForWindow(m_hwnd) : m_dpiScale;
-    m_dpiScale = dpiScale;
-    if (!m_folded) {
-        PinFloatingBarWindow::instance().hideIfOwnedBy(m_hwnd);
-        PinBorderChromeWindow::instance().hideIfOwnedBy(m_hwnd);
-        GetWindowRect(m_hwnd, &m_unfoldedRect);
-        m_folded = true;
-        clearTranslateBarState();
-        // 折叠为迷你胶囊瞬间：卸载全尺寸 D2D 纹理并将 CPU 原图无损压缩，单张 4K 贴图占用从 ~100MB 骤降至 <2MB
-        m_bitmap.Reset();
-        m_bitmapTiles.clear();
-        m_uploadedBitmapWidth = 0;
-        m_uploadedBitmapHeight = 0;
-        (void)compressCpuImagesToCold();
-        const SIZE foldSz = computeFoldCapsuleSize(dpiScale);
-        const int foldW = foldSz.cx;
-        const int foldH = foldSz.cy;
-        SetWindowPos(m_hwnd, nullptr, m_unfoldedRect.left, m_unfoldedRect.top, foldW, foldH, SWP_NOZORDER | SWP_NOACTIVATE);
-        if (m_renderTarget) {
-            m_renderTarget->Resize(D2D1::SizeU(static_cast<UINT>(foldW), static_cast<UINT>(foldH)));
-        }
-        tools3000::core::WinUtils::applyUniversalRoundedCorners(
-            m_hwnd, foldW, foldH, static_cast<int>(std::round(8.0f * dpiScale)));
-        render();
-    } else {
-        m_folded = false;
-        ensureImagesMaterialized();
-        enforceGlobalPinMemoryBudget(this);
-        RECT curRc{};
-        GetWindowRect(m_hwnd, &curRc);
-        const int w = (std::max)(1, static_cast<int>(m_origWidth * m_scale));
-        const int h = (std::max)(1, static_cast<int>(m_origHeight * m_scale));
-        HMONITOR mon = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
-        RECT workArea = tools3000::core::dpi::workArea(mon);
-        int posX = curRc.left;
-        int posY = curRc.top;
-        if (posX + w > workArea.right) posX = (std::max)(static_cast<int>(workArea.left), static_cast<int>(workArea.right - w));
-        if (posY + h > workArea.bottom) posY = (std::max)(static_cast<int>(workArea.top), static_cast<int>(workArea.bottom - h));
-        m_unfoldedRect = RECT{posX, posY, posX + w, posY + h};
-        SetWindowPos(m_hwnd, nullptr, posX, posY, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-        updateWindowCornerRegion();
-        if (m_renderTarget) {
-            m_renderTarget->Resize(D2D1::SizeU(w, h));
-        }
-        syncUploadedTextureResolutionIfNeeded(w, h);
-        render();
-    }
-}
-
-void PinWindow::editMarkup() {
-    if (!m_hwnd) return;
-    ensureImagesMaterialized();
-    if (m_sourceImage.empty()) return;
-    stopZoomAnimation(true);
-    releaseZoomStage();
-
-    RECT rc{};
-    GetWindowRect(m_hwnd, &rc);
-    CaptureRegion reg{rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top};
-
-    const cv::Mat baseForEdit = (!m_cleanBaseImage.empty() &&
-                                 m_cleanBaseImage.cols == m_origWidth &&
-                                 m_cleanBaseImage.rows == m_origHeight)
-        ? m_cleanBaseImage
-        : m_sourceImage;
-
-    ShowWindow(m_hwnd, SW_HIDE);
-    std::weak_ptr<PinWindow> weakSelf = shared_from_this();
-    CaptureOverlay::instance().startEditPinnedMarkup(
-        baseForEdit,
-        m_markupElements,
-        reg,
-        [weakSelf](bool accepted,
-                   const cv::Mat& newCleanBase,
-                   const cv::Mat& compositedImage,
-                   std::vector<MarkupElement> updatedElements) {
-            if (auto self = weakSelf.lock()) {
-                if (accepted && !newCleanBase.empty()) {
-                    self->applyEditedMarkup(newCleanBase, updatedElements, compositedImage);
-                }
-                if (self->m_hwnd && IsWindow(self->m_hwnd)) {
-                    ShowWindow(self->m_hwnd, SW_SHOW);
-                    self->focusWindow();
-                }
-            }
-        });
-}
-
 POINT PinWindow::calculateMagneticSnap(HWND currentHwnd, POINT targetPos, int curW, int curH) {
     POINT res = targetPos;
     const HMONITOR monitor = MonitorFromPoint(targetPos, MONITOR_DEFAULTTONEAREST);
     const RECT work = tools3000::core::dpi::workArea(monitor);
-    const float scale = tools3000::core::dpi::scaleForMonitor(monitor);
+    const float scale = tools3000::core::WinUtils::getUiScaleForMonitor(monitor);
     const int snapDist = tools3000::core::dpi::scaleMetric(12, scale);
 
     // 1. 吸附到当前显示器工作区四边
@@ -2766,9 +2916,14 @@ POINT PinWindow::calculateMagneticSnap(HWND currentHwnd, POINT targetPos, int cu
 // 剪贴板贴图（图像 / 文本 / 颜色 → 浮空贴图）
 // ─────────────────────────────────────────────────────────────────────────────
 
-// 解析 #RGB / #RRGGBB 文本为 BGR 颜色（委托至 PinPasteCoordinator 单一事实源）
+// 解析 #RGB / #RRGGBB / #RRGGBBAA 文本为 BGR 颜色（委托至 PinPasteCoordinator 单一事实源）
 bool PinWindow::parseHexColor(const std::wstring& in, cv::Scalar& bgr, std::wstring& label) {
     return PinPasteCoordinator::parseHexColor(in, bgr, label);
+}
+
+// 通用 CSS/设计色值解析：支持 #RGB/#RRGGBB/#RRGGBBAA、rgb()/rgba()、hsl()/hsla()
+bool PinWindow::parseColorString(const std::wstring& in, cv::Scalar& bgr, std::wstring& label) {
+    return PinPasteCoordinator::parseColorString(in, bgr, label);
 }
 
 // 颜色 → 色卡贴图（委托至 PinPasteCoordinator 单一事实源）
@@ -2844,108 +2999,64 @@ POINT PinWindow::calculateSmartSpawnPosition(int imageWidth, int imageHeight, co
     return spawnPos;
 }
 
-std::shared_ptr<PinWindow> PinWindow::createFromClipboard() {
-    POINT pt;
+std::shared_ptr<PinWindow> PinWindow::createFromText(const std::wstring& text) {
+    if (text.empty()) return nullptr;
+    const size_t firstNonWs = text.find_first_not_of(L" \t\r\n");
+    if (firstNonWs == std::wstring::npos) return nullptr;
+
+    POINT pt{};
     GetCursorPos(&pt);
+    HMONITOR curMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    const float monScale = std::clamp(tools3000::core::WinUtils::getUiScaleForMonitor(curMon), 1.0f, 3.5f);
 
-    const ClipboardContentProbe probe = ClipboardUtils::inspectClipboardContent();
-    const std::wstring& text = probe.text;
-    const bool preferTextOverImage = probe.preferTextOverImage;
-
-    Tools3000PinMetadata meta{};
-    meta.magic = 0;
     cv::Mat img;
-    bool generatedFromCard = false;
     float cardCornerRadius = 0.0f;
     std::wstring cardSourceText;
-
-    HMONITOR curMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    const float monScale = std::clamp(tools3000::core::dpi::scaleForMonitor(curMon), 1.0f, 3.5f);
-
     std::vector<TextCardBlockLayout> cardTextBlocks;
 
-    auto renderTextOrColor = [&](const std::wstring& s) -> cv::Mat {
-        if (s.empty()) return {};
-        cv::Scalar c;
-        std::wstring hexLabel;
-        if (parseHexColor(s, c, hexLabel)) {
-            cv::Mat swatch = renderColorSwatch(c, hexLabel, monScale);
-            if (!swatch.empty()) {
-                generatedFromCard = true;
-                cardCornerRadius = 8.0f * monScale;
-                cardSourceText = hexLabel;
-                cardTextBlocks.clear();
-            }
-            return swatch;
-        }
-        cardTextBlocks.clear();
-        cv::Mat note = PinPasteCoordinator::renderTextCard(s, &cardTextBlocks, monScale);
-        if (!note.empty()) {
-            generatedFromCard = true;
+    cv::Scalar colorBgr;
+    std::wstring colorLabel;
+    if (parseColorString(text, colorBgr, colorLabel)) {
+        img = renderColorSwatch(colorBgr, colorLabel, monScale);
+        if (!img.empty()) {
             cardCornerRadius = 8.0f * monScale;
-            const size_t firstNonNl = s.find_first_not_of(L"\r\n");
-            const size_t lastNonWs = s.find_last_not_of(L" \t\r\n");
+            cardSourceText = colorLabel;
+        }
+    } else {
+        img = PinPasteCoordinator::renderTextCard(text, &cardTextBlocks, monScale);
+        if (!img.empty()) {
+            cardCornerRadius = 8.0f * monScale;
+            const size_t firstNonNl = text.find_first_not_of(L"\r\n");
+            const size_t lastNonWs = text.find_last_not_of(L" \t\r\n");
             if (firstNonNl != std::wstring::npos && lastNonWs != std::wstring::npos && lastNonWs >= firstNonNl) {
-                cardSourceText = s.substr(firstNonNl, lastNonWs - firstNonNl + 1);
+                cardSourceText = text.substr(firstNonNl, lastNonWs - firstNonNl + 1);
             } else {
-                cardSourceText = s;
+                cardSourceText = text;
             }
         }
-        return note;
+    }
+    if (img.empty()) return nullptr;
+
+    PinSpawnInput spawnIn;
+    spawnIn.imageWidth = img.cols;
+    spawnIn.imageHeight = img.rows;
+    spawnIn.cursor = pt;
+    spawnIn.workArea = tools3000::core::dpi::workArea(curMon);
+    spawnIn.virtualScreen = RECT{
+        GetSystemMetrics(SM_XVIRTUALSCREEN),
+        GetSystemMetrics(SM_YVIRTUALSCREEN),
+        GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN)
     };
-
-    if (preferTextOverImage && !text.empty()) {
-        img = renderTextOrColor(text);
+    spawnIn.stackVerticallyOnIntersect = true;
+    spawnIn.stackGap = tools3000::core::dpi::scaleMetric(8, monScale);
+    for (const auto& pin : s_instances) {
+        if (!pin || !pin->isAlive() || !pin->m_hwnd || !IsWindowVisible(pin->m_hwnd)) continue;
+        RECT rc{};
+        GetWindowRect(pin->m_hwnd, &rc);
+        spawnIn.existingPins.push_back(rc);
     }
-
-    if (img.empty()) {
-        img = ClipboardUtils::readImageFromClipboard(&meta);
-    }
-
-    if (img.empty() && !text.empty()) {
-        img = renderTextOrColor(text);
-    }
-
-    if (img.empty()) {
-        LOG_INFO("剪贴板贴图：剪贴板无可贴内容");
-        return nullptr;
-    }
-
-    POINT spawnPos{};
-    if (generatedFromCard) {
-        PinSpawnInput spawnIn;
-        spawnIn.imageWidth = img.cols;
-        spawnIn.imageHeight = img.rows;
-        spawnIn.cursor = pt;
-        spawnIn.workArea = tools3000::core::dpi::workArea(curMon);
-        spawnIn.virtualScreen = RECT{
-            GetSystemMetrics(SM_XVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN),
-            GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN)
-        };
-        spawnIn.stackVerticallyOnIntersect = true;
-        spawnIn.stackGap = tools3000::core::dpi::scaleMetric(8, monScale);
-        for (const auto& pin : s_instances) {
-            if (!pin || !pin->isAlive() || !pin->m_hwnd || !IsWindowVisible(pin->m_hwnd)) continue;
-            RECT rc{};
-            GetWindowRect(pin->m_hwnd, &rc);
-            spawnIn.existingPins.push_back(rc);
-        }
-        spawnPos = PinSpawnCalculator::calculate(spawnIn);
-    } else {
-        CaptureRegion reg{};
-        const CaptureRegion* pReg = nullptr;
-        if (meta.magic == 0x54333030 && meta.regionW > 0 && meta.regionH > 0) {
-            reg.x = meta.regionX;
-            reg.y = meta.regionY;
-            reg.width = meta.regionW;
-            reg.height = meta.regionH;
-            reg.cornerRadius = meta.cornerRadius;
-            pReg = &reg;
-        }
-        spawnPos = calculateSmartSpawnPosition(img.cols, img.rows, &pt, pReg, meta.padX, meta.padY);
-    }
+    const POINT spawnPos = PinSpawnCalculator::calculate(spawnIn);
 
     std::vector<PinOcrBlock> preBlocks;
     preBlocks.reserve(cardTextBlocks.size());
@@ -2959,9 +3070,80 @@ std::shared_ptr<PinWindow> PinWindow::createFromClipboard() {
         preBlocks.push_back(std::move(blk));
     }
 
-    LOG_INFO("剪贴板贴图：{}x{} @ ({},{})", img.cols, img.rows, spawnPos.x, spawnPos.y);
+    LOG_INFO_L("文本贴图：{}x{} @ ({},{})", "Text pin: {}x{} @ ({},{})",
+               img.cols, img.rows, spawnPos.x, spawnPos.y);
     return create(img, spawnPos.x, spawnPos.y, cardCornerRadius, std::move(cardSourceText),
                   {}, {}, true, std::move(preBlocks));
+}
+
+std::shared_ptr<PinWindow> PinWindow::createFromClipboard() {
+    POINT pt;
+    GetCursorPos(&pt);
+
+    const ClipboardContentProbe probe = ClipboardUtils::inspectClipboardContent();
+    const std::wstring& text = probe.text;
+    const bool preferTextOverImage = probe.preferTextOverImage;
+
+    if (preferTextOverImage && !text.empty()) {
+        if (auto textPin = createFromText(text)) {
+            return textPin;
+        }
+    }
+
+    // 优先检测剪贴板 CF_HDROP 中的多帧动画 GIF 文件，直接以循环动图贴图呈现
+    if (probe.hasImageDropFiles) {
+        std::wstring droppedGifPath;
+        if (::OpenClipboard(nullptr)) {
+            if (HANDLE hDropHandle = ::GetClipboardData(CF_HDROP)) {
+                auto hDrop = static_cast<HDROP>(hDropHandle);
+                const UINT cnt = ::DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
+                for (UINT i = 0; i < cnt && i < 16u; ++i) {
+                    const UINT len = ::DragQueryFileW(hDrop, i, nullptr, 0);
+                    if (len == 0 || len > 32767u) continue;
+                    std::wstring p(len, L'\0');
+                    if (::DragQueryFileW(hDrop, i, p.data(), len + 1) > 0 &&
+                        PinGifDecoder::hasGifExtension(p)) {
+                        droppedGifPath = std::move(p);
+                        break;
+                    }
+                }
+            }
+            ::CloseClipboard();
+        }
+        if (!droppedGifPath.empty() && PinGifDecoder::isAnimatedGifFile(droppedGifPath)) {
+            if (auto gifPin = createFromGifFile(droppedGifPath)) {
+                return gifPin;
+            }
+        }
+    }
+
+    Tools3000PinMetadata meta{};
+    meta.magic = 0;
+    cv::Mat img = ClipboardUtils::readImageFromClipboard(&meta);
+
+    if (img.empty() && !text.empty()) {
+        return createFromText(text);
+    }
+
+    if (img.empty()) {
+        LOG_INFO("剪贴板贴图：剪贴板无可贴内容");
+        return nullptr;
+    }
+
+    CaptureRegion reg{};
+    const CaptureRegion* pReg = nullptr;
+    if (meta.magic == 0x54333030 && meta.regionW > 0 && meta.regionH > 0) {
+        reg.x = meta.regionX;
+        reg.y = meta.regionY;
+        reg.width = meta.regionW;
+        reg.height = meta.regionH;
+        reg.cornerRadius = meta.cornerRadius;
+        pReg = &reg;
+    }
+    const POINT spawnPos = calculateSmartSpawnPosition(img.cols, img.rows, &pt, pReg, meta.padX, meta.padY);
+
+    LOG_INFO("剪贴板贴图：{}x{} @ ({},{})", img.cols, img.rows, spawnPos.x, spawnPos.y);
+    return create(img, spawnPos.x, spawnPos.y, 0.0f, {}, {}, {}, true, {});
 }
 
 std::shared_ptr<PinWindow> PinWindow::pasteNextHistoryOrClipboard() {
@@ -3015,8 +3197,8 @@ std::shared_ptr<PinWindow> PinWindow::pasteNextHistoryOrClipboard() {
             if (existingPin->m_folded) {
                 existingPin->toggleFold();
             }
-            SetWindowPos(existingPin->m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(existingPin->m_hwnd, existingPin->m_alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+                         0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             existingPin->focusWindow();
             existingPin->render();
         }
@@ -3045,6 +3227,13 @@ std::shared_ptr<PinWindow> PinWindow::pasteNextHistoryOrClipboard() {
         preBlocks.push_back(std::move(blk));
     }
 
+    if (!d.candidate.gifFilePath.empty() && PinGifDecoder::isAnimatedGifFile(d.candidate.gifFilePath)) {
+        auto gifPin = createFromGifFile(d.candidate.gifFilePath, d.spawnPos.x, d.spawnPos.y);
+        if (gifPin) {
+            return gifPin;
+        }
+    }
+
     auto pin = create(d.candidate.image, d.spawnPos.x, d.spawnPos.y,
                       d.candidate.cardCornerRadius, d.candidate.sourceText,
                       {}, {}, true, std::move(preBlocks));
@@ -3059,6 +3248,758 @@ std::shared_ptr<PinWindow> PinWindow::pasteNextHistoryOrClipboard() {
     }
 
     return pin;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 战役 3B 扩展：贴图回收栈撤销找回 / GIF 动图循环播放 / 直接取色 / 局部二次裁剪 / OLE 拖出文件
+// ─────────────────────────────────────────────────────────────────────────────
+
+void PinWindow::pushSnapshotToRecycleBin() {
+    if (s_ocrShuttingDown.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!m_hwnd || !IsWindow(m_hwnd)) {
+        return;
+    }
+
+    ClosedPinSnapshot snap;
+    if (m_folded && (m_unfoldedRect.right > m_unfoldedRect.left) && (m_unfoldedRect.bottom > m_unfoldedRect.top)) {
+        snap.x = m_unfoldedRect.left;
+        snap.y = m_unfoldedRect.top;
+    } else {
+        RECT rc{};
+        if (GetWindowRect(m_hwnd, &rc)) {
+            snap.x = rc.left;
+            snap.y = rc.top;
+        }
+    }
+    snap.scale = m_scale;
+    snap.opacity = m_opacity;
+    snap.cardCornerRadius = m_cardCornerRadius;
+    snap.inverted = m_inverted;
+    snap.grayscale = m_grayscale;
+    snap.groupId = m_groupId;
+    snap.sourceText = m_pinnedSourceText;
+    snap.markupElements = m_markupElements;
+
+    {
+        std::lock_guard<std::mutex> lock(m_ocrMutex);
+        if (m_ocrReady && !m_ocrBlocks.empty()) {
+            snap.precomputedTextBlocks = m_ocrBlocks;
+        }
+    }
+
+    // 若为源自本地原文件的动图 GIF 贴图，直接存储文件路径，零 PNG 编码开销
+    if (isAnimatedGif() && !m_gifSourcePath.empty()) {
+        std::error_code ec;
+        if (std::filesystem::exists(m_gifSourcePath, ec) &&
+            std::filesystem::is_regular_file(m_gifSourcePath, ec)) {
+            snap.gifFilePath = m_gifSourcePath;
+            PinRecycleBin::instance().push(std::move(snap));
+            LOG_INFO("PinWindow: pushed GIF pin snapshot to recycle bin (count={})",
+                     PinRecycleBin::instance().count());
+            return;
+        }
+    }
+
+    ensureImagesMaterialized();
+    cv::Mat canonicalImg;
+    if (m_grayscale && !m_colorBackup.empty()) {
+        canonicalImg = m_colorBackup.clone();
+    } else if (!m_sourceImage.empty()) {
+        canonicalImg = m_sourceImage.clone();
+    }
+    if (canonicalImg.empty()) {
+        return;
+    }
+
+    // 还原反色状态以便恢复时调用 invertColors() 保持完全可逆
+    if (m_inverted) {
+        if (canonicalImg.channels() == 4) {
+            std::vector<cv::Mat> chs;
+            cv::split(canonicalImg, chs);
+            chs[0] = 255 - chs[0];
+            chs[1] = 255 - chs[1];
+            chs[2] = 255 - chs[2];
+            cv::merge(chs, canonicalImg);
+        } else if (canonicalImg.channels() == 3) {
+            canonicalImg = cv::Scalar(255, 255, 255) - canonicalImg;
+        }
+    }
+
+    try {
+        if (!cv::imencode(".png", canonicalImg, snap.compressedImagePng) || snap.compressedImagePng.empty()) {
+            return;
+        }
+        if (!m_cleanBaseImage.empty() &&
+            m_cleanBaseImage.data != m_sourceImage.data &&
+            !m_markupElements.empty()) {
+            cv::imencode(".png", m_cleanBaseImage, snap.compressedCleanBasePng);
+        }
+    } catch (...) {
+        return;
+    }
+
+    PinRecycleBin::instance().push(std::move(snap));
+    LOG_INFO("PinWindow: pushed closed pin snapshot to recycle bin (count={}, totalBytes={})",
+             PinRecycleBin::instance().count(), PinRecycleBin::instance().totalBytes());
+}
+
+size_t PinWindow::closedRecycleCount() noexcept {
+    return PinRecycleBin::instance().count();
+}
+
+std::shared_ptr<PinWindow> PinWindow::undoLastClosed() {
+    const bool zh = tools3000::core::isUiLanguageChinese();
+    auto snapOpt = PinRecycleBin::instance().popLatest();
+    if (!snapOpt.has_value()) {
+        tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{
+            tools3000::core::trWCstrFor(zh, L"暂无可恢复的已关闭贴图", L"No recently closed pins to restore")});
+        return nullptr;
+    }
+
+    ClosedPinSnapshot snap = std::move(*snapOpt);
+    std::shared_ptr<PinWindow> restored;
+
+    // 1. 优先恢复动图 GIF 贴图
+    if (!snap.gifFilePath.empty()) {
+        std::error_code ec;
+        if (std::filesystem::exists(snap.gifFilePath, ec) &&
+            std::filesystem::is_regular_file(snap.gifFilePath, ec)) {
+            restored = createFromGifFile(snap.gifFilePath, snap.x, snap.y);
+            if (restored) {
+                const float safeScale = std::clamp(snap.scale, 0.1f, 5.0f);
+                const int targetW = (std::max)(16, static_cast<int>(std::lround(restored->m_origWidth * safeScale)));
+                const int targetH = (std::max)(16, static_cast<int>(std::lround(restored->m_origHeight * safeScale)));
+                const POINT healed = healRestoredPinPosition(snap.x, snap.y, targetW, targetH);
+                if (restored->m_hwnd && IsWindow(restored->m_hwnd)) {
+                    SetWindowPos(restored->m_hwnd, nullptr, healed.x, healed.y, 0, 0,
+                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                if (std::abs(safeScale - 1.0f) > 0.005f) {
+                    restored->setScale(safeScale);
+                }
+            }
+        }
+    }
+
+    // 2. 静态/文字/标注贴图还原
+    if (!restored && !snap.compressedImagePng.empty()) {
+        cv::Mat decodedImg;
+        cv::Mat decodedCleanBase;
+        try {
+            decodedImg = cv::imdecode(snap.compressedImagePng, cv::IMREAD_UNCHANGED);
+            if (!snap.compressedCleanBasePng.empty()) {
+                decodedCleanBase = cv::imdecode(snap.compressedCleanBasePng, cv::IMREAD_UNCHANGED);
+            }
+        } catch (...) {
+            decodedImg.release();
+        }
+        if (decodedImg.empty()) {
+            LOG_WARN("PinWindow: failed to decode recycled pin PNG payload");
+            return nullptr;
+        }
+
+        const float safeScale = std::clamp(snap.scale, 0.1f, 5.0f);
+        const int winW = (std::max)(16, static_cast<int>(std::lround(decodedImg.cols * safeScale)));
+        const int winH = (std::max)(16, static_cast<int>(std::lround(decodedImg.rows * safeScale)));
+        const POINT healed = healRestoredPinPosition(snap.x, snap.y, winW, winH);
+        const bool hadPrecomputedOcr = !snap.precomputedTextBlocks.empty();
+        std::vector<PinOcrBlock> preBlocksForNonCard;
+        if (hadPrecomputedOcr && snap.sourceText.empty()) {
+            preBlocksForNonCard = snap.precomputedTextBlocks;
+        }
+
+        restored = create(
+            decodedImg,
+            healed.x,
+            healed.y,
+            snap.cardCornerRadius,
+            snap.sourceText,
+            decodedCleanBase,
+            std::move(snap.markupElements),
+            /*autoStartLiveOcr=*/!hadPrecomputedOcr,
+            snap.sourceText.empty() ? std::vector<PinOcrBlock>{} : std::move(snap.precomputedTextBlocks),
+            safeScale);
+
+        if (restored && !preBlocksForNonCard.empty()) {
+            std::lock_guard<std::mutex> lock(restored->m_ocrMutex);
+            restored->m_ocrBlocks = std::move(preBlocksForNonCard);
+            restored->m_ocrReady = true;
+        }
+    }
+
+    if (!restored) {
+        return nullptr;
+    }
+
+    if (std::abs(snap.opacity - 1.0f) > 0.005f) {
+        restored->setOpacity(snap.opacity);
+    }
+    if (snap.groupId >= PinGroupConstants::kMinGroupId &&
+        snap.groupId <= PinGroupConstants::kMaxGroupId) {
+        restored->setGroupId(snap.groupId);
+    }
+    if (snap.inverted) {
+        restored->invertColors();
+    }
+    if (snap.grayscale) {
+        restored->toggleGrayscale();
+    }
+
+    tools3000::core::EventBus::instance().publish(tools3000::core::ShowToastEvent{
+        tools3000::core::trWCstrFor(zh, L"已恢复最近关闭的贴图", L"Restored last closed pin")});
+    LOG_INFO("PinWindow: restored closed pin from recycle bin (remaining={})",
+             PinRecycleBin::instance().count());
+    return restored;
+}
+
+std::shared_ptr<PinWindow> PinWindow::createFromGifFile(const std::wstring& gifPath, int x, int y) {
+    auto decodedOpt = PinGifDecoder::decodeGifFile(gifPath);
+    if (!decodedOpt.has_value() || !decodedOpt->isValid()) {
+        LOG_WARN("PinWindow: failed to decode GIF animation file");
+        return nullptr;
+    }
+
+    auto anim = std::move(*decodedOpt);
+    POINT spawnPos{x, y};
+    if (x == INT_MIN || y == INT_MIN) {
+        spawnPos = calculateSmartSpawnPosition(anim.canvasWidth, anim.canvasHeight);
+    }
+
+    auto pin = create(
+        anim.frames[0],
+        spawnPos.x,
+        spawnPos.y,
+        /*cardCornerRadius=*/0.0f,
+        /*sourceText=*/{},
+        /*cleanBaseImage=*/{},
+        /*markupElements=*/{},
+        /*autoStartLiveOcr=*/false);
+    if (!pin) {
+        return nullptr;
+    }
+
+    pin->m_gifFrames = std::move(anim.frames);
+    pin->m_gifFrameDelaysMs = std::move(anim.delaysMs);
+    pin->m_gifFrameIndex = 0;
+    pin->m_gifPlaying = (pin->m_gifFrames.size() > 1);
+    pin->m_gifSourcePath = gifPath;
+    pin->m_contentFingerprint = PinPasteCoordinator::computeContentFingerprint(
+        pin->m_sourceImage, L"GIF:" + gifPath);
+
+    if (pin->isAnimatedGif()) {
+        pin->scheduleNextGifFrameTimer();
+    }
+    PinSessionStore::instance().scheduleSave();
+
+    LOG_INFO("PinWindow: created animated GIF pin {}x{} ({} frames)",
+             pin->m_origWidth, pin->m_origHeight, pin->m_gifFrames.size());
+    return pin;
+}
+
+void PinWindow::scheduleNextGifFrameTimer() {
+    if (!m_hwnd || !IsWindow(m_hwnd) || !isAnimatedGif() || !m_gifPlaying ||
+        m_folded || !IsWindowVisible(m_hwnd)) {
+        stopGifAnimTimer();
+        return;
+    }
+    const size_t idx = (m_gifFrameIndex < m_gifFrameDelaysMs.size()) ? m_gifFrameIndex : 0u;
+    const UINT delayMs = static_cast<UINT>(std::clamp(m_gifFrameDelaysMs[idx], 20, 10000));
+    SetTimer(m_hwnd, kTimerIdGifAnim, delayMs, nullptr);
+    m_gifAnimTimerActive = true;
+}
+
+void PinWindow::stopGifAnimTimer() noexcept {
+    if (m_gifAnimTimerActive && m_hwnd && IsWindow(m_hwnd)) {
+        KillTimer(m_hwnd, kTimerIdGifAnim);
+    }
+    m_gifAnimTimerActive = false;
+}
+
+void PinWindow::applyCurrentGifFrameToDisplay() {
+    if (m_gifFrames.empty() || m_gifFrameIndex >= m_gifFrames.size()) {
+        return;
+    }
+    cv::Mat frame = m_gifFrames[m_gifFrameIndex];
+    if (frame.empty()) {
+        return;
+    }
+
+    // 若用户对动图开启了反色或灰度滤镜，实时应用至当前帧
+    if (m_inverted || m_grayscale) {
+        frame = frame.clone();
+        if (m_inverted && frame.channels() == 4) {
+            std::vector<cv::Mat> chs;
+            cv::split(frame, chs);
+            chs[0] = 255 - chs[0];
+            chs[1] = 255 - chs[1];
+            chs[2] = 255 - chs[2];
+            cv::merge(chs, frame);
+        }
+        if (m_grayscale && frame.channels() == 4) {
+            cv::Mat bgr, gray, grayBgra;
+            cv::cvtColor(frame, bgr, cv::COLOR_BGRA2BGR);
+            cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+            cv::cvtColor(gray, grayBgra, cv::COLOR_GRAY2BGRA);
+            std::vector<cv::Mat> origCh, grayCh;
+            cv::split(frame, origCh);
+            cv::split(grayBgra, grayCh);
+            grayCh[3] = origCh[3];
+            cv::merge(grayCh, frame);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_imageVaultMutex);
+        m_sourceImage = frame;
+        m_cleanBaseImage = m_sourceImage;
+        m_sourceVault.clear();
+        m_cleanBaseVault.clear();
+        m_vaultSharesCleanWithSource = false;
+    }
+    ++m_displayImageGeneration;
+
+    // 热路径快速纹理原位更新：尺寸匹配且单张纹理时直接 CopyFromMemory，零 GPU 资源重建
+    if (m_bitmap && m_bitmapTiles.empty() &&
+        m_uploadedBitmapWidth == frame.cols &&
+        m_uploadedBitmapHeight == frame.rows &&
+        frame.channels() == 4) {
+        cv::Mat premul = frame.clone();
+        for (int r = 0; r < premul.rows; ++r) {
+            auto* p = reinterpret_cast<cv::Vec4b*>(premul.data + static_cast<size_t>(r) * premul.step[0]);
+            for (int c = 0; c < premul.cols; ++c) {
+                const uchar a = p[c][3];
+                if (a == 0) {
+                    p[c][0] = 0; p[c][1] = 0; p[c][2] = 0;
+                } else if (a < 255) {
+                    p[c][0] = static_cast<uchar>((p[c][0] * a) / 255);
+                    p[c][1] = static_cast<uchar>((p[c][1] * a) / 255);
+                    p[c][2] = static_cast<uchar>((p[c][2] * a) / 255);
+                }
+            }
+        }
+        if (!premul.isContinuous()) {
+            premul = premul.clone();
+        }
+        if (SUCCEEDED(m_bitmap->CopyFromMemory(nullptr, premul.data, static_cast<UINT32>(premul.step[0])))) {
+            render();
+            return;
+        }
+    }
+
+    createRenderResources(m_sourceImage);
+    render();
+}
+
+void PinWindow::advanceGifFrame() {
+    if (!isAnimatedGif() || !m_gifPlaying || m_folded ||
+        !m_hwnd || !IsWindow(m_hwnd) || !IsWindowVisible(m_hwnd)) {
+        stopGifAnimTimer();
+        return;
+    }
+    if (m_zoomStageActive || m_zoomAnimating) {
+        // 硬件缩放动画进行中短暂推迟推进帧，避免与缩放舞台争夺渲染，完成后自动衔接
+        scheduleNextGifFrameTimer();
+        return;
+    }
+
+    m_gifFrameIndex = (m_gifFrameIndex + 1u) % m_gifFrames.size();
+    applyCurrentGifFrameToDisplay();
+    scheduleNextGifFrameTimer();
+}
+
+void PinWindow::toggleGifPlayback() {
+    if (!isAnimatedGif()) return;
+    m_gifPlaying = !m_gifPlaying;
+    const bool zh = tools3000::core::isUiLanguageChinese();
+    m_gifPauseBadgeText = m_gifPlaying
+        ? std::wstring(tools3000::core::trWCstrFor(zh, L"已继续播放", L"Playing"))
+        : std::wstring(tools3000::core::trWCstrFor(zh, L"已暂停", L"Paused"));
+    m_gifPauseBadgeUntilTick = GetTickCount64() + 800ULL;
+
+    if (m_gifPlaying) {
+        scheduleNextGifFrameTimer();
+    } else {
+        stopGifAnimTimer();
+    }
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        SetTimer(m_hwnd, 2, 830, nullptr);
+        render();
+    }
+    PinSessionStore::instance().scheduleSave();
+    LOG_INFO("PinWindow: GIF playback toggled to {}", m_gifPlaying ? "playing" : "paused");
+}
+
+bool PinWindow::pickColorAtClientPoint(POINT clientPt, bool complementaryFormat) {
+    if (!m_hwnd || !IsWindow(m_hwnd) || m_folded) {
+        return false;
+    }
+    const cv::Mat& img = activeDisplayImage();
+    if (img.empty()) {
+        return false;
+    }
+
+    RECT clientRc{};
+    GetClientRect(m_hwnd, &clientRc);
+    const int cw = (std::max)(1, static_cast<int>(clientRc.right - clientRc.left));
+    const int ch = (std::max)(1, static_cast<int>(clientRc.bottom - clientRc.top));
+
+    const int px = std::clamp(
+        static_cast<int>(std::floor(static_cast<double>(clientPt.x) * static_cast<double>(img.cols) / static_cast<double>(cw))),
+        0, img.cols - 1);
+    const int py = std::clamp(
+        static_cast<int>(std::floor(static_cast<double>(clientPt.y) * static_cast<double>(img.rows) / static_cast<double>(ch))),
+        0, img.rows - 1);
+
+    int r = 0, g = 0, b = 0;
+    if (img.channels() == 4) {
+        const cv::Vec4b pxVal = img.at<cv::Vec4b>(py, px);
+        b = pxVal[0]; g = pxVal[1]; r = pxVal[2];
+    } else if (img.channels() == 3) {
+        const cv::Vec3b pxVal = img.at<cv::Vec3b>(py, px);
+        b = pxVal[0]; g = pxVal[1]; r = pxVal[2];
+    } else if (img.channels() == 1) {
+        const uchar gray = img.at<uchar>(py, px);
+        r = g = b = gray;
+    } else {
+        return false;
+    }
+
+    const std::wstring colorText = complementaryFormat
+        ? std::format(L"rgb({}, {}, {})", r, g, b)
+        : std::format(L"#{:02X}{:02X}{:02X}", r, g, b);
+
+    tools3000::core::WinUtils::copyToClipboard(colorText);
+
+    const uint64_t now = GetTickCount64();
+    m_colorToastText = colorText;
+    m_colorToastSwatch = D2D1::ColorF(r / 255.0f, g / 255.0f, b / 255.0f, 1.0f);
+    m_colorToastStartTick = now;
+    m_colorToastUntilTick = now + 1600ULL;
+
+    SetTimer(m_hwnd, kTimerIdColorToast, 16, nullptr);
+    render();
+
+    LOG_INFO("PinWindow: picked pixel color {} at ({}, {})",
+             tools3000::core::WinUtils::wstringToUtf8(colorText), px, py);
+    return true;
+}
+
+void PinWindow::startCropMode() {
+    if (!m_hwnd || !IsWindow(m_hwnd)) return;
+    if (m_cropMode) {
+        cancelCropMode();
+        return;
+    }
+    if (m_folded) {
+        toggleFold();
+    }
+    if (m_editingTextReplaceIdx >= 0) {
+        commitInPlaceTextReplace(true);
+    }
+    stopZoomAnimation(true);
+    clearTextSelection();
+    PinFloatingBarWindow::instance().hideIfOwnedBy(m_hwnd);
+    PinNoteCaptionWindow::instance().hideIfOwnedBy(m_hwnd);
+    m_cropMode = true;
+    m_cropDragging = false;
+    m_cropClientRect = RECT{0, 0, 0, 0};
+    render();
+    LOG_INFO("PinWindow: entered local secondary crop mode");
+}
+
+void PinWindow::cancelCropMode() {
+    if (!m_cropMode) return;
+    if (m_hwnd && GetCapture() == m_hwnd) {
+        ReleaseCapture();
+    }
+    m_cropMode = false;
+    m_cropDragging = false;
+    m_cropClientRect = RECT{0, 0, 0, 0};
+    render();
+    LOG_INFO("PinWindow: exited local secondary crop mode");
+}
+
+cv::Rect PinWindow::clientCropRectToImageRect() const noexcept {
+    if (!m_hwnd || !IsWindow(m_hwnd) || m_origWidth <= 0 || m_origHeight <= 0) {
+        return {};
+    }
+    RECT clientRc{};
+    GetClientRect(m_hwnd, &clientRc);
+    const int cw = (std::max)(1, static_cast<int>(clientRc.right - clientRc.left));
+    const int ch = (std::max)(1, static_cast<int>(clientRc.bottom - clientRc.top));
+
+    const int l = std::clamp(static_cast<int>((std::min)(m_cropClientRect.left, m_cropClientRect.right)), 0, cw);
+    const int r = std::clamp(static_cast<int>((std::max)(m_cropClientRect.left, m_cropClientRect.right)), 0, cw);
+    const int t = std::clamp(static_cast<int>((std::min)(m_cropClientRect.top, m_cropClientRect.bottom)), 0, ch);
+    const int b = std::clamp(static_cast<int>((std::max)(m_cropClientRect.top, m_cropClientRect.bottom)), 0, ch);
+    if (r - l < 4 || b - t < 4) {
+        return {};
+    }
+
+    const int x1 = std::clamp(static_cast<int>(std::floor(static_cast<double>(l) * m_origWidth / cw)), 0, m_origWidth - 1);
+    const int y1 = std::clamp(static_cast<int>(std::floor(static_cast<double>(t) * m_origHeight / ch)), 0, m_origHeight - 1);
+    const int x2 = std::clamp(static_cast<int>(std::ceil(static_cast<double>(r) * m_origWidth / cw)), x1 + 1, m_origWidth);
+    const int y2 = std::clamp(static_cast<int>(std::ceil(static_cast<double>(b) * m_origHeight / ch)), y1 + 1, m_origHeight);
+    return cv::Rect(x1, y1, x2 - x1, y2 - y1);
+}
+
+bool PinWindow::commitCrop() {
+    if (!m_cropMode || !m_hwnd || !IsWindow(m_hwnd)) {
+        return false;
+    }
+    const cv::Rect rawCrop = clientCropRectToImageRect();
+    if (rawCrop.width < 4 || rawCrop.height < 4) {
+        return false;
+    }
+
+    if (GetCapture() == m_hwnd) {
+        ReleaseCapture();
+    }
+    m_cropMode = false;
+    m_cropDragging = false;
+    m_cropClientRect = RECT{0, 0, 0, 0};
+
+    ensureImagesMaterialized();
+    if (m_sourceImage.empty()) {
+        render();
+        return false;
+    }
+
+    const cv::Rect cropRect = rawCrop & cv::Rect(0, 0, m_sourceImage.cols, m_sourceImage.rows);
+    if (cropRect.width < 4 || cropRect.height < 4 ||
+        (cropRect.width == m_sourceImage.cols && cropRect.height == m_sourceImage.rows)) {
+        render();
+        return false;
+    }
+
+    RECT oldWinRc{};
+    GetWindowRect(m_hwnd, &oldWinRc);
+    const int oldOrigW = (std::max)(1, m_origWidth);
+    const int oldOrigH = (std::max)(1, m_origHeight);
+
+    // 静态贴图保留单步裁前快照支持 Ctrl+Z 一键撤销；动图贴图同步裁切全部帧
+    if (!isAnimatedGif()) {
+        m_preCropImage = m_sourceImage.clone();
+        m_preCropCleanBase = (!m_cleanBaseImage.empty() && m_cleanBaseImage.data != m_sourceImage.data)
+            ? m_cleanBaseImage.clone()
+            : cv::Mat();
+        m_preCropElements = m_markupElements;
+        m_preCropWindowRect = oldWinRc;
+        m_preCropScale = m_scale;
+        m_hasPreCropUndo = true;
+    } else {
+        for (auto& frame : m_gifFrames) {
+            if (!frame.empty()) {
+                const cv::Rect fr = cropRect & cv::Rect(0, 0, frame.cols, frame.rows);
+                if (fr.width >= 4 && fr.height >= 4) {
+                    frame = frame(fr).clone();
+                }
+            }
+        }
+        m_gifSourcePath.clear();
+        m_hasPreCropUndo = false;
+    }
+
+    const bool sharedClean = (!m_cleanBaseImage.empty() && m_cleanBaseImage.data == m_sourceImage.data);
+    {
+        std::lock_guard<std::mutex> lock(m_imageVaultMutex);
+        m_sourceImage = m_sourceImage(cropRect).clone();
+        if (sharedClean) {
+            m_cleanBaseImage = m_sourceImage;
+        } else if (!m_cleanBaseImage.empty()) {
+            const cv::Rect cleanSub = cropRect & cv::Rect(0, 0, m_cleanBaseImage.cols, m_cleanBaseImage.rows);
+            m_cleanBaseImage = (cleanSub.width >= 4 && cleanSub.height >= 4)
+                ? m_cleanBaseImage(cleanSub).clone()
+                : m_sourceImage;
+        }
+        if (!m_colorBackup.empty()) {
+            const cv::Rect bakSub = cropRect & cv::Rect(0, 0, m_colorBackup.cols, m_colorBackup.rows);
+            if (bakSub.width >= 4 && bakSub.height >= 4) {
+                m_colorBackup = m_colorBackup(bakSub).clone();
+            } else {
+                m_colorBackup.release();
+            }
+        }
+        m_sourceVault.clear();
+        m_cleanBaseVault.clear();
+        m_vaultSharesCleanWithSource = false;
+    }
+
+    // 同步平移所有矢量标注坐标
+    const int dx = -cropRect.x;
+    const int dy = -cropRect.y;
+    for (auto& el : m_markupElements) {
+        el.startPt.x += dx;
+        el.startPt.y += dy;
+        el.endPt.x += dx;
+        el.endPt.y += dy;
+        for (auto& pt : el.penPoints) {
+            pt.x += dx;
+            pt.y += dy;
+        }
+        for (auto& sp : el.textSpans) {
+            sp.x += dx;
+            sp.y += dy;
+        }
+        if (el.replaceSourceRect.width > 0 && el.replaceSourceRect.height > 0) {
+            el.replaceSourceRect.x += dx;
+            el.replaceSourceRect.y += dy;
+        }
+        for (auto& cb : el.replaceCharBoxes) {
+            cb.x += dx;
+            cb.y += dy;
+        }
+        if (el.replaceRightTailRect.width > 0 && el.replaceRightTailRect.height > 0) {
+            el.replaceRightTailRect.x += dx;
+            el.replaceRightTailRect.y += dy;
+        }
+        if (el.replaceLastRenderRect.width > 0 && el.replaceLastRenderRect.height > 0) {
+            el.replaceLastRenderRect.x += dx;
+            el.replaceLastRenderRect.y += dy;
+        }
+    }
+
+    // 清空失效的 OCR / 翻译 / 文本卡缓存
+    m_pinUndoStack.clear();
+    m_pinRedoStack.clear();
+    m_ocrMarkupPreviewClean = false;
+    clearTranslationState();
+    m_pinnedSourceText.clear();
+    m_cardCornerRadius = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(m_ocrMutex);
+        m_ocrBlocks.clear();
+        m_qrCodes.clear();
+        m_selectedBlockIndices.clear();
+        m_selectedCharSpans.clear();
+        m_hoveredBlockIndex = -1;
+        m_ocrReady = false;
+    }
+    invalidateOcrStateAndRefreshIfSelecting();
+
+    // 精准对齐屏幕几何位置，让裁剪后窗口稳稳留在所选局部区域原处
+    const int oldWinW = (std::max)(1, static_cast<int>(oldWinRc.right - oldWinRc.left));
+    const int oldWinH = (std::max)(1, static_cast<int>(oldWinRc.bottom - oldWinRc.top));
+    const double sx = static_cast<double>(oldWinW) / static_cast<double>(oldOrigW);
+    const double sy = static_cast<double>(oldWinH) / static_cast<double>(oldOrigH);
+    const int newLeft = oldWinRc.left + static_cast<int>(std::lround(cropRect.x * sx));
+    const int newTop = oldWinRc.top + static_cast<int>(std::lround(cropRect.y * sy));
+
+    m_origWidth = m_sourceImage.cols;
+    m_origHeight = m_sourceImage.rows;
+    const int newW = (std::max)(16, static_cast<int>(std::lround(m_origWidth * m_scale)));
+    const int newH = (std::max)(16, static_cast<int>(std::lround(m_origHeight * m_scale)));
+    m_contentFingerprint = PinPasteCoordinator::computeContentFingerprint(m_sourceImage, m_pinnedSourceText);
+
+    SetWindowPos(m_hwnd, nullptr, newLeft, newTop, newW, newH, SWP_NOZORDER | SWP_NOACTIVATE);
+    updateWindowCornerRegion();
+    createRenderResources(m_sourceImage);
+    showTransientHudBadge(std::format(L"{} \x00D7 {}", m_origWidth, m_origHeight), 1000, /*triggerInvalidate=*/false);
+    render();
+    ++m_sessionContentRevision; PinSessionStore::instance().scheduleSave();
+
+    LOG_INFO("PinWindow: committed local crop {}x{} at ({}, {})",
+             m_origWidth, m_origHeight, cropRect.x, cropRect.y);
+    return true;
+}
+
+bool PinWindow::undoLastCrop() {
+    if (!m_hasPreCropUndo || m_preCropImage.empty() || !m_hwnd || !IsWindow(m_hwnd)) {
+        return false;
+    }
+    if (m_cropMode) {
+        cancelCropMode();
+    }
+    stopZoomAnimation(false);
+    clearTranslationState();
+
+    {
+        std::lock_guard<std::mutex> lock(m_imageVaultMutex);
+        m_sourceImage = std::move(m_preCropImage);
+        m_cleanBaseImage = m_preCropCleanBase.empty() ? m_sourceImage : std::move(m_preCropCleanBase);
+        m_sourceVault.clear();
+        m_cleanBaseVault.clear();
+        m_vaultSharesCleanWithSource = false;
+    }
+    m_markupElements = std::move(m_preCropElements);
+    m_scale = std::clamp(m_preCropScale, 0.1f, 5.0f);
+    m_zoomCurScale = m_scale;
+    m_zoomTargetScale = m_scale;
+    m_origWidth = m_sourceImage.cols;
+    m_origHeight = m_sourceImage.rows;
+    m_hasPreCropUndo = false;
+    m_contentFingerprint = PinPasteCoordinator::computeContentFingerprint(m_sourceImage, m_pinnedSourceText);
+
+    {
+        std::lock_guard<std::mutex> lock(m_ocrMutex);
+        m_ocrBlocks.clear();
+        m_qrCodes.clear();
+        m_selectedBlockIndices.clear();
+        m_selectedCharSpans.clear();
+        m_hoveredBlockIndex = -1;
+        m_ocrReady = false;
+    }
+    invalidateOcrStateAndRefreshIfSelecting();
+
+    const int restoreW = (std::max)(16, static_cast<int>(m_preCropWindowRect.right - m_preCropWindowRect.left));
+    const int restoreH = (std::max)(16, static_cast<int>(m_preCropWindowRect.bottom - m_preCropWindowRect.top));
+    const POINT healed = healRestoredPinPosition(
+        m_preCropWindowRect.left, m_preCropWindowRect.top, restoreW, restoreH);
+    SetWindowPos(m_hwnd, nullptr, healed.x, healed.y, restoreW, restoreH, SWP_NOZORDER | SWP_NOACTIVATE);
+    updateWindowCornerRegion();
+    createRenderResources(m_sourceImage);
+
+    const bool zh = tools3000::core::isUiLanguageChinese();
+    showTransientHudBadge(
+        tools3000::core::trWCstrFor(zh, L"已撤销裁剪", L"Crop undone"),
+        900,
+        /*triggerInvalidate=*/false);
+    render();
+    ++m_sessionContentRevision; PinSessionStore::instance().scheduleSave();
+
+    LOG_INFO("PinWindow: undone last local crop ({}x{})", m_origWidth, m_origHeight);
+    return true;
+}
+
+bool PinWindow::startDragOutFile() {
+    if (!m_hwnd || !IsWindow(m_hwnd)) {
+        return false;
+    }
+
+    // 防止 DoDragDrop 嵌套消息泵期间贴图窗口被关闭引发 UAF
+    std::shared_ptr<PinWindow> keepAlive;
+    try {
+        keepAlive = shared_from_this();
+    } catch (const std::bad_weak_ptr&) {
+    }
+
+    ensureImagesMaterialized();
+    const cv::Mat& displayImg = activeDisplayImage();
+    if (displayImg.empty() && m_gifSourcePath.empty()) {
+        return false;
+    }
+
+    PinFloatingBarWindow::instance().hideIfOwnedBy(m_hwnd);
+    PinNoteCaptionWindow::instance().hideIfOwnedBy(m_hwnd);
+    if (GetCapture() == m_hwnd) {
+        ReleaseCapture();
+    }
+    m_isDragging = false;
+    m_pendingCtrlDragOut = false;
+
+    std::wstring existingFile;
+    cv::Mat exportImg;
+    if (isAnimatedGif() && !m_gifSourcePath.empty()) {
+        existingFile = m_gifSourcePath;
+    } else if (!displayImg.empty()) {
+        exportImg = WatermarkRenderer::applyGlobalCaptureWatermarkIfEnabled(displayImg);
+    }
+
+    const bool dropped = PinOleDragDrop::startImageFileDrag(exportImg, existingFile, m_noteUtf8);
+    LOG_INFO("PinWindow: OLE file drag completed (accepted={})", dropped ? "true" : "false");
+    return dropped;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3094,8 +4035,10 @@ bool PinWindow::initWindow(HINSTANCE hInstance, int x, int y, int w, int h) {
 
     SetWindowLongPtrW(m_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     SetPropW(m_hwnd, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE));
-    SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA);
-    m_dpiScale = tools3000::core::dpi::scaleForWindow(m_hwnd);
+    if (!m_usePerPixelAlpha) {
+        SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA);
+    }
+    m_dpiScale = tools3000::core::WinUtils::getUiScale(m_hwnd);
     applySharpWindowCorners();
     syncImeState(true);
     PinFloatingBarWindow::instance().setCursorRestRescueCallback(&PinWindow::notifyCursorRestOnHwnd);

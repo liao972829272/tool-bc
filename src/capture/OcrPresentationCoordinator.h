@@ -23,12 +23,16 @@
 #include "core/events/MainThreadDispatcher.h"
 #include "core/i18n/UiI18n.h"
 #include "core/logger/Logger.h"
+#include "core/translate/TranslateDictionaryAndTts.h"
+#include "core/translate/TranslationService.h"
+#include "core/translate/VlmVisionOcr.h"
 #include "core/utils/TraceId.h"
 #include "core/utils/WinUtils.h"
 #include "ocr/OcrEngine.h"
 #include "ocr/OcrResultWindow.h"
 
 #include <opencv2/core.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <windows.h>
 
 #include <memory>
@@ -48,10 +52,25 @@ inline bool isEffectiveUiChinese() noexcept {
            lang == tools3000::core::UiLanguage::ZhTW;
 }
 
+inline std::vector<tools3000::ocr::OcrResult> buildWorkbenchTranslatedBlocks(
+    const std::vector<TranslationParagraph>& paragraphs) {
+    std::vector<tools3000::ocr::OcrResult> blocks;
+    blocks.reserve(paragraphs.size());
+    for (const auto& p : paragraphs) {
+        if (p.translatedText.empty()) continue;
+        tools3000::ocr::OcrResult item{};
+        item.text = p.translatedText;
+        item.box = (p.renderedRect.width > 0 && p.renderedRect.height > 0) ? p.renderedRect : p.unionRect;
+        item.confidence = 1.0f;
+        blocks.push_back(std::move(item));
+    }
+    return blocks;
+}
+
 inline tools3000::ocr::OcrWorkbenchPayload buildOcrWorkbenchPayload(
     const cv::Mat& sourceImage,
     tools3000::ocr::OcrPageExtraction page,
-    std::string fullText,
+    tools3000::ocr::OcrPageText fullText,
     std::wstring statusBadge,
     std::wstring statusDetail,
     tools3000::ocr::OcrWorkbenchTranslation initialTranslation = {},
@@ -62,7 +81,8 @@ inline tools3000::ocr::OcrWorkbenchPayload buildOcrWorkbenchPayload(
     payload.qrCodes = std::move(page.qrCodes);
     payload.engineSources = std::move(page.engineSources);
     payload.elapsedMs = page.elapsedMs;
-    payload.fullText = std::move(fullText);
+    payload.fullText = std::move(fullText.text);
+    payload.textSource = fullText.source;
     payload.statusBadge = std::move(statusBadge);
     payload.statusDetail = std::move(statusDetail);
     payload.initialTranslation = std::move(initialTranslation);
@@ -123,9 +143,89 @@ inline tools3000::ocr::OcrWorkbenchPayload buildOcrWorkbenchPayload(
             wbTrans.translatedImage = std::move(out.translatedImage);
             wbTrans.translatedText = std::move(out.translatedText);
             wbTrans.providerBadge = std::move(out.providerShort);
+            wbTrans.translatedBlocks = buildWorkbenchTranslatedBlocks(out.paragraphs);
+            wbTrans.targetLangCode = out.effectiveTargetLang;
             deliver(out.success, std::move(wbTrans), std::move(out.friendlyError));
             releaseTranslatedWorkbenchMemory();
         }).detach();
+    };
+
+    payload.onRequestSpeakTts = [](const std::string& textUtf8) {
+        if (textUtf8.empty()) return;
+        tools3000::core::translate::TtsPlayer::instance().speakAsync(textUtf8);
+    };
+
+    payload.onRequestLookupOrSearch = [](const std::string& textUtf8) {
+        if (textUtf8.empty()) return;
+        tools3000::core::EventBus::instance().publish(
+            tools3000::core::ActionOpenTranslatorEvent{textUtf8, true});
+    };
+
+    payload.onRequestRoiReRecognize = [](const cv::Mat& roiImage,
+                                         tools3000::ocr::OcrWorkbenchPayload::RoiReRecognizeDeliverFn deliver) {
+        if (roiImage.empty() || !deliver) return;
+        cv::Mat roiClone = roiImage.clone();
+        std::string traceId = tools3000::core::TraceId::current();
+        std::thread([roiClone = std::move(roiClone), deliver = std::move(deliver), traceId = std::move(traceId)]() mutable {
+            tools3000::core::TraceId::setCurrent(traceId);
+            auto page = tools3000::ocr::OcrEngine::instance().extractPage(roiClone);
+            std::string roiText;
+            for (const auto& l : page.lines) {
+                if (!roiText.empty()) roiText += "\r\n";
+                roiText += l.text;
+            }
+            const bool ok = !roiText.empty();
+            deliver(ok, std::move(page.lines), std::move(roiText));
+        }).detach();
+    };
+
+    payload.onRequestVlmOcr = [](const cv::Mat& image,
+                                 int vlmModeInt,
+                                 tools3000::ocr::OcrWorkbenchPayload::VlmOcrDeliverFn deliver) {
+        if (image.empty() || !deliver) return;
+        cv::Mat imgClone = image.clone();
+        std::string traceId = tools3000::core::TraceId::current();
+        std::thread([imgClone = std::move(imgClone), vlmModeInt, deliver = std::move(deliver),
+                     traceId = std::move(traceId)]() mutable {
+            tools3000::core::TraceId::setCurrent(traceId);
+            std::vector<uint8_t> pngBuf;
+            if (!cv::imencode(".png", imgClone, pngBuf) || pngBuf.empty()) {
+                deliver(false, {}, {}, "Failed to encode image as PNG");
+                return;
+            }
+            const std::string b64 = tools3000::core::WinUtils::base64Encode(pngBuf);
+            const auto settings = tools3000::core::translate::TranslationService::instance().loadSettings();
+            const auto mode = static_cast<tools3000::core::translate::VlmOcrMode>(
+                std::clamp(vlmModeInt, 0, 3));
+            const auto res = tools3000::core::translate::VlmVisionOcr::recognizePngBase64(b64, settings, mode);
+            deliver(res.success, res.text, res.providerName,
+                    res.errorDetail.empty() ? res.errorCode : res.errorDetail);
+        }).detach();
+    };
+
+    payload.onDroppedImageFile = [](const std::wstring& imageFilePath) {
+        if (imageFilePath.empty()) return;
+        tools3000::core::EventBus::instance().publish(
+            tools3000::core::ActionPinImageFileEvent{
+                tools3000::core::WinUtils::wstringToUtf8(imageFilePath),
+                /*autoOcr=*/false,
+                /*autoTranslate=*/false,
+                /*openOcrWorkbench=*/true});
+    };
+
+    payload.onEditTranslatedBlock = [](const cv::Mat& currentTranslatedImg,
+                                       const cv::Mat& sourceImg,
+                                       size_t blockIndex,
+                                       const std::string& newTranslatedText) -> cv::Mat {
+        const auto& blocks = tools3000::ocr::OcrResultWindow::instance().translatedBlocksSnapshot();
+        if (blockIndex >= blocks.size()) {
+            return currentTranslatedImg;
+        }
+        const cv::Rect& b = blocks[blockIndex].box;
+        const RECT rc{b.x, b.y, b.x + b.width, b.y + b.height};
+        const std::string lang = tools3000::ocr::OcrResultWindow::instance().translationTargetLangCode();
+        return InPlaceTranslateEngine::rerenderSingleTranslatedBlock(
+            currentTranslatedImg, sourceImg, rc, newTranslatedText, lang.empty() ? "zh" : lang);
     };
 
     payload.onRequestReRecognize = [sharedImg](
@@ -135,20 +235,11 @@ inline tools3000::ocr::OcrWorkbenchPayload buildOcrWorkbenchPayload(
         std::thread([sharedImg, deliver = std::move(deliver), traceId = std::move(traceId)]() mutable {
             tools3000::core::TraceId::setCurrent(traceId);
             auto newPage = tools3000::ocr::OcrEngine::instance().extractPage(*sharedImg);
-            std::string newFullText;
-            for (const auto& r : newPage.lines) {
-                if (!newFullText.empty()) newFullText += "\r\n";
-                newFullText += r.text;
-            }
-            if (newFullText.empty() && !newPage.qrCodes.empty()) {
-                for (const auto& q : newPage.qrCodes) {
-                    if (!newFullText.empty()) newFullText += "\r\n";
-                    newFullText += q.text;
-                }
-            }
-            const bool copy = tools3000::core::ConfigManager::instance().get<bool>("/ocr/copyResult", true);
-            if (!newFullText.empty() && copy) {
-                tools3000::core::WinUtils::copyToClipboard(newFullText);
+            auto newFullText = tools3000::ocr::collectOcrPageText(newPage.lines, newPage.qrCodes);
+            const auto& cfg = tools3000::core::ConfigManager::instance();
+            const bool copy = cfg.get<bool>("/ocr/copyResult", true);
+            if (copy) {
+                tools3000::ocr::copyOcrTextToClipboard(newFullText.text, newFullText.source, &newPage.lines);
             }
             const bool zhNow = isEffectiveUiChinese();
             std::wstring badge;
@@ -198,11 +289,7 @@ inline TransientResultOverlay::Callbacks buildTransientOverlayCallbacks() {
         page.engineSources = snap.engineSources;
         page.elapsedMs = snap.ocrElapsedMs;
 
-        std::string fullText;
-        for (const auto& l : page.lines) {
-            if (!fullText.empty()) fullText += "\r\n";
-            fullText += l.text;
-        }
+        auto fullText = tools3000::ocr::collectOcrPageText(page.lines, page.qrCodes);
         const bool zh = isEffectiveUiChinese();
         std::wstring badge;
         std::wstring detail;
@@ -214,6 +301,8 @@ inline TransientResultOverlay::Callbacks buildTransientOverlayCallbacks() {
             initialTrans.translatedImage = snap.translatedImage.clone();
             initialTrans.translatedText = InPlaceTranslateEngine::joinTranslatedTexts(snap.translatedParagraphs);
             initialTrans.providerBadge = snap.providerShort;
+            initialTrans.translatedBlocks = buildWorkbenchTranslatedBlocks(snap.translatedParagraphs);
+            initialTrans.targetLangCode = snap.targetLang;
         }
 
         RECT anchorRc{
@@ -236,7 +325,11 @@ inline void dispatchTranslatedCapture(const CaptureRegion& region, const cv::Mat
     if (cropped.empty()) return;
     cv::Mat img = cropped.clone();
     CaptureRegion capturedReg = region;
-    CaptureHistory::instance().push(img, capturedReg);
+    const auto& captureCfg = tools3000::core::ConfigManager::instance();
+    if (captureCfg.get<bool>("/capture/copyToClipboard", true) ||
+        captureCfg.get<bool>("/capture/saveToFile", true)) {
+        CaptureHistory::instance().push(img, capturedReg);
+    }
 
     const RECT anchorRc{
         capturedReg.x,
@@ -266,11 +359,7 @@ inline void dispatchTranslatedCapture(const CaptureRegion& region, const cv::Mat
             tools3000::core::TraceId::setCurrent(traceId);
             auto page = tools3000::ocr::OcrEngine::instance().extractPage(img);
             auto transOut = executeInPlaceTranslationPipeline(img, page.lines, page.qrCodes);
-            std::string fullText;
-            for (const auto& r : page.lines) {
-                if (!fullText.empty()) fullText += "\r\n";
-                fullText += r.text;
-            }
+            auto fullText = tools3000::ocr::collectOcrPageText(page.lines, page.qrCodes);
             const bool zhNow = isEffectiveUiChinese();
             std::wstring badge;
             std::wstring detail;
@@ -282,6 +371,8 @@ inline void dispatchTranslatedCapture(const CaptureRegion& region, const cv::Mat
                 wbTrans.translatedImage = std::move(transOut.translatedImage);
                 wbTrans.translatedText = std::move(transOut.translatedText);
                 wbTrans.providerBadge = std::move(transOut.providerShort);
+                wbTrans.translatedBlocks = buildWorkbenchTranslatedBlocks(transOut.paragraphs);
+                wbTrans.targetLangCode = std::move(transOut.effectiveTargetLang);
             } else if (!transOut.friendlyError.empty()) {
                 tools3000::core::EventBus::instance().publish(
                     tools3000::core::ShowToastEvent{transOut.friendlyError});

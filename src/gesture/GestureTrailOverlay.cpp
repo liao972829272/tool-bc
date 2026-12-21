@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <cmath>
 #include <utility>
 #include <climits>
@@ -433,6 +434,8 @@ void GestureTrailOverlay::renderLoop(std::stop_token stopToken, HANDLE readyEven
     }
 
     static constexpr auto kIdleSurfaceReleaseDelay = std::chrono::seconds(15);
+    const std::unique_ptr<void, decltype(&CloseHandle)> lowMemoryEvent(
+        tools3000::core::WinUtils::createLowMemoryNotification(), &CloseHandle);
     std::chrono::steady_clock::time_point idleSurfaceSince{};
     std::chrono::steady_clock::time_point idleCompositorSince{};
 
@@ -502,6 +505,9 @@ void GestureTrailOverlay::renderLoop(std::stop_token stopToken, HANDLE readyEven
             mmcss.leave();
             setHighResTimerPeriod(false);
             DWORD waitMs = INFINITE;
+            HANDLE idleHandles[2]{};
+            DWORD idleHandleCount = 0;
+            if (m_wakeEvent) idleHandles[idleHandleCount++] = m_wakeEvent;
             const auto now = std::chrono::steady_clock::now();
             const bool bannerHolding = m_screenRecordBannerActive.load(std::memory_order_acquire);
             if (!bannerHolding && m_hasAllocatedSurfaces.load(std::memory_order_acquire)) {
@@ -525,7 +531,6 @@ void GestureTrailOverlay::renderLoop(std::stop_token stopToken, HANDLE readyEven
                     idleSurfaceSince = {};
                     if (released) {
                         LOG_DEBUG("GestureTrailOverlay: released idle full-screen DComp/GDI surfaces and trimmed DXGI memory");
-                        tools3000::core::WinUtils::scheduleQuietIdleTrim(2500);
                     }
                 } else {
                     const DWORD rem = static_cast<DWORD>((std::max<int64_t>)(1000, (limitMs - elapsedMs).count()));
@@ -540,8 +545,11 @@ void GestureTrailOverlay::renderLoop(std::stop_token stopToken, HANDLE readyEven
                     idleCompositorSince = now;
                 }
                 const auto elapsedCompMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - idleCompositorSince);
-                const auto compLimitMs = std::chrono::milliseconds(
-                    tools3000::core::currentAdaptiveResourceBudgets().overlayCompositorIdleReleaseMs);
+                // 只在空闲且设备存在时等待压力通知，避免持续低内存时反复唤醒。
+                const DWORD pressure = lowMemoryEvent ? WaitForSingleObject(lowMemoryEvent.get(), 0) : WAIT_FAILED;
+                const auto compLimitMs = std::chrono::milliseconds(gestureDeviceIdleBudgetMs(
+                    tools3000::core::currentAdaptiveResourceBudgets().overlayCompositorIdleReleaseMs,
+                    pressure == WAIT_TIMEOUT, pressure == WAIT_OBJECT_0));
                 if (elapsedCompMs >= compLimitMs) {
                     bool compReleased = false;
                     {
@@ -558,10 +566,11 @@ void GestureTrailOverlay::renderLoop(std::stop_token stopToken, HANDLE readyEven
                     idleCompositorSince = {};
                     idleSurfaceSince = {};
                     if (compReleased) {
-                        LOG_DEBUG("GestureTrailOverlay: released idle D3D11/D2D/DComp compositor");
-                        tools3000::core::WinUtils::scheduleQuietIdleTrim(2000);
+                        LOG_DEBUG("GestureTrailOverlay: released idle D3D11/D2D/DComp compositor, lowMemory={}",
+                                  pressure == WAIT_OBJECT_0);
                     }
                 } else {
+                    if (pressure == WAIT_TIMEOUT) idleHandles[idleHandleCount++] = lowMemoryEvent.get();
                     const DWORD remComp = static_cast<DWORD>((std::max<int64_t>)(1000, (compLimitMs - elapsedCompMs).count()));
                     waitMs = (std::min)(waitMs, remComp);
                 }
@@ -574,8 +583,8 @@ void GestureTrailOverlay::renderLoop(std::stop_token stopToken, HANDLE readyEven
             }
 
             MsgWaitForMultipleObjectsEx(
-                m_wakeEvent ? 1 : 0,
-                m_wakeEvent ? &m_wakeEvent : nullptr,
+                idleHandleCount,
+                idleHandles,
                 waitMs,
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE
@@ -2270,7 +2279,9 @@ bool GestureTrailOverlay::createD2DResources() {
 }
 
 bool GestureTrailOverlay::updateTextFormat(float dpiScale) {
-    dpiScale = std::clamp(dpiScale, 1.0f, 5.0f);
+    dpiScale = std::clamp(dpiScale,
+                          tools3000::core::dpi::MinUserUiScale,
+                          tools3000::core::dpi::MaxEffectiveUiScale);
     if (m_textFormat && std::abs(m_textScale - dpiScale) < 0.01f) return true;
     if (!m_dwriteFactory) {
         DWriteCreateFactory(
@@ -2310,7 +2321,9 @@ bool GestureTrailOverlay::updateTextFormat(float dpiScale) {
 }
 
 bool GestureTrailOverlay::updateBannerTextFormat(float dpiScale) {
-    dpiScale = std::clamp(dpiScale, 1.0f, 5.0f);
+    dpiScale = std::clamp(dpiScale,
+                          tools3000::core::dpi::MinUserUiScale,
+                          tools3000::core::dpi::MaxEffectiveUiScale);
     if (m_bannerTextFormat && std::abs(m_bannerTextScale - dpiScale) < 0.01f) return true;
     if (!m_dwriteFactory) {
         DWriteCreateFactory(
@@ -3140,11 +3153,16 @@ bool GestureTrailOverlay::render() {
         }
     }
     const RECT toastWork = pacing.rcWork;
-    const float toastScale = pacing.dpiScale;
-    const int toastCenterX = (toastWork.left + toastWork.right) / 2;
-    const int toastCenterY = bannerMode
-        ? (toastWork.top + static_cast<int>(std::lround(44.0f * toastScale)))
-        : (toastWork.top + static_cast<int>(static_cast<float>(toastWork.bottom - toastWork.top) * 0.82f));
+    const float toastScale = tools3000::core::WinUtils::getUiScaleAtPoint(pacingAnchor);
+    const GestureHudPosition hudPos = m_hudPosition.load(std::memory_order_acquire);
+    const int defaultHudBoxW = static_cast<int>(std::ceil(240.0f * toastScale));
+    const int defaultHudBoxH = static_cast<int>(std::ceil(104.0f * toastScale));
+    const POINT resolvedHudCenter = bannerMode
+        ? POINT{(toastWork.left + toastWork.right) / 2,
+                toastWork.top + static_cast<int>(std::lround(44.0f * toastScale))}
+        : computeGestureHudCenter(hudPos, toastWork, pacingAnchor, defaultHudBoxW, defaultHudBoxH, toastScale);
+    const int toastCenterX = resolvedHudCenter.x;
+    const int toastCenterY = resolvedHudCenter.y;
 
     const bool isExcessive = isGestureSpeechlessMarker(resultText);
     const bool shouldShowToast = isExcessive ||
@@ -3156,7 +3174,11 @@ bool GestureTrailOverlay::render() {
     if (!m_compositorReady && (shouldShowToast || (drawLine && !points.empty()))) {
         const ULONGLONG nowTick = GetTickCount64();
         if (m_lastCompositorFailTick == 0 || (nowTick - m_lastCompositorFailTick) >= 5000ULL) {
-            (void)ensureCompositorLocked();
+            const auto started = std::chrono::steady_clock::now();
+            const bool ready = ensureCompositorLocked();
+            LOG_DEBUG("GestureTrailOverlay: cold compositor ready={}, elapsed={} us", ready,
+                      std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::steady_clock::now() - started).count());
         }
     }
 
@@ -3209,9 +3231,12 @@ bool GestureTrailOverlay::render() {
                     }
                 }
             }
+            const POINT gdiCenter = bannerMode
+                ? POINT{toastCenterX, toastCenterY}
+                : computeGestureHudCenter(hudPos, toastWork, pacingAnchor, estW, estH, toastScale);
             bool dummyAlready = false;
-            if (!fitSurface(toastCenterX - estW / 2, toastCenterY - estH / 2,
-                            toastCenterX + estW / 2, toastCenterY + estH / 2,
+            if (!fitSurface(gdiCenter.x - estW / 2, gdiCenter.y - estH / 2,
+                            gdiCenter.x + estW / 2, gdiCenter.y + estH / 2,
                             points, true, dummyAlready)) {
                 return false;
             }
@@ -3227,7 +3252,9 @@ bool GestureTrailOverlay::render() {
             toastCenterX, toastCenterY, toastScale,
             (standaloneToast || bannerMode) ? 0.0f : m_pulseIntensity.load(std::memory_order_relaxed),
             postPresentLayeredShow,
-            bannerMode);
+            bannerMode,
+            &toastWork,
+            &pacingAnchor);
         if (m_compositorReady && m_dcompDevice && m_toastFrontCtx.surface) {
             m_dcompDevice->Commit();
             if (toastOk && m_hwnd) {
@@ -3275,10 +3302,13 @@ bool GestureTrailOverlay::render() {
                 }
             }
         }
-        left = (std::min)(left, toastCenterX - estW / 2);
-        top = (std::min)(top, toastCenterY - estH / 2);
-        right = (std::max)(right, toastCenterX + estW / 2);
-        bottom = (std::max)(bottom, toastCenterY + estH / 2);
+        const POINT gdiCenter = bannerMode
+            ? POINT{toastCenterX, toastCenterY}
+            : computeGestureHudCenter(hudPos, toastWork, pacingAnchor, estW, estH, toastScale);
+        left = (std::min)(left, static_cast<int>(gdiCenter.x) - estW / 2);
+        top = (std::min)(top, static_cast<int>(gdiCenter.y) - estH / 2);
+        right = (std::max)(right, static_cast<int>(gdiCenter.x) + estW / 2);
+        bottom = (std::max)(bottom, static_cast<int>(gdiCenter.y) + estH / 2);
     }
     bool alreadyRendered = false;
     bool renderedOk = false;
@@ -3353,7 +3383,9 @@ bool GestureTrailOverlay::render() {
                                      toastCenterX, toastCenterY, toastScale,
                                      bannerMode ? 0.0f : m_pulseIntensity.load(std::memory_order_relaxed),
                                      postPresentLayeredShow,
-                                     bannerMode);
+                                     bannerMode,
+                                     &toastWork,
+                                     &pacingAnchor);
         if (m_compositorReady && m_toastFrontCtx.surface) {
             dcompTreeDirty = true;
         }
@@ -3391,7 +3423,9 @@ bool GestureTrailOverlay::presentToastLocked(const std::string& resultText, bool
                                              bool excessive, int toastCenterX, int toastCenterY,
                                              float toastScale, float pulseIntensity,
                                              bool& outNeedLayeredShow,
-                                             bool isBannerMode) {
+                                             bool isBannerMode,
+                                             const RECT* workArea,
+                                             const POINT* cursorAnchor) {
     const bool useBannerFmt = isBannerMode && !excessive;
     int toastW = static_cast<int>(std::ceil((useBannerFmt ? 280.0f : 220.0f) * toastScale));
     int toastH = static_cast<int>(std::ceil((useBannerFmt ? 76.0f : 104.0f) * toastScale));
@@ -3457,8 +3491,18 @@ bool GestureTrailOverlay::presentToastLocked(const std::string& resultText, bool
 
         const int surfaceW = m_toastDcompW;
         const int surfaceH = m_toastDcompH;
-        m_toastOriginX = toastCenterX - surfaceW / 2;
-        m_toastOriginY = toastCenterY - surfaceH / 2;
+        int finalCenterX = toastCenterX;
+        int finalCenterY = toastCenterY;
+        if (!isBannerMode && workArea != nullptr) {
+            const POINT anchor = cursorAnchor ? *cursorAnchor : POINT{toastCenterX, toastCenterY};
+            const POINT clamped = computeGestureHudCenter(
+                m_hudPosition.load(std::memory_order_acquire),
+                *workArea, anchor, toastW, toastH, toastScale);
+            finalCenterX = clamped.x;
+            finalCenterY = clamped.y;
+        }
+        m_toastOriginX = finalCenterX - surfaceW / 2;
+        m_toastOriginY = finalCenterY - surfaceH / 2;
 
         if (renderToastToSurfaceLocked(m_toastBackCtx, resultText, recognized, excessive, surfaceW, surfaceH, toastScale, 1.0f, pulseIntensity, useBannerFmt)) {
             m_toastDcompVisual->SetContent(m_toastBackCtx.surface.Get());
@@ -3487,8 +3531,18 @@ bool GestureTrailOverlay::presentToastLocked(const std::string& resultText, bool
     }
 
     // GDI 兼容回退分支（!m_dcompDevice 或 DComp 不可用）：直接叠加绘制到兼容渲染目标并保护淡出时钟
-    m_toastOriginX = toastCenterX - toastW / 2;
-    m_toastOriginY = toastCenterY - toastH / 2;
+    int gdiFinalCenterX = toastCenterX;
+    int gdiFinalCenterY = toastCenterY;
+    if (!isBannerMode && workArea != nullptr) {
+        const POINT anchor = cursorAnchor ? *cursorAnchor : POINT{toastCenterX, toastCenterY};
+        const POINT clamped = computeGestureHudCenter(
+            m_hudPosition.load(std::memory_order_acquire),
+            *workArea, anchor, toastW, toastH, toastScale);
+        gdiFinalCenterX = clamped.x;
+        gdiFinalCenterY = clamped.y;
+    }
+    m_toastOriginX = gdiFinalCenterX - toastW / 2;
+    m_toastOriginY = gdiFinalCenterY - toastH / 2;
     if (m_renderTarget && m_memoryDC && m_memoryBits && m_width > 0 && m_height > 0) {
         RECT memRect = {0, 0, m_width, m_height};
         if (SUCCEEDED(m_renderTarget->BindDC(m_memoryDC, &memRect))) {

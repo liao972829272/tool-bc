@@ -86,13 +86,15 @@ enum class BuiltinCommand {
     CaptureRegionTranslate = 54,      // 54: 框选区域一步原位译图
     ExecuteWorkflow = 55,             // 55: 执行指定多模态动作流 (param = workflowId/presetId)
     OpenTodo = 56,                    // 56: 打开纯 Rust 独立任务栏待办中心
+    ToggleScreenAnnotator = 57,       // 57: 开启/切换屏幕实时画图与标注
+    ConvertChineseScript = 58,        // 58: 离线简繁互转并静默原位替换选中文本
     PrevDesktop = PrevVirtualDesktop,
     NextDesktop = NextVirtualDesktop,
     SwitchDesktopLeft = PrevVirtualDesktop,
     SwitchDesktopRight = NextVirtualDesktop
 };
 
-inline constexpr BuiltinCommand kMaxBuiltinCommand = BuiltinCommand::OpenTodo;
+inline constexpr BuiltinCommand kMaxBuiltinCommand = BuiltinCommand::ConvertChineseScript;
 inline constexpr uint64_t kVolumeFeedbackSoundMinIntervalMs = 150;
 inline constexpr uint32_t kSystemVolumeFeedbackDelayMs = 25;
 

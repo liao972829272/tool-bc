@@ -59,15 +59,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          workspaces: |
-            src/keyboard_remapper/rust_engine
-            src/cli
-            src/clipboard/rust_clipboard
-            src/ui_gpui
-            src/clipboard_ui
-            src/service/rust_content
-            src/viewer
-            src/window_kit
+          workspaces: .
 
       - uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -103,7 +95,9 @@ jobs:
         run: |
           node scripts/gates/run-static-gates.mjs
           if ($LASTEXITCODE) { throw "Static gates failed" }
-          cargo test --locked --release --target x86_64-pc-windows-msvc --manifest-path src/ui_gpui/Cargo.toml tools:: -- --nocapture
+          cargo test --locked --release -p tools3000_settings_model
+          if ($LASTEXITCODE) { throw "Settings tests failed" }
+          cargo test --locked --release -p tools3000_gpui_host tools:: -- --nocapture
           if ($LASTEXITCODE) { throw "GPUI tests failed" }
           rustfmt --edition 2021 src/ui_gpui/gpui_host/src/tools/mod.rs
       - uses: actions/upload-artifact@v4
@@ -111,8 +105,8 @@ jobs:
         with:
           name: gpui-source-metadata
           path: |
-            src/ui_gpui/Cargo.lock
-            src/ui_gpui/gpui_host/src/tools/*.rs
+            Cargo.lock
+            src/ui_gpui/gpui_host/src/tools/**/*.rs
 
       - name: 安装或编译 vcpkg 依赖
         run: |

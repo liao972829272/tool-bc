@@ -27,6 +27,7 @@ use crate::i18n::{
     self, h_dir, icon_chevron_back, icon_chevron_forward, is_rtl, ltr_isolate, RtlStyledExt,
 };
 use crate::theme_bridge::{hex_alpha, GpuiPalette};
+use crate::typography::TypographyExt as _;
 use crate::ui_primitives::{
     flat_divider, floating_shadows, kbd_cap_compact, menu_shortcut_hint, BTN_H_COMPACT,
     BTN_H_STANDARD, R_CARD, R_CONTROL,
@@ -241,7 +242,7 @@ impl TodoAppView {
                     84.0,
                     wrap_card!(
                         "todo-pop-reminder",
-                        308.0,
+                        324.0,
                         self.render_reminder_popover(card_shell(), pal, cx)
                     )
                     .into_any_element(),
@@ -325,17 +326,19 @@ impl TodoAppView {
                 .inset_0()
                 .occlude()
                 .bg(rgba(0x00000001))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                     this.active_popover = ActivePopover::None;
                     this.more_menu_delete_confirm = false;
                     this.ctx_menu_group_expanded = false;
-                    cx.notify();
+                    this.rem_input_error = None;
+                    this.release_input_focus(window, cx);
                 }))
-                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| {
                     this.active_popover = ActivePopover::None;
                     this.more_menu_delete_confirm = false;
                     this.ctx_menu_group_expanded = false;
-                    cx.notify();
+                    this.rem_input_error = None;
+                    this.release_input_focus(window, cx);
                 }))
                 .child(inner_node)
                 .into_any_element(),
@@ -367,7 +370,7 @@ impl TodoAppView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(crate::typography::TYPE_BODY))
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text_primary)
                             .text_start_dir()
@@ -388,17 +391,18 @@ impl TodoAppView {
                     .justify_center()
                     .cursor_pointer()
                     .hover(|s| s.bg(pal.wash_strong))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.active_popover = ActivePopover::None;
                         this.more_menu_delete_confirm = false;
-                        cx.notify();
+                        this.rem_input_error = None;
+                        this.release_input_focus(window, cx);
                     }))
                     .child(lucide_svg("x", 12.5).text_color(pal.text_muted)),
             )
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // 1. 提醒我弹出器（预设 + 自定义日期/时分步进器）
+    // 1. 提醒我弹出器（预设 + 可直输自定义日期/时刻 + 步进器联动，零 21:00 硬上限）
     // ─────────────────────────────────────────────────────────────────────────
     fn render_reminder_popover(
         &self,
@@ -410,9 +414,6 @@ impl TodoAppView {
         let later = suggested_later_today_reminder(now);
         let tomorrow = format!("{} 09:00", offset_iso_date(1));
         let next_mon = suggested_next_monday_reminder(now);
-        let custom_date_str = self.rem_custom_date.format("%Y-%m-%d").to_string();
-        let custom_time_str = format!("{:02}:{:02}", self.rem_custom_hour, self.rem_custom_minute);
-        let custom_full = format!("{custom_date_str} {custom_time_str}");
 
         let preset_row =
             |id: &'static str, title: SharedString, val: String, cx: &mut Context<Self>| {
@@ -427,7 +428,7 @@ impl TodoAppView {
                     .justify_between()
                     .cursor_pointer()
                     .hover(|s| s.bg(pal.wash_strong))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(tid) = this.selected_task_id.clone() {
                             let _ = this.store.set_task_reminder(&tid, &v_set);
                             this.status_notice = Some(i18n::tr_zh_fmt_str(
@@ -436,13 +437,14 @@ impl TodoAppView {
                             ));
                         }
                         this.active_popover = ActivePopover::None;
-                        cx.notify();
+                        this.rem_input_error = None;
+                        this.release_input_focus(window, cx);
                     }))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(crate::typography::TYPE_BODY))
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.text_primary)
                             .text_start_dir()
@@ -454,7 +456,9 @@ impl TodoAppView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(crate::typography::TYPE_CAPTION))
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                            .font_weight(FontWeight::MEDIUM)
+                            .tabular_nums()
                             .text_color(pal.text_muted)
                             .child(ltr_isolate(&val)),
                     )
@@ -472,7 +476,7 @@ impl TodoAppView {
                     .child(preset_row("rem-nextmon", i18n::tr_zh("下周一上午"), next_mon, cx)),
             )
             .child(flat_divider(pal))
-            // 自定义日期 + 时刻步进器
+            // 自定义日期 + 时刻：支持直接键盘编辑（YYYY-MM-DD / HH:MM 或 2230），与步进按钮实时联动
             .child(
                 v_flex()
                     .p(px(10.0))
@@ -481,27 +485,28 @@ impl TodoAppView {
                     .child(
                         div()
                             .w_full()
-                            .text_size(px(crate::typography::TYPE_CAPTION))
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text_muted)
                             .text_start_dir()
                             .child(i18n::tr_zh("自定义日期与时刻")),
                     )
-                    // 日期步进
+                    // 日期键盘直输 + 步进
                     .child(
                         h_dir()
                             .w_full()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
                             .items_center()
                             .justify_between()
                             .child(
                                 Button::new("rem-day-prev")
                                     .outline()
-                                    .h(px(BTN_H_COMPACT))
-                                    .px(px(8.0))
+                                    .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                    .px(crate::typography::spx(7.0))
                                     .label(i18n::tr_zh("-1天"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.rem_custom_date -= Duration::days(1);
+                                        this.sync_reminder_inputs_from_draft(window, cx);
                                         cx.notify();
                                     })),
                             )
@@ -509,108 +514,148 @@ impl TodoAppView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_center()
-                                    .text_size(px(crate::typography::TYPE_BODY))
+                                    .h(crate::typography::spx(BTN_H_COMPACT))
+                                    .px(crate::typography::spx(6.0))
+                                    .rounded(px(5.0))
+                                    .bg(opaque_popover_sub_bg(pal))
+                                    .border_1()
+                                    .border_color(pal.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.text_primary)
-                                    .child(ltr_isolate(&custom_date_str)),
+                                    .tabular_nums()
+                                    .child(Input::new(&self.rem_date_input).appearance(false)),
                             )
                             .child(
                                 Button::new("rem-day-next")
                                     .outline()
-                                    .h(px(BTN_H_COMPACT))
-                                    .px(px(8.0))
+                                    .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                    .px(crate::typography::spx(7.0))
                                     .label(i18n::tr_zh("+1天"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.rem_custom_date += Duration::days(1);
+                                        this.sync_reminder_inputs_from_draft(window, cx);
                                         cx.notify();
                                     })),
                             ),
                     )
-                    // 时分步进
+                    // 时刻键盘直输（如 22:30 / 23:45 / 2230）+ 时/分步进
                     .child(
                         h_dir()
                             .w_full()
                             .flex_wrap()
-                            .gap(px(6.0))
+                            .gap(px(4.0))
                             .items_center()
                             .justify_between()
                             .child(
                                 h_dir()
-                                    .gap(px(4.0))
+                                    .gap(px(3.0))
+                                    .flex_shrink_0()
                                     .items_center()
                                     .child(
                                         Button::new("rem-h-dec")
                                             .outline()
-                                            .h(px(BTN_H_COMPACT))
-                                            .px(px(7.0))
+                                            .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                            .px(crate::typography::spx(6.0))
                                             .label(i18n::tr_zh("-1时"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.rem_custom_hour = (this.rem_custom_hour + 23) % 24;
+                                                this.sync_reminder_inputs_from_draft(window, cx);
                                                 cx.notify();
                                             })),
                                     )
                                     .child(
                                         Button::new("rem-h-inc")
                                             .outline()
-                                            .h(px(BTN_H_COMPACT))
-                                            .px(px(7.0))
+                                            .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                            .px(crate::typography::spx(6.0))
                                             .label(i18n::tr_zh("+1时"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.rem_custom_hour = (this.rem_custom_hour + 1) % 24;
+                                                this.sync_reminder_inputs_from_draft(window, cx);
                                                 cx.notify();
                                             })),
                                     ),
                             )
                             .child(
                                 div()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
+                                    .flex_1()
+                                    .min_w(px(66.0))
+                                    .h(crate::typography::spx(BTN_H_COMPACT))
+                                    .px(crate::typography::spx(6.0))
                                     .rounded(px(5.0))
                                     .bg(opaque_popover_sub_bg(pal))
                                     .border_1()
-                                    .border_color(pal.border_hairline)
-                                    .text_size(px(crate::typography::TYPE_BODY))
+                                    .border_color(pal.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.accent_text)
-                                    .child(ltr_isolate(&custom_time_str)),
+                                    .tabular_nums()
+                                    .child(Input::new(&self.rem_time_input).appearance(false)),
                             )
                             .child(
                                 h_dir()
-                                    .gap(px(4.0))
+                                    .gap(px(3.0))
+                                    .flex_shrink_0()
                                     .items_center()
                                     .child(
                                         Button::new("rem-m-dec")
                                             .outline()
-                                            .h(px(BTN_H_COMPACT))
-                                            .px(px(7.0))
+                                            .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                            .px(crate::typography::spx(6.0))
                                             .label(i18n::tr_zh("-15分"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.rem_custom_minute = (this.rem_custom_minute + 45) % 60;
+                                                this.sync_reminder_inputs_from_draft(window, cx);
                                                 cx.notify();
                                             })),
                                     )
                                     .child(
                                         Button::new("rem-m-inc")
                                             .outline()
-                                            .h(px(BTN_H_COMPACT))
-                                            .px(px(7.0))
+                                            .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                            .px(crate::typography::spx(6.0))
                                             .label(i18n::tr_zh("+15分"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.rem_custom_minute = (this.rem_custom_minute + 15) % 60;
+                                                this.sync_reminder_inputs_from_draft(window, cx);
                                                 cx.notify();
                                             })),
                                     ),
                             ),
                     )
-                    // 常用时刻胶囊
+                    .when_some(self.rem_input_error.clone(), |col, err| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.danger)
+                                .text_start_dir()
+                                .child(err),
+                        )
+                    })
+                    // 常用时刻胶囊（覆盖早间至深夜加班时段）
                     .child(
                         h_dir()
                             .w_full()
                             .gap(px(4.0))
                             .flex_wrap()
-                            .children([(9u32, 0u32), (11, 0), (14, 0), (16, 30), (18, 0), (20, 0)].into_iter().map(
-                                |(hh, mm)| {
+                            .children(
+                                [
+                                    (9u32, 0u32),
+                                    (11, 0),
+                                    (14, 0),
+                                    (16, 30),
+                                    (18, 0),
+                                    (20, 0),
+                                    (22, 0),
+                                    (23, 0),
+                                ]
+                                .into_iter()
+                                .map(|(hh, mm)| {
                                     let active =
                                         self.rem_custom_hour == hh && self.rem_custom_minute == mm;
                                     div()
@@ -630,21 +675,23 @@ impl TodoAppView {
                                         } else {
                                             pal.border_hairline
                                         })
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::MEDIUM)
+                                        .tabular_nums()
                                         .text_color(if active {
                                             pal.on_accent
                                         } else {
                                             pal.text_secondary
                                         })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             this.rem_custom_hour = hh;
                                             this.rem_custom_minute = mm;
+                                            this.sync_reminder_inputs_from_draft(window, cx);
                                             cx.notify();
                                         }))
                                         .child(ltr_isolate(&format!("{hh:02}:{mm:02}")))
-                                },
-                            )),
+                                }),
+                            ),
                     )
                     .child(
                         h_dir()
@@ -654,32 +701,25 @@ impl TodoAppView {
                                 Button::new("rem-apply-custom")
                                     .primary()
                                     .flex_1()
-                                    .h(px(BTN_H_COMPACT))
+                                    .h(crate::typography::spx(BTN_H_COMPACT))
                                     .label(i18n::tr_zh("保存提醒"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(tid) = this.selected_task_id.clone() {
-                                            let _ = this.store.set_task_reminder(&tid, &custom_full);
-                                            this.status_notice = Some(i18n::tr_zh_fmt_str(
-                                                "已设定提醒：{{time}}",
-                                                &[("time", custom_full.as_str())],
-                                            ));
-                                        }
-                                        this.active_popover = ActivePopover::None;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_custom_reminder_from_inputs(window, cx);
                                     })),
                             )
                             .child(
                                 Button::new("rem-clear-btn")
                                     .ghost()
-                                    .h(px(BTN_H_COMPACT))
-                                    .px(px(9.0))
+                                    .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
+                                    .px(crate::typography::spx(9.0))
                                     .label(i18n::tr_zh("清除"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         if let Some(tid) = this.selected_task_id.clone() {
                                             let _ = this.store.set_task_reminder(&tid, "");
                                         }
                                         this.active_popover = ActivePopover::None;
-                                        cx.notify();
+                                        this.rem_input_error = None;
+                                        this.release_input_focus(window, cx);
                                     })),
                             ),
                     ),
@@ -715,8 +755,8 @@ impl TodoAppView {
                 Button::new(id)
                     .outline()
                     .flex_1()
-                    .h(px(BTN_H_COMPACT))
-                    .px(px(6.0))
+                    .h(crate::typography::spx(BTN_H_COMPACT))
+                    .px(crate::typography::spx(6.0))
                     .label(lbl)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(tid) = this.selected_task_id.clone() {
@@ -775,7 +815,7 @@ impl TodoAppView {
                                     .flex_1()
                                     .min_w_0()
                                     .text_center()
-                                    .text_size(px(crate::typography::TYPE_BODY))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.text_primary)
                                     .child(i18n::tr_zh_fmt(
@@ -813,7 +853,7 @@ impl TodoAppView {
                                 div()
                                     .w(px(36.0))
                                     .text_center()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.text_muted)
                                     .overflow_x_hidden()
@@ -873,7 +913,7 @@ impl TodoAppView {
                                     }))
                                     .child(
                                         div()
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .font_weight(if is_selected || cell.is_today {
                                                 FontWeight::SEMIBOLD
                                             } else {
@@ -896,7 +936,7 @@ impl TodoAppView {
                         Button::new("cal-clear")
                             .ghost()
                             .w_full()
-                            .h(px(BTN_H_COMPACT))
+                            .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                             .label(i18n::tr_zh("清除截止日期"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(tid) = this.selected_task_id.clone() {
@@ -976,7 +1016,7 @@ impl TodoAppView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(crate::typography::TYPE_BODY))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                     .font_weight(if selected {
                                         FontWeight::SEMIBOLD
                                     } else {
@@ -1012,7 +1052,7 @@ impl TodoAppView {
                     .child(
                         div()
                             .w_full()
-                            .text_size(px(crate::typography::TYPE_CAPTION))
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text_muted)
                             .text_start_dir()
@@ -1027,7 +1067,7 @@ impl TodoAppView {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                     .text_color(pal.text_secondary)
                                     .child(i18n::tr_zh("每")),
                             )
@@ -1047,7 +1087,7 @@ impl TodoAppView {
                                 div()
                                     .w(px(28.0))
                                     .text_center()
-                                    .text_size(px(crate::typography::TYPE_BODY))
+                                    .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.text_primary)
                                     .child(self.rec_custom_interval.to_string()),
@@ -1090,7 +1130,7 @@ impl TodoAppView {
                                             } else {
                                                 pal.border_hairline
                                             })
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if active {
                                                 pal.on_accent
@@ -1140,7 +1180,7 @@ impl TodoAppView {
                                         } else {
                                             pal.border_hairline
                                         })
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if picked {
                                             pal.on_accent
@@ -1175,7 +1215,7 @@ impl TodoAppView {
                         Button::new("rec-apply-custom")
                             .primary()
                             .w_full()
-                            .h(px(BTN_H_COMPACT))
+                            .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                             .label(i18n::tr_zh("应用自定义周期"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(tid) = this.selected_task_id.clone() {
@@ -1226,7 +1266,7 @@ impl TodoAppView {
                     .child(
                         div()
                             .w_full()
-                            .text_size(px(crate::typography::TYPE_CAPTION))
+                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                             .text_color(pal.text_muted)
                             .text_start_dir()
                             .child(i18n::tr_zh(
@@ -1246,8 +1286,8 @@ impl TodoAppView {
                             .child(
                                 Button::new("assignee-save-btn")
                                     .primary()
-                                    .h(px(BTN_H_STANDARD))
-                                    .px(px(11.0))
+                                    .h(crate::typography::spx(BTN_H_STANDARD)).text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
+                                    .px(crate::typography::spx(11.0))
                                     .label(i18n::tr_zh("确定"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let name = this.assignee_input.read(cx).value().trim().to_string();
@@ -1276,7 +1316,7 @@ impl TodoAppView {
                                 .child(
                                     div()
                                         .w_full()
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.text_muted)
                                         .text_start_dir()
@@ -1328,7 +1368,7 @@ impl TodoAppView {
                                                 }))
                                                 .child(
                                                     div()
-                                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(if is_cur {
                                                             pal.on_accent
@@ -1340,7 +1380,7 @@ impl TodoAppView {
                                                 .when(cnt > 0, |chip| {
                                                     chip.child(
                                                         div()
-                                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                             .text_color(if is_cur {
                                                                 pal.on_accent
                                                             } else {
@@ -1359,7 +1399,7 @@ impl TodoAppView {
                             Button::new("assignee-clear-pop")
                                 .ghost()
                                 .w_full()
-                                .h(px(BTN_H_COMPACT))
+                                .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                 .label(i18n::tr_zh("清除当前跟进人"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(tid) = this.selected_task_id.clone() {
@@ -1434,7 +1474,7 @@ impl TodoAppView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(crate::typography::TYPE_BODY))
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                 .text_color(pal.text_primary)
                                 .text_start_dir()
                                 .overflow_x_hidden()
@@ -1527,7 +1567,7 @@ impl TodoAppView {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(crate::typography::TYPE_BODY))
+                        .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if danger { pal.danger } else { pal.text_primary })
                         .text_start_dir()
@@ -1627,7 +1667,7 @@ impl TodoAppView {
                             div()
                                 .max_w(px(96.0))
                                 .min_w_0()
-                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                 .text_color(pal.text_muted)
                                 .overflow_x_hidden()
                                 .text_ellipsis()
@@ -1699,7 +1739,7 @@ impl TodoAppView {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(px(crate::typography::TYPE_CAPTION))
+                                            .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                             .font_weight(if selected {
                                                 FontWeight::SEMIBOLD
                                             } else {
@@ -1751,7 +1791,7 @@ impl TodoAppView {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.text_primary)
                                         .text_start_dir()
@@ -1771,7 +1811,7 @@ impl TodoAppView {
                                                     .rounded(px(4.0))
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(pal.wash_strong))
-                                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                     .text_color(pal.text_secondary)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.preview_theme_override = None;
@@ -1791,7 +1831,7 @@ impl TodoAppView {
                                                     .rounded(px(4.0))
                                                     .cursor_pointer()
                                                     .hover(|s| s.bg(pal.wash_strong))
-                                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                     .text_color(pal.accent_text)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.preview_theme_override = None;
@@ -1863,7 +1903,7 @@ impl TodoAppView {
                                         .child(
                                             div()
                                                 .min_w_0()
-                                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(pal.text_primary)
                                                 .overflow_x_hidden()
@@ -1964,7 +2004,7 @@ impl TodoAppView {
                                 .child(
                                     div()
                                         .w_full()
-                                        .text_size(px(crate::typography::TYPE_CAPTION))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.danger)
                                         .text_start_dir()
@@ -1980,7 +2020,7 @@ impl TodoAppView {
                                     Button::new("confirm-del-keep")
                                         .outline()
                                         .w_full()
-                                        .h(px(BTN_H_COMPACT))
+                                        .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .label(i18n::tr_zh("仅删清单（任务移入收集箱）"))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let _ = this
@@ -2000,7 +2040,7 @@ impl TodoAppView {
                                         Button::new("confirm-del-all")
                                             .danger()
                                             .w_full()
-                                            .h(px(BTN_H_COMPACT))
+                                            .h(crate::typography::spx(BTN_H_COMPACT))
                                             .label(i18n::tr_zh_fmt(
                                                 "连同 {{count}} 项任务一并删除",
                                                 &[("count", count_str.as_str())],
@@ -2023,7 +2063,7 @@ impl TodoAppView {
                                     Button::new("confirm-del-cancel")
                                         .ghost()
                                         .w_full()
-                                        .h(px(BTN_H_COMPACT))
+                                        .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                         .label(i18n::tr_zh("取消"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.more_menu_delete_confirm = false;
@@ -2108,7 +2148,7 @@ impl TodoAppView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(crate::typography::TYPE_BODY))
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if danger { pal.danger } else { pal.text_primary })
                                 .text_start_dir()
@@ -2130,7 +2170,7 @@ impl TodoAppView {
                     div()
                         .px(px(12.0))
                         .py(px(4.0))
-                        .text_size(px(crate::typography::TYPE_CAPTION))
+                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.text_muted)
                         .text_start_dir()
@@ -2227,7 +2267,7 @@ impl TodoAppView {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                 .text_color(if is_in {
                                                     pal.accent_text
                                                 } else {
@@ -2277,7 +2317,7 @@ impl TodoAppView {
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .text_size(px(crate::typography::TYPE_CAPTION))
+                                                    .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                                     .text_color(pal.text_secondary)
                                                     .text_start_dir()
                                                     .overflow_x_hidden()
@@ -2358,7 +2398,7 @@ impl TodoAppView {
                         .child(
                             div()
                                 .w_full()
-                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(pal.danger)
                                 .text_start_dir()
@@ -2374,7 +2414,7 @@ impl TodoAppView {
                             Button::new("ctx-del-keep")
                                 .outline()
                                 .w_full()
-                                .h(px(BTN_H_COMPACT))
+                                .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                 .label(i18n::tr_zh("仅删清单（保留任务）"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let _ = this.store.delete_list_with_options(&lid_del_keep, false);
@@ -2394,7 +2434,7 @@ impl TodoAppView {
                                 Button::new("ctx-del-all")
                                     .danger()
                                     .w_full()
-                                    .h(px(BTN_H_COMPACT))
+                                    .h(crate::typography::spx(BTN_H_COMPACT))
                                     .label(i18n::tr_zh_fmt(
                                         "连同 {{count}} 项任务一并删",
                                         &[("count", count_str.as_str())],
@@ -2417,7 +2457,7 @@ impl TodoAppView {
                             Button::new("ctx-del-cancel")
                                 .ghost()
                                 .w_full()
-                                .h(px(BTN_H_COMPACT))
+                                .h(crate::typography::spx(BTN_H_COMPACT)).text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                 .label(i18n::tr_zh("取消"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.more_menu_delete_confirm = false;
@@ -2450,7 +2490,7 @@ impl TodoAppView {
                     div()
                         .px(px(12.0))
                         .py(px(4.0))
-                        .text_size(px(crate::typography::TYPE_CAPTION))
+                        .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.text_muted)
                         .text_start_dir()
@@ -2489,7 +2529,7 @@ impl TodoAppView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(crate::typography::TYPE_BODY))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(pal.text_primary)
                                         .text_start_dir()
@@ -2522,7 +2562,7 @@ impl TodoAppView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(crate::typography::TYPE_BODY))
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(pal.danger)
                                 .text_start_dir()
@@ -2596,7 +2636,7 @@ impl TodoAppView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(crate::typography::TYPE_BODY))
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if danger { pal.danger } else { pal.text_primary })
                                 .text_start_dir()
@@ -2747,7 +2787,7 @@ impl TodoAppView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(crate::typography::TYPE_BODY))
+                                        .text_size(crate::typography::fpx(crate::typography::TYPE_BODY))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(pal.text_primary)
                                         .text_start_dir()
@@ -2842,7 +2882,7 @@ impl TodoAppView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(crate::typography::TYPE_CAPTION))
+                                .text_size(crate::typography::fpx(crate::typography::TYPE_CAPTION))
                                 .text_color(pal.text_primary)
                                 .text_start_dir()
                                 .overflow_x_hidden()

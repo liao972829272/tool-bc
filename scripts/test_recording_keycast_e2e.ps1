@@ -394,7 +394,21 @@ try {
 
     [NativeKeycastHarness]::DragClientMouse($capOv, 300, 220, 780, 540)
     [void][NativeKeycastHarness]::SendMessageW($capOv, [NativeKeycastHarness]::WM_ACCESSIBILITY_INVOKE_TOOLBAR, [IntPtr]11, [IntPtr]::Zero)
-    Start-Sleep -Milliseconds 450
+    $recReady = $false
+    for ($wi = 0; $wi -lt 120; $wi++) {
+        $readyLog = Get-LogContentSafe $HarnessLogFile
+        if ($readyLog -match "屏幕录制已准备|RecordEncodeWorker: isolated encoder started") {
+            $recReady = $true
+            break
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    if (-not $recReady) {
+        $tail = (Get-LogContentSafe $HarnessLogFile) -split "`n" | Select-Object -Last 45
+        Write-Host "=== REC READY TIMEOUT LOG TAIL ===`n$($tail -join "`n")" -ForegroundColor Yellow
+        throw "[4/5] 等待录屏管线进入准备/编码状态超时 (12s)！"
+    }
+    Start-Sleep -Milliseconds 250
 
     $recordLogLenBefore = (Get-LogContentSafe $HarnessLogFile).Length
     foreach ($tvk in @(0x59, 0x45, 0x20, 0x08)) { # Y, E, Space, Backspace
@@ -419,9 +433,16 @@ try {
     # 5. 停止录屏并校验 MP4 落盘与日常状态恢复
     Write-Host "`n── [5/5] E2E 停止录屏并恢复日常过滤模式验证 ──" -ForegroundColor Cyan
     [void][NativeKeycastHarness]::PostMessageW($msgWnd, [NativeKeycastHarness]::WM_HOTKEY, [IntPtr]$recHkId, [IntPtr]::Zero)
-    Start-Sleep -Milliseconds 900
 
-    $savedVid = Get-ChildItem -LiteralPath $HarnessVideosDir -Filter "record_*.mp4" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    $savedVid = $null
+    for ($vi = 0; $vi -lt 35; $vi++) {
+        $candVid = Get-ChildItem -LiteralPath $HarnessVideosDir -Filter "record_*.mp4" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($candVid -and $candVid.Length -ge 512) {
+            $savedVid = $candVid
+            break
+        }
+        Start-Sleep -Milliseconds 100
+    }
     if (-not $savedVid -or $savedVid.Length -lt 512) {
         throw "[5/5] 录屏停止后未在输出目录生成有效 MP4 文件！"
     }

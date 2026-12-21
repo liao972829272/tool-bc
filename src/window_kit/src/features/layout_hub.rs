@@ -203,14 +203,14 @@ impl LayoutHubManager {
                 }
             });
 
-        let scale = (mon.dpi as f32 / 96.0).max(1.0);
+        let scale = cfg.effective_ui_scale(mon);
         let work = mon.work_rect;
         let ideal_w = ((1060.0 * scale).round() as i32)
             .min(work.width() - (64.0 * scale) as i32)
-            .max(760);
+            .max(760.min(work.width()));
         let ideal_h = ((640.0 * scale).round() as i32)
             .min(work.height() - (64.0 * scale) as i32)
-            .max(480);
+            .max(480.min(work.height()));
         let wx = work.left + (work.width() - ideal_w) / 2;
         let wy = work.top + (work.height() - ideal_h) / 2;
         let win_rect = RectI::from_xywh(wx, wy, ideal_w, ideal_h);
@@ -757,6 +757,8 @@ pub fn duplicate_layout_in_config(
     Some(new_id)
 }
 
+/// 删除自定义布局（系统预制内置模板受保护不可删除）：
+/// 同步清理指向该布局的显示器/虚拟桌面绑定，并回退 activeLayoutId。
 pub fn delete_custom_layout_in_config(layout_id: &str, cfg: &mut WindowKitConfig) -> bool {
     let is_custom = cfg
         .find_layout(layout_id)
@@ -765,12 +767,26 @@ pub fn delete_custom_layout_in_config(layout_id: &str, cfg: &mut WindowKitConfig
     if !is_custom {
         return false;
     }
+    let deleted_idx = cfg.snap_zones.layouts.iter().position(|l| l.id == layout_id);
+    let prev_id = deleted_idx.and_then(|idx| {
+        cfg.snap_zones.layouts[..idx]
+            .iter()
+            .rev()
+            .find(|l| l.layout_type != ZoneLayoutType::None)
+            .map(|l| l.id.clone())
+    });
+    let next_id = deleted_idx.and_then(|idx| {
+        cfg.snap_zones.layouts[idx + 1..]
+            .iter()
+            .find(|l| l.layout_type != ZoneLayoutType::None)
+            .map(|l| l.id.clone())
+    });
     cfg.snap_zones.layouts.retain(|l| l.id != layout_id);
     cfg.snap_zones
         .monitor_bindings
         .retain(|b| b.layout_id != layout_id);
     if cfg.snap_zones.active_layout_id == layout_id {
-        cfg.snap_zones.active_layout_id = "template_priority_grid".to_string();
+        cfg.snap_zones.active_layout_id = prev_id.or(next_id).unwrap_or_default();
     }
     true
 }
@@ -937,8 +953,8 @@ impl HubSession {
             .min(self.monitors.len().saturating_sub(1))]
     }
 
-    fn scale(&self) -> f32 {
-        (self.active_monitor().dpi as f32 / 96.0).max(1.0)
+    fn scale(&self, cfg: &WindowKitConfig) -> f32 {
+        cfg.effective_ui_scale(self.active_monitor())
     }
 
     fn current_layout_for_preview<'a>(&'a self, cfg: &'a WindowKitConfig) -> ZoneLayout {
@@ -1171,6 +1187,7 @@ impl HubSession {
                 dark: cfg.is_dark_theme(),
                 accent_hex: cfg.accent_color.clone(),
                 lang: self.lang,
+                ui_scale: cfg.user_ui_scale_multiplier(self.active_monitor()),
             },
             window_rect: self.win_rect,
             reposition_window,
@@ -1213,7 +1230,7 @@ impl HubSession {
 
         let dark = cfg.is_dark_theme();
         let accent = parse_hex_color(&cfg.accent_color, [0.23, 0.51, 0.96]);
-        let s = self.scale();
+        let s = self.scale(cfg);
         let num_fmt = gfx.ui_text_format_for_lang(self.lang, 40.0 * s, true, true).ok();
         let is_focus = layout.layout_type == ZoneLayoutType::Focus;
 

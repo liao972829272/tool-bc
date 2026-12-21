@@ -11,6 +11,7 @@
 #include "core/i18n/UiI18n.h"
 #include "core/logger/Logger.h"
 #include "core/utils/TraceId.h"
+#include "core/utils/WinUtils.h"
 
 #include <sstream>
 #include <algorithm>
@@ -26,6 +27,33 @@ namespace tools3000::core {
 namespace {
 
 constexpr auto HotkeyDispatchTimeout = std::chrono::seconds(10);
+
+/// 判断是否为系统级硬禁止快捷键，并返回双语可读说明
+std::string describeHardBlockedHotkey(const HotkeyDef& def) {
+    const UINT mods = static_cast<UINT>(def.modifiers) & ~(static_cast<UINT>(MOD_NOREPEAT));
+    if (mods == MOD_WIN && def.virtualKey == 'L') {
+        return UiI18n::trUtf8("Win+L 为系统锁屏保留键，不可覆盖",
+                              "Win+L is reserved for Windows Lock Screen and cannot be overridden");
+    }
+    if ((mods & MOD_CONTROL) && (mods & MOD_ALT) && !(mods & MOD_WIN) && def.virtualKey == VK_DELETE) {
+        return UiI18n::trUtf8("Ctrl+Alt+Delete 为 Windows 安全保留键，不可覆盖",
+                              "Ctrl+Alt+Delete is a Windows security shortcut and cannot be overridden");
+    }
+    if (mods == MOD_ALT && def.virtualKey == VK_TAB) {
+        return UiI18n::trUtf8("Alt+Tab 为系统窗口切换保留键，不可覆盖",
+                              "Alt+Tab is reserved for window switching and cannot be overridden");
+    }
+    if (mods == (MOD_CONTROL | MOD_SHIFT) && def.virtualKey == VK_ESCAPE) {
+        return UiI18n::trUtf8("Ctrl+Shift+Esc 为系统任务管理器保留键，不可覆盖",
+                              "Ctrl+Shift+Esc is reserved for Task Manager and cannot be overridden");
+    }
+    if (mods == MOD_ALT && def.virtualKey == VK_F4) {
+        return UiI18n::trUtf8("Alt+F4 为系统关闭窗口保留键，不可覆盖",
+                              "Alt+F4 is reserved for closing windows and cannot be overridden");
+    }
+    return UiI18n::trUtf8("该组合键为系统保留快捷键，不可覆盖",
+                          "This shortcut is reserved by Windows and cannot be overridden");
+}
 
 bool isForeignHotkeyThread(DWORD ownerThreadId) noexcept {
     return ownerThreadId != 0 && ownerThreadId != GetCurrentThreadId();
@@ -114,8 +142,26 @@ bool HotkeyDef::isEmpty() const noexcept {
     return virtualKey == 0 && !isDoubleTap();
 }
 
+uint8_t HotkeyDef::normalizedModSideMask() const noexcept {
+    return normalizeModSideMask(static_cast<UINT>(modifiers), modSideMask);
+}
+
+bool HotkeyDef::hasSideConstraint() const noexcept {
+    return normalizedModSideMask() != 0;
+}
+
+bool HotkeyDef::matchesPhysicalModBits(uint8_t effectivePhysBits) const noexcept {
+    if (isEmpty()) {
+        return false;
+    }
+    return matchesPhysicalModSideBits(static_cast<UINT>(modifiers), modSideMask, effectivePhysBits);
+}
+
 bool HotkeyDef::operator==(const HotkeyDef& other) const noexcept {
-    return modifiers == other.modifiers && virtualKey == other.virtualKey && doubleTap == other.doubleTap;
+    return modifiers == other.modifiers &&
+           virtualKey == other.virtualKey &&
+           doubleTap == other.doubleTap &&
+           normalizedModSideMask() == other.normalizedModSideMask();
 }
 
 bool HotkeyDef::isSafe() const {
@@ -153,20 +199,52 @@ bool HotkeyDef::isSafe() const {
     return false;
 }
 
+HotkeySafetyLevel HotkeyDef::safetyLevel() const noexcept {
+    return classifyHotkeySafety(static_cast<UINT>(modifiers), virtualKey, isDoubleTap());
+}
+
+HotkeySafetyLevel HotkeyManager::classifySafety(const HotkeyDef& def) noexcept {
+    return def.safetyLevel();
+}
+
 std::string HotkeyDef::toString() const {
+    const uint8_t sideMask = normalizedModSideMask();
+    auto formatGroupLabel = [sideMask](uint8_t lBit, uint8_t rBit, const char* anyLabel, const char* leftLabel, const char* rightLabel) -> const char* {
+        if ((sideMask & lBit) != 0) return leftLabel;
+        if ((sideMask & rBit) != 0) return rightLabel;
+        return anyLabel;
+    };
     if (isDoubleTap()) {
-        if (modifiers == ModKey::Ctrl)  return "Double+Ctrl";
-        if (modifiers == ModKey::Alt)   return "Double+Alt";
-        if (modifiers == ModKey::Shift) return "Double+Shift";
+        if (modifiers == ModKey::Ctrl) {
+            return std::string("Double+") + formatGroupLabel(kModSideBitLCtrl, kModSideBitRCtrl, "Ctrl", "LCtrl", "RCtrl");
+        }
+        if (modifiers == ModKey::Alt) {
+            return std::string("Double+") + formatGroupLabel(kModSideBitLAlt, kModSideBitRAlt, "Alt", "LAlt", "RAlt");
+        }
+        if (modifiers == ModKey::Shift) {
+            return std::string("Double+") + formatGroupLabel(kModSideBitLShift, kModSideBitRShift, "Shift", "LShift", "RShift");
+        }
         return {};
     }
     if (virtualKey == 0) return {};
     std::string result;
     auto mods = static_cast<UINT>(modifiers);
-    if (mods & MOD_CONTROL) result += "Ctrl+";
-    if (mods & MOD_ALT)     result += "Alt+";
-    if (mods & MOD_SHIFT)   result += "Shift+";
-    if (mods & MOD_WIN)     result += "Win+";
+    if (mods & MOD_CONTROL) {
+        result += formatGroupLabel(kModSideBitLCtrl, kModSideBitRCtrl, "Ctrl", "LCtrl", "RCtrl");
+        result += '+';
+    }
+    if (mods & MOD_ALT) {
+        result += formatGroupLabel(kModSideBitLAlt, kModSideBitRAlt, "Alt", "LAlt", "RAlt");
+        result += '+';
+    }
+    if (mods & MOD_SHIFT) {
+        result += formatGroupLabel(kModSideBitLShift, kModSideBitRShift, "Shift", "LShift", "RShift");
+        result += '+';
+    }
+    if (mods & MOD_WIN) {
+        result += formatGroupLabel(kModSideBitLWin, kModSideBitRWin, "Win", "LWin", "RWin");
+        result += '+';
+    }
 
     if (virtualKey >= VK_F1 && virtualKey <= VK_F24) {
         result += "F" + std::to_string(virtualKey - VK_F1 + 1);
@@ -247,8 +325,8 @@ std::optional<HotkeyDef> HotkeyDef::fromString(const std::string& str) {
     trim(s);
     if (s.empty()) return std::nullopt;
 
-    // 优先识别修饰键双击语法："Double+Ctrl" / "Double+Alt" / "Double+Shift"
-    // 以及友好别名 "Ctrl+Ctrl" / "Alt+Alt" / "Shift+Shift"（忽略大小写与空白）
+    // 优先识别修饰键双击语法："Double+Ctrl" / "Double+LAlt" / "Double+RShift"
+    // 以及友好别名 "Ctrl+Ctrl" / "LAlt+LAlt" / "RAlt+RAlt"（忽略大小写与空白）
     {
         std::string compactLower;
         compactLower.reserve(s.size());
@@ -257,23 +335,55 @@ std::optional<HotkeyDef> HotkeyDef::fromString(const std::string& str) {
                 compactLower.push_back(static_cast<char>(std::tolower(c)));
             }
         }
-        if (compactLower == "double+ctrl" || compactLower == "double+control" ||
-            compactLower == "ctrl+ctrl" || compactLower == "control+control") {
-            return HotkeyDef{ModKey::Ctrl, 0, true};
-        }
-        if (compactLower == "double+alt" || compactLower == "alt+alt") {
-            return HotkeyDef{ModKey::Alt, 0, true};
-        }
-        if (compactLower == "double+shift" || compactLower == "shift+shift") {
-            return HotkeyDef{ModKey::Shift, 0, true};
-        }
-        if (compactLower.starts_with("double+")) {
+        auto parseDoubleTapToken = [](std::string_view token) -> std::optional<HotkeyDef> {
+            if (token == "ctrl" || token == "control") {
+                return HotkeyDef{ModKey::Ctrl, 0, true, 0};
+            }
+            if (token == "lctrl" || token == "leftctrl" || token == "lcontrol") {
+                return HotkeyDef{ModKey::Ctrl, 0, true, kModSideBitLCtrl};
+            }
+            if (token == "rctrl" || token == "rightctrl" || token == "rcontrol") {
+                return HotkeyDef{ModKey::Ctrl, 0, true, kModSideBitRCtrl};
+            }
+            if (token == "alt") {
+                return HotkeyDef{ModKey::Alt, 0, true, 0};
+            }
+            if (token == "lalt" || token == "leftalt" || token == "lmenu") {
+                return HotkeyDef{ModKey::Alt, 0, true, kModSideBitLAlt};
+            }
+            if (token == "ralt" || token == "rightalt" || token == "rmenu") {
+                return HotkeyDef{ModKey::Alt, 0, true, kModSideBitRAlt};
+            }
+            if (token == "shift") {
+                return HotkeyDef{ModKey::Shift, 0, true, 0};
+            }
+            if (token == "lshift" || token == "leftshift") {
+                return HotkeyDef{ModKey::Shift, 0, true, kModSideBitLShift};
+            }
+            if (token == "rshift" || token == "rightshift") {
+                return HotkeyDef{ModKey::Shift, 0, true, kModSideBitRShift};
+            }
             return std::nullopt;
+        };
+        if (compactLower.starts_with("double+")) {
+            return parseDoubleTapToken(std::string_view(compactLower).substr(7));
+        }
+        const size_t plusPos = compactLower.find('+');
+        if (plusPos != std::string::npos && compactLower.find('+', plusPos + 1) == std::string::npos) {
+            const std::string_view lhs(compactLower.data(), plusPos);
+            const std::string_view rhs(compactLower.data() + plusPos + 1, compactLower.size() - plusPos - 1);
+            const auto lDef = parseDoubleTapToken(lhs);
+            const auto rDef = parseDoubleTapToken(rhs);
+            if (lDef && rDef && lDef->modifiers == rDef->modifiers &&
+                lDef->modSideMask == rDef->modSideMask) {
+                return *lDef;
+            }
         }
     }
 
-    // 解析前缀修饰键 (例如 "Ctrl+", "Alt+", "Shift+", "Win+")，彻底解决 Num+ 与 + 分词碎裂并兼容空白字符
-    auto consumeModifier = [&](const std::string& name, ModKey mod) -> bool {
+    // 解析前缀修饰键 (支持 Ctrl/Alt/Shift/Win 与 LCtrl/RCtrl/LAlt/RAlt/LShift/RShift/LWin/RWin 等别名)，
+    // 彻底解决 Num+ 与 + 分词碎裂并兼容空白字符；按最长别名优先匹配。
+    auto consumeModifier = [&](const std::string& name, ModKey mod, uint8_t sideBit) -> bool {
         std::string lower = s;
         std::transform(lower.begin(), lower.end(), lower.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -288,6 +398,7 @@ std::optional<HotkeyDef> HotkeyDef::fromString(const std::string& str) {
                 pos++;
             }
             def.modifiers = def.modifiers | mod;
+            def.modSideMask = static_cast<uint8_t>(def.modSideMask | sideBit);
             s = s.substr(pos);
             return true;
         }
@@ -295,16 +406,39 @@ std::optional<HotkeyDef> HotkeyDef::fromString(const std::string& str) {
     };
 
     while (true) {
-        if (consumeModifier("ctrl", ModKey::Ctrl) ||
-            consumeModifier("control", ModKey::Ctrl) ||
-            consumeModifier("alt", ModKey::Alt) ||
-            consumeModifier("shift", ModKey::Shift) ||
-            consumeModifier("win", ModKey::Win) ||
-            consumeModifier("meta", ModKey::Win)) {
+        if (consumeModifier("lcontrol",  ModKey::Ctrl,  kModSideBitLCtrl) ||
+            consumeModifier("leftctrl",  ModKey::Ctrl,  kModSideBitLCtrl) ||
+            consumeModifier("lctrl",     ModKey::Ctrl,  kModSideBitLCtrl) ||
+            consumeModifier("rcontrol",  ModKey::Ctrl,  kModSideBitRCtrl) ||
+            consumeModifier("rightctrl", ModKey::Ctrl,  kModSideBitRCtrl) ||
+            consumeModifier("rctrl",     ModKey::Ctrl,  kModSideBitRCtrl) ||
+            consumeModifier("leftalt",   ModKey::Alt,   kModSideBitLAlt) ||
+            consumeModifier("lmenu",     ModKey::Alt,   kModSideBitLAlt) ||
+            consumeModifier("lalt",      ModKey::Alt,   kModSideBitLAlt) ||
+            consumeModifier("rightalt",  ModKey::Alt,   kModSideBitRAlt) ||
+            consumeModifier("rmenu",     ModKey::Alt,   kModSideBitRAlt) ||
+            consumeModifier("ralt",      ModKey::Alt,   kModSideBitRAlt) ||
+            consumeModifier("leftshift", ModKey::Shift, kModSideBitLShift) ||
+            consumeModifier("lshift",    ModKey::Shift, kModSideBitLShift) ||
+            consumeModifier("rightshift",ModKey::Shift, kModSideBitRShift) ||
+            consumeModifier("rshift",    ModKey::Shift, kModSideBitRShift) ||
+            consumeModifier("leftwin",   ModKey::Win,   kModSideBitLWin) ||
+            consumeModifier("lwin",      ModKey::Win,   kModSideBitLWin) ||
+            consumeModifier("rightwin",  ModKey::Win,   kModSideBitRWin) ||
+            consumeModifier("rwin",      ModKey::Win,   kModSideBitRWin) ||
+            consumeModifier("ctrl",      ModKey::Ctrl,  0) ||
+            consumeModifier("control",   ModKey::Ctrl,  0) ||
+            consumeModifier("alt",       ModKey::Alt,   0) ||
+            consumeModifier("shift",     ModKey::Shift, 0) ||
+            consumeModifier("win",       ModKey::Win,   0) ||
+            consumeModifier("meta",      ModKey::Win,   0)) {
             continue;
         }
         break;
     }
+
+    // 归一化侧别掩码（例如同时指定 LCtrl+RCtrl 归一为任意侧 0）
+    def.modSideMask = def.normalizedModSideMask();
 
     trim(s);
     if (s.empty()) return std::nullopt;
@@ -412,8 +546,8 @@ HotkeyManager& HotkeyManager::instance() {
 
 bool HotkeyManager::canFallbackToHook(const HotkeyDef& def) {
     if (!def.isSafe()) return false;
-    // 0. 修饰键双击 (Double+Ctrl / Double+Alt / Double+Shift) 必须由底层键盘钩子状态机驱动
-    if (def.isDoubleTap()) return true;
+    // 0. 修饰键双击 (Double+Ctrl / Double+Alt / Double+Shift) 与左右侧别限定热键必须由底层键盘钩子驱动
+    if (def.isDoubleTap() || def.hasSideConstraint()) return true;
     // 1. 单功能键 (F1~F24、PrintScreen、多媒体控制键等) 经常被 Explorer / 系统保留
     if (isSingleFunctionKey(def)) return true;
     // 2. Windows 窗口系统菜单保留键 Alt+Space 与输入法切换保留键 Ctrl+Space (均由底层钩子原子接管)
@@ -439,9 +573,13 @@ bool HotkeyManager::bindEntryOsHotkeyLocked(
     // Alt+Space（系统窗口菜单保留键）与 Ctrl+Space（IME/TSF 输入法切换保留键）：
     // 若走 RegisterHotKey(MOD_NOREPEAT)，易被输入法占用或长按连击/切焦时漏出空格与切换输入法；
     // 强制走底层 WH_KEYBOARD_LL 钩子可原子吞噬首次按下、全部长按连击及配对抬起，且不触发输入法切换。
+    const bool allowDuringFullscreen =
+        (static_cast<FullscreenSuspendScope>(m_fullscreenSuspendScope.load(std::memory_order_relaxed)) !=
+         FullscreenSuspendScope::None);
     const bool forceHookForSpace = isSystemReservedSpaceHotkey(def);
-    if ((preferHook || forceHookForSpace) && !def.isDoubleTap()) {
-        KeyboardHook::instance().registerHookHotkey(id, def, name, callback);
+    const bool forceHookForSide = def.hasSideConstraint();
+    if ((preferHook || forceHookForSpace || forceHookForSide) && !def.isDoubleTap()) {
+        KeyboardHook::instance().registerHookHotkey(id, def, name, callback, false, allowDuringFullscreen);
         KeyboardHook::instance().install();
         outUseHook = true;
         return true;
@@ -452,7 +590,7 @@ bool HotkeyManager::bindEntryOsHotkeyLocked(
         ok = (RegisterHotKey(m_hwnd, id, mods, def.virtualKey) != FALSE);
     }
     if (!ok && canFallbackToHook(def)) {
-        KeyboardHook::instance().registerHookHotkey(id, def, name, callback);
+        KeyboardHook::instance().registerHookHotkey(id, def, name, callback, false, allowDuringFullscreen);
         KeyboardHook::instance().install();
         ok = true;
         outUseHook = true;
@@ -507,17 +645,17 @@ void HotkeyManager::setPaused(bool paused) {
         }
         LOG_INFO("Hotkey silent recording mode activated: OS hotkeys temporarily unregistered");
     } else {
-        const bool fullscreenSuspended = m_fullscreenSuspended.load(std::memory_order_relaxed);
         const bool remoteSuspended = m_remoteSuspended.load(std::memory_order_relaxed);
         for (auto& [name, entry] : m_hotkeys) {
             if (!entry.featureEnabled || !entry.armed || entry.def.isEmpty()) {
                 entry.suspendedByPause = false;
                 continue;
             }
-            if (fullscreenSuspended || remoteSuspended) {
+            const bool fsSuspended = shouldSuspendForFullscreenLocked(name, entry.def);
+            if (fsSuspended || remoteSuspended) {
                 if (entry.suspendedByPause) {
                     entry.suspendedByPause = false;
-                    if (fullscreenSuspended) entry.suspendedByFullscreen = true;
+                    if (fsSuspended) entry.suspendedByFullscreen = true;
                     if (remoteSuspended) entry.suspendedByRemote = true;
                 }
                 continue;
@@ -556,24 +694,90 @@ bool HotkeyManager::isPaused() const {
     return m_paused.load(std::memory_order_acquire);
 }
 
-void HotkeyManager::setFullscreenSuspended(bool suspended) {
-    const DWORD ownerThreadId = m_ownerThreadId.load(std::memory_order_acquire);
-    if (isForeignHotkeyThread(ownerThreadId)) {
-        dispatchToHotkeyThread(ownerThreadId, "setFullscreenSuspended",
-                               [this, suspended]() { setFullscreenSuspended(suspended); });
-        return;
+const std::vector<std::string>& HotkeyManager::captureFamilyHotkeyNames() {
+    static const std::vector<std::string> kNames = {
+        "Screenshot",
+        "Repeat Last Capture",
+        "Quick Fullscreen Capture",
+        "Quick Window Capture",
+        "Quick Pin Capture",
+        "Quick Copy Capture",
+        "Delayed Capture",
+        "OCR",
+        "Pin Paste",
+        "Pin Toggle",
+        "Pin Undo Close",
+        "Pin Hide All",
+        "Pin Arrange",
+        "Record",
+        "Quick Fullscreen Record",
+    };
+    return kNames;
+}
+
+bool HotkeyManager::isCaptureFamilyHotkeyName(std::string_view name) noexcept {
+    for (const auto& candidate : captureFamilyHotkeyNames()) {
+        if (candidate == name) {
+            return true;
+        }
     }
+    return false;
+}
 
-    KeyboardHook::instance().setFullscreenSuspended(suspended);
-
-    std::lock_guard lock(m_mutex);
-    const bool wasSuspended = m_fullscreenSuspended.exchange(suspended, std::memory_order_acq_rel);
-    if (wasSuspended == suspended) {
-        return;
+bool HotkeyManager::shouldSuspendEntryForFullscreen(
+    std::string_view name,
+    const HotkeyDef& def,
+    FullscreenSuspendScope scope,
+    bool isExempt) noexcept {
+    if (scope == FullscreenSuspendScope::None || def.isEmpty()) {
+        return false;
     }
+    // 显式豁免热键（如用户关闭 /capture/autoBypassFullscreen 时的截图/录屏/贴图热键）全场景 100% 放行
+    if (isExempt) {
+        return false;
+    }
+    if (scope == FullscreenSuspendScope::StrictAll) {
+        return true;
+    }
+    const bool hasModifiers = (def.modifiers != ModKey::None) && !def.isDoubleTap();
+    if (scope == FullscreenSuspendScope::BareSingleKeysOnly) {
+        // Smart 模式带边框窗口化游戏：绝不卸载任何带修饰键组合快捷键，仅卸裸单键 (如 F1/F3) 与双击修饰键防冲突
+        return !hasModifiers;
+    }
+    // FullscreenSuspendScope::SmartFullscreen（Smart 模式全屏独占/无边框全屏游戏）：
+    // 对标 Snipaste/ShareX/Discord：保留带修饰键的截图/录屏/贴图族热键，仅卸载裸单键及其他非截图全局热键
+    if (isCaptureFamilyHotkeyName(name) && hasModifiers) {
+        return false;
+    }
+    return true;
+}
 
-    if (suspended) {
-        for (auto& [name, entry] : m_hotkeys) {
+bool HotkeyManager::shouldSuspendForFullscreenLocked(const std::string& name, const HotkeyDef& def) const noexcept {
+    const auto scope = static_cast<FullscreenSuspendScope>(
+        m_fullscreenSuspendScope.load(std::memory_order_relaxed));
+    if (scope == FullscreenSuspendScope::None) {
+        return false;
+    }
+    const bool isExempt =
+        m_fullscreenExemptHotkeys.contains(name) ||
+        m_userFullscreenExemptHotkeys.contains(name);
+    return shouldSuspendEntryForFullscreen(name, def, scope, isExempt);
+}
+
+void HotkeyManager::syncFullscreenSuspensionLocked() {
+    const auto scope = static_cast<FullscreenSuspendScope>(
+        m_fullscreenSuspendScope.load(std::memory_order_relaxed));
+    const bool anyFullscreenActive = (scope != FullscreenSuspendScope::None);
+    const bool isPausedNow = m_paused.load(std::memory_order_relaxed);
+    const bool remoteSuspendedNow = m_remoteSuspended.load(std::memory_order_relaxed);
+
+    for (auto& [name, entry] : m_hotkeys) {
+        if (!entry.featureEnabled || !entry.armed || entry.def.isEmpty()) {
+            entry.suspendedByFullscreen = false;
+            continue;
+        }
+        const bool wantSuspend = shouldSuspendForFullscreenLocked(name, entry.def);
+        if (wantSuspend) {
             if (entry.registered) {
                 if (entry.useHook) {
                     KeyboardHook::instance().unregisterHookHotkey(entry.id);
@@ -584,65 +788,225 @@ void HotkeyManager::setFullscreenSuspended(bool suspended) {
                 entry.registered = false;
                 entry.useHook = false;
                 entry.suspendedByFullscreen = true;
-            } else if (entry.suspendedByPause || entry.suspendedByRemote || entry.suspendedByCaptureModal) {
+            } else if (entry.suspendedByPause || entry.suspendedByRemote ||
+                       entry.suspendedByCaptureModal || entry.suspendedByApp ||
+                       entry.suspendedByFullscreen) {
                 entry.suspendedByFullscreen = true;
             }
+            continue;
         }
-        LOG_INFO("全屏游戏免打扰已激活：全局快捷键已临时卸下并交还前台游戏");
-    } else {
-        const bool isPausedNow = m_paused.load(std::memory_order_relaxed);
-        const bool remoteSuspendedNow = m_remoteSuspended.load(std::memory_order_relaxed);
-        for (auto& [name, entry] : m_hotkeys) {
-            if (!entry.featureEnabled || !entry.armed || entry.def.isEmpty()) {
-                entry.suspendedByFullscreen = false;
-                continue;
+
+        const bool wasSuspendedByFs = entry.suspendedByFullscreen;
+        entry.suspendedByFullscreen = false;
+
+        if (entry.registered) {
+            if (entry.useHook) {
+                KeyboardHook::instance().setHookHotkeyAllowDuringFullscreen(entry.id, anyFullscreenActive);
             }
-            if (remoteSuspendedNow) {
-                if (entry.suspendedByFullscreen) {
-                    entry.suspendedByFullscreen = false;
-                    entry.suspendedByRemote = true;
-                }
-                continue;
-            }
-            if (isPausedNow) {
-                if (entry.suspendedByFullscreen) {
-                    entry.suspendedByFullscreen = false;
-                    entry.suspendedByPause = true;
-                }
-                continue;
-            }
-            if (shouldSuspendForCaptureModalLocked(entry)) {
-                if (entry.suspendedByFullscreen) {
-                    entry.suspendedByFullscreen = false;
-                    entry.suspendedByCaptureModal = true;
-                }
-                continue;
-            }
-            if (entry.registered) {
-                entry.suspendedByFullscreen = false;
-                continue;
-            }
-            if (!entry.suspendedByFullscreen) {
-                continue;
-            }
-            entry.suspendedByFullscreen = false;
-            if (entry.suspendedByApp || entry.suspendedByCaptureModal) {
-                continue;
-            }
-            bool useHook = false;
-            const bool ok = bindEntryOsHotkeyLocked(entry.id, entry.def, name, entry.callback, entry.preferHook, useHook);
-            entry.registered = ok;
-            entry.useHook = useHook;
-            if (ok) {
-                m_idToName[entry.id] = name;
+            continue;
+        }
+        if (!wasSuspendedByFs) {
+            continue;
+        }
+        if (remoteSuspendedNow) {
+            entry.suspendedByRemote = true;
+            continue;
+        }
+        if (isPausedNow) {
+            entry.suspendedByPause = true;
+            continue;
+        }
+        if (shouldSuspendForCaptureModalLocked(entry)) {
+            entry.suspendedByCaptureModal = true;
+            continue;
+        }
+        if (entry.suspendedByApp || shouldSuspendForAppLocked(name)) {
+            entry.suspendedByApp = true;
+            continue;
+        }
+        bool useHook = false;
+        const bool ok = bindEntryOsHotkeyLocked(entry.id, entry.def, name, entry.callback, entry.preferHook, useHook);
+        entry.registered = ok;
+        entry.useHook = useHook;
+        if (ok) {
+            m_idToName[entry.id] = name;
+            if (useHook) {
+                KeyboardHook::instance().setHookHotkeyAllowDuringFullscreen(entry.id, anyFullscreenActive);
             }
         }
-        LOG_INFO("全屏游戏免打扰已解除：全局快捷键已恢复占用");
     }
+
+    KeyboardHook::instance().setFullscreenSuspended(anyFullscreenActive);
+}
+
+void HotkeyManager::setFullscreenSuspendScope(FullscreenSuspendScope scope) {
+    const DWORD ownerThreadId = m_ownerThreadId.load(std::memory_order_acquire);
+    if (isForeignHotkeyThread(ownerThreadId)) {
+        dispatchToHotkeyThread(ownerThreadId, "setFullscreenSuspendScope",
+                               [this, scope]() { setFullscreenSuspendScope(scope); });
+        return;
+    }
+
+    std::lock_guard lock(m_mutex);
+    const auto prevScope = static_cast<FullscreenSuspendScope>(
+        m_fullscreenSuspendScope.exchange(static_cast<int>(scope), std::memory_order_acq_rel));
+    m_fullscreenSuspended.store(scope != FullscreenSuspendScope::None, std::memory_order_release);
+    if (prevScope == scope) {
+        return;
+    }
+
+    syncFullscreenSuspensionLocked();
+    if (scope != FullscreenSuspendScope::None) {
+        LOG_INFO("[FullscreenHotkey] Updated fullscreen suspend scope={} (exemptCount={})",
+                 static_cast<int>(scope), m_fullscreenExemptHotkeys.size());
+    } else {
+        LOG_INFO("[FullscreenHotkey] Cleared fullscreen suspend scope; hotkeys restored");
+    }
+}
+
+FullscreenSuspendScope HotkeyManager::fullscreenSuspendScope() const noexcept {
+    return static_cast<FullscreenSuspendScope>(
+        m_fullscreenSuspendScope.load(std::memory_order_acquire));
+}
+
+void HotkeyManager::setFullscreenSuspended(bool suspended) {
+    if (!suspended) {
+        setFullscreenSuspendScope(FullscreenSuspendScope::None);
+        return;
+    }
+    const auto policyMode = WinUtils::getFullscreenPolicyMode();
+    const FullscreenSuspendScope targetScope =
+        (policyMode == FullscreenPolicyMode::StrictAll)
+            ? FullscreenSuspendScope::StrictAll
+            : FullscreenSuspendScope::SmartFullscreen;
+    setFullscreenSuspendScope(targetScope);
 }
 
 bool HotkeyManager::isFullscreenSuspended() const {
     return m_fullscreenSuspended.load(std::memory_order_acquire);
+}
+
+void HotkeyManager::setFullscreenExemptHotkeys(std::unordered_set<std::string> names) {
+    const DWORD ownerThreadId = m_ownerThreadId.load(std::memory_order_acquire);
+    if (isForeignHotkeyThread(ownerThreadId)) {
+        dispatchToHotkeyThread(ownerThreadId, "setFullscreenExemptHotkeys",
+                               [this, names = std::move(names)]() mutable {
+                                   setFullscreenExemptHotkeys(std::move(names));
+                               });
+        return;
+    }
+
+    std::lock_guard lock(m_mutex);
+    if (m_fullscreenExemptHotkeys == names) {
+        return;
+    }
+    m_fullscreenExemptHotkeys = std::move(names);
+    syncFullscreenSuspensionLocked();
+    LOG_INFO("[FullscreenHotkey] Updated fullscreen exempt hotkey list: count={}",
+             m_fullscreenExemptHotkeys.size());
+}
+
+void HotkeyManager::setHotkeyFullscreenExempt(const std::string& name, bool exempt) {
+    const DWORD ownerThreadId = m_ownerThreadId.load(std::memory_order_acquire);
+    if (isForeignHotkeyThread(ownerThreadId)) {
+        dispatchToHotkeyThread(ownerThreadId, "setHotkeyFullscreenExempt",
+                               [this, name, exempt]() { setHotkeyFullscreenExempt(name, exempt); });
+        return;
+    }
+
+    std::lock_guard lock(m_mutex);
+    bool changed = false;
+    if (exempt) {
+        changed = m_fullscreenExemptHotkeys.insert(name).second;
+    } else {
+        changed = (m_fullscreenExemptHotkeys.erase(name) > 0);
+    }
+    if (!changed) {
+        return;
+    }
+    syncFullscreenSuspensionLocked();
+}
+
+bool HotkeyManager::isHotkeyFullscreenExempt(const std::string& name) const {
+    std::lock_guard lock(m_mutex);
+    return m_fullscreenExemptHotkeys.contains(name) || m_userFullscreenExemptHotkeys.contains(name);
+}
+
+std::unordered_set<std::string> HotkeyManager::getFullscreenExemptHotkeys() const {
+    std::lock_guard lock(m_mutex);
+    std::unordered_set<std::string> merged = m_fullscreenExemptHotkeys;
+    merged.insert(m_userFullscreenExemptHotkeys.begin(), m_userFullscreenExemptHotkeys.end());
+    return merged;
+}
+
+void HotkeyManager::setUserFullscreenExemptHotkeys(std::unordered_set<std::string> names) {
+    const DWORD ownerThreadId = m_ownerThreadId.load(std::memory_order_acquire);
+    if (isForeignHotkeyThread(ownerThreadId)) {
+        dispatchToHotkeyThread(ownerThreadId, "setUserFullscreenExemptHotkeys",
+                               [this, names = std::move(names)]() mutable {
+                                   setUserFullscreenExemptHotkeys(std::move(names));
+                               });
+        return;
+    }
+
+    std::lock_guard lock(m_mutex);
+    if (m_userFullscreenExemptHotkeys == names) {
+        return;
+    }
+    m_userFullscreenExemptHotkeys = std::move(names);
+    syncFullscreenSuspensionLocked();
+    LOG_INFO("[FullscreenHotkey] Updated user fullscreen exempt hotkey list: count={}",
+             m_userFullscreenExemptHotkeys.size());
+}
+
+void HotkeyManager::setHotkeyUserFullscreenExempt(const std::string& name, bool exempt) {
+    const DWORD ownerThreadId = m_ownerThreadId.load(std::memory_order_acquire);
+    if (isForeignHotkeyThread(ownerThreadId)) {
+        dispatchToHotkeyThread(ownerThreadId, "setHotkeyUserFullscreenExempt",
+                               [this, name, exempt]() { setHotkeyUserFullscreenExempt(name, exempt); });
+        return;
+    }
+
+    std::lock_guard lock(m_mutex);
+    bool changed = false;
+    if (exempt) {
+        changed = m_userFullscreenExemptHotkeys.insert(name).second;
+    } else {
+        changed = (m_userFullscreenExemptHotkeys.erase(name) > 0);
+    }
+    if (!changed) {
+        return;
+    }
+    syncFullscreenSuspensionLocked();
+    LOG_INFO("[FullscreenHotkey] Updated user fullscreen exempt entry: name={}, exempt={}",
+             name, exempt);
+}
+
+bool HotkeyManager::isHotkeyUserFullscreenExempt(const std::string& name) const {
+    std::lock_guard lock(m_mutex);
+    return m_userFullscreenExemptHotkeys.contains(name);
+}
+
+std::unordered_set<std::string> HotkeyManager::getUserFullscreenExemptHotkeys() const {
+    std::lock_guard lock(m_mutex);
+    return m_userFullscreenExemptHotkeys;
+}
+
+void HotkeyManager::syncUserFullscreenExemptFromConfig() {
+    auto& cfg = ConfigManager::instance();
+    std::unordered_set<std::string> exemptHotkeys;
+    if (const auto rawExempt = cfg.get<nlohmann::json>("/hotkeys/fullscreenExempt", nlohmann::json::array());
+        rawExempt.is_array()) {
+        for (const auto& item : rawExempt) {
+            if (item.is_string()) {
+                const std::string val = item.get<std::string>();
+                if (!val.empty()) {
+                    exemptHotkeys.insert(val);
+                }
+            }
+        }
+    }
+    setUserFullscreenExemptHotkeys(std::move(exemptHotkeys));
 }
 
 void HotkeyManager::setRemoteSuspended(bool suspended) {
@@ -680,13 +1044,12 @@ void HotkeyManager::setRemoteSuspended(bool suspended) {
         LOG_INFO("[RemoteMaster] Local global hotkeys temporarily suspended for remote client");
     } else {
         const bool isPausedNow = m_paused.load(std::memory_order_relaxed);
-        const bool fullscreenNow = m_fullscreenSuspended.load(std::memory_order_relaxed);
         for (auto& [name, entry] : m_hotkeys) {
             if (!entry.featureEnabled || !entry.armed || entry.def.isEmpty()) {
                 entry.suspendedByRemote = false;
                 continue;
             }
-            if (fullscreenNow) {
+            if (shouldSuspendForFullscreenLocked(name, entry.def)) {
                 if (entry.suspendedByRemote) {
                     entry.suspendedByRemote = false;
                     entry.suspendedByFullscreen = true;
@@ -776,7 +1139,6 @@ void HotkeyManager::setCaptureModalSuspended(bool suspended) {
         LOG_DEBUG("[CaptureModal] Non-recording global hotkeys suspended during capture overlay");
     } else {
         const bool isPausedNow = m_paused.load(std::memory_order_relaxed);
-        const bool fullscreenNow = m_fullscreenSuspended.load(std::memory_order_relaxed);
         const bool remoteNow = m_remoteSuspended.load(std::memory_order_relaxed);
         for (auto& [name, entry] : m_hotkeys) {
             if (!entry.suspendedByCaptureModal) {
@@ -786,7 +1148,7 @@ void HotkeyManager::setCaptureModalSuspended(bool suspended) {
             if (!entry.featureEnabled || !entry.armed || entry.def.isEmpty()) {
                 continue;
             }
-            if (fullscreenNow) {
+            if (shouldSuspendForFullscreenLocked(name, entry.def)) {
                 entry.suspendedByFullscreen = true;
                 continue;
             }
@@ -886,7 +1248,6 @@ bool HotkeyManager::shouldSuspendForAppLocked(const std::string& name) const {
 
 void HotkeyManager::syncAppExclusionsLocked() {
     const bool isPausedNow = m_paused.load(std::memory_order_relaxed);
-    const bool fullscreenNow = m_fullscreenSuspended.load(std::memory_order_relaxed);
     const bool remoteNow = m_remoteSuspended.load(std::memory_order_relaxed);
 
     for (auto& [name, entry] : m_hotkeys) {
@@ -914,7 +1275,7 @@ void HotkeyManager::syncAppExclusionsLocked() {
                          name, entry.def.toString(), m_activeForegroundProcessLower);
             }
         } else {
-            if (isPausedNow || fullscreenNow || remoteNow ||
+            if (isPausedNow || shouldSuspendForFullscreenLocked(name, entry.def) || remoteNow ||
                 entry.suspendedByCaptureModal || shouldSuspendForCaptureModalLocked(entry) ||
                 entry.registered) {
                 continue;
@@ -947,6 +1308,38 @@ void HotkeyManager::setGlobalExcludedApps(const std::vector<std::string>& apps) 
 std::vector<std::string> HotkeyManager::getGlobalExcludedApps() const {
     std::lock_guard lock(m_mutex);
     return m_globalExcludedApps;
+}
+
+void HotkeyManager::syncGlobalExcludedAppsFromConfig() {
+    auto& cfg = ConfigManager::instance();
+    std::vector<std::string> apps;
+    if (const auto rawGlobal = cfg.get<nlohmann::json>("/hotkeys/globalExcludedApps", nlohmann::json::array());
+        rawGlobal.is_array()) {
+        for (const auto& item : rawGlobal) {
+            if (item.is_string()) {
+                apps.push_back(item.get<std::string>());
+            }
+        }
+    }
+    setGlobalExcludedApps(apps);
+}
+
+void HotkeyManager::syncPerHotkeyExcludedAppsFromConfig() {
+    auto& cfg = ConfigManager::instance();
+    const auto rawPerHotkey = cfg.get<nlohmann::json>("/hotkeys/perHotkeyExcludedApps", nlohmann::json::object());
+    if (!rawPerHotkey.is_object()) {
+        return;
+    }
+    for (auto it = rawPerHotkey.begin(); it != rawPerHotkey.end(); ++it) {
+        if (!it.value().is_array()) continue;
+        std::vector<std::string> apps;
+        for (const auto& item : it.value()) {
+            if (item.is_string()) {
+                apps.push_back(item.get<std::string>());
+            }
+        }
+        setHotkeyExcludedApps(it.key(), apps);
+    }
 }
 
 void HotkeyManager::setHotkeyExcludedApps(const std::string& name, const std::vector<std::string>& apps) {
@@ -1065,6 +1458,7 @@ void HotkeyManager::shutdown() {
     std::lock_guard lock(m_mutex);
     m_paused.store(false, std::memory_order_release);
     m_fullscreenSuspended.store(false, std::memory_order_release);
+    m_fullscreenSuspendScope.store(static_cast<int>(FullscreenSuspendScope::None), std::memory_order_release);
     m_remoteSuspended.store(false, std::memory_order_release);
     m_captureModalSuspended.store(false, std::memory_order_release);
     m_contextualPinPasteHandler = nullptr;
@@ -1084,6 +1478,8 @@ void HotkeyManager::shutdown() {
     m_hotkeys.clear();
     m_idToName.clear();
     m_disabledFeatureHotkeys.clear();
+    m_fullscreenExemptHotkeys.clear();
+    m_userFullscreenExemptHotkeys.clear();
     m_activeForegroundProcessLower.clear();
     m_hwnd = nullptr;
     m_ownerThreadId.store(0, std::memory_order_release);
@@ -1102,9 +1498,14 @@ bool HotkeyManager::registerHotkey(const std::string& name, const HotkeyDef& def
     }
     std::lock_guard lock(m_mutex);
 
-    // 0. 安全矩阵校验：严禁无修饰键的单字母、单数字、单标点符号注册为全局热键
+    // 0. 安全矩阵校验：严禁无修饰键的单字母、单数字、单标点符号以及系统硬保留键注册为全局热键
     if (!def.isSafe()) {
         LOG_WARN("拒绝注册不安全的全局快捷键: name={}, def={}", name, def.toString());
+        return false;
+    }
+    if (classifySafety(def) == HotkeySafetyLevel::HardBlocked) {
+        LOG_WARN("[HotkeyGuard] Rejected hard-blocked system shortcut during register: name={}, def={}",
+                 name, def.toString());
         return false;
     }
 
@@ -1154,7 +1555,8 @@ bool HotkeyManager::registerHotkey(const std::string& name, const HotkeyDef& def
         return true;
     }
 
-    if (m_fullscreenSuspended.load(std::memory_order_relaxed) ||
+    const bool fsSuspend = shouldSuspendForFullscreenLocked(name, def);
+    if (fsSuspend ||
         m_remoteSuspended.load(std::memory_order_relaxed) ||
         m_captureModalSuspended.load(std::memory_order_relaxed) ||
         shouldSuspendForAppLocked(name)) {
@@ -1166,7 +1568,7 @@ bool HotkeyManager::registerHotkey(const std::string& name, const HotkeyDef& def
         suspendedEntry.registered = false;
         suspendedEntry.armed = true;
         suspendedEntry.preferHook = preferHook;
-        suspendedEntry.suspendedByFullscreen = m_fullscreenSuspended.load(std::memory_order_relaxed);
+        suspendedEntry.suspendedByFullscreen = fsSuspend;
         suspendedEntry.suspendedByRemote = m_remoteSuspended.load(std::memory_order_relaxed);
         suspendedEntry.suspendedByCaptureModal = m_captureModalSuspended.load(std::memory_order_relaxed);
         suspendedEntry.suspendedByApp = shouldSuspendForAppLocked(name);
@@ -1175,7 +1577,7 @@ bool HotkeyManager::registerHotkey(const std::string& name, const HotkeyDef& def
     }
 
     if (m_paused.load(std::memory_order_relaxed)) {
-        bool canReg = (preferHook || isSystemReservedSpaceHotkey(def)) && !def.isDoubleTap();
+        bool canReg = (preferHook || isSystemReservedSpaceHotkey(def) || def.hasSideConstraint()) && !def.isDoubleTap();
         if (!canReg && !def.isDoubleTap() && m_hwnd && IsWindow(m_hwnd)) {
             UINT mods = static_cast<UINT>(def.modifiers) | MOD_NOREPEAT;
             if (RegisterHotKey(m_hwnd, id, mods, def.virtualKey) != FALSE) {
@@ -1274,11 +1676,10 @@ bool HotkeyManager::rebindHotkey(const std::string& name, const HotkeyDef& newDe
         LOG_WARN("重绑定拒绝不安全的快捷键: name={}, def={}", name, newDef.toString());
         return false;
     }
-    // 系统内核锁屏硬红线：严禁覆盖 Win+L，防止用户工作站锁屏失效
-    if (!newDef.isDoubleTap() && newDef.virtualKey == 'L' &&
-        (static_cast<UINT>(newDef.modifiers) & static_cast<UINT>(ModKey::Win)) != 0 &&
-        (static_cast<UINT>(newDef.modifiers) & ~static_cast<UINT>(ModKey::Win)) == 0) {
-        LOG_WARN("[HotkeyGuard] Rejected system lock-screen shortcut Win+L for name={}", name);
+    // 系统级硬保留红线：严禁覆盖 Win+L / Ctrl+Alt+Delete / Alt+Tab / Ctrl+Shift+Esc / Alt+F4
+    if (classifySafety(newDef) == HotkeySafetyLevel::HardBlocked) {
+        LOG_WARN("[HotkeyGuard] Rejected hard-blocked system shortcut during rebind: name={}, def={}",
+                 name, newDef.toString());
         return false;
     }
 
@@ -1286,6 +1687,14 @@ bool HotkeyManager::rebindHotkey(const std::string& name, const HotkeyDef& newDe
     auto it = m_hotkeys.find(name);
     if (it == m_hotkeys.end()) {
         LOG_WARN("尝试重绑定不存在的快捷键: name={}", name);
+        return false;
+    }
+
+    // 统一前置拦截内部重复绑定（彻底堵住 m_paused / useHook / armed=false / suspended 路径的静默双绑漏洞）
+    if (const auto internalConflict = checkInternalConflictLocked(newDef, name);
+        internalConflict.hasConflict) {
+        LOG_WARN("[HotkeyGuard] Rejected duplicate internal hotkey binding: name={}, def={}, conflictWith={}",
+                 name, newDef.toString(), internalConflict.conflictWith);
         return false;
     }
 
@@ -1321,14 +1730,15 @@ bool HotkeyManager::rebindHotkey(const std::string& name, const HotkeyDef& newDe
         return true;
     }
 
-    if (m_fullscreenSuspended.load(std::memory_order_relaxed) ||
+    const bool fsSuspend = shouldSuspendForFullscreenLocked(name, newDef);
+    if (fsSuspend ||
         m_remoteSuspended.load(std::memory_order_relaxed) ||
         shouldSuspendForCaptureModalLocked(it->second) ||
         shouldSuspendForAppLocked(name)) {
         it->second.def = newDef;
         it->second.registered = false;
         it->second.useHook = false;
-        it->second.suspendedByFullscreen = m_fullscreenSuspended.load(std::memory_order_relaxed);
+        it->second.suspendedByFullscreen = fsSuspend;
         it->second.suspendedByRemote = m_remoteSuspended.load(std::memory_order_relaxed);
         it->second.suspendedByCaptureModal = shouldSuspendForCaptureModalLocked(it->second);
         it->second.suspendedByApp = shouldSuspendForAppLocked(name);
@@ -1338,7 +1748,7 @@ bool HotkeyManager::rebindHotkey(const std::string& name, const HotkeyDef& newDe
     }
 
     if (m_paused.load(std::memory_order_relaxed)) {
-        bool canReg = (it->second.preferHook || isSystemReservedSpaceHotkey(newDef)) && !newDef.isDoubleTap();
+        bool canReg = (it->second.preferHook || isSystemReservedSpaceHotkey(newDef) || newDef.hasSideConstraint()) && !newDef.isDoubleTap();
         if (!canReg && !newDef.isDoubleTap() && m_hwnd && IsWindow(m_hwnd)) {
             UINT mods = static_cast<UINT>(newDef.modifiers) | MOD_NOREPEAT;
             if (RegisterHotKey(m_hwnd, it->second.id, mods, newDef.virtualKey) != FALSE) {
@@ -1378,7 +1788,9 @@ bool HotkeyManager::rebindHotkey(const std::string& name, const HotkeyDef& newDe
         // 回滚旧绑定
         if (oldRegistered && !oldDef.isEmpty()) {
             if (oldUseHook) {
-                KeyboardHook::instance().registerHookHotkey(it->second.id, oldDef, name, it->second.callback);
+                const bool oldAllowFs = !shouldSuspendForFullscreenLocked(name, oldDef);
+                KeyboardHook::instance().registerHookHotkey(
+                    it->second.id, oldDef, name, it->second.callback, /*highPriority=*/false, oldAllowFs);
                 KeyboardHook::instance().install();
                 it->second.registered = true;
                 it->second.useHook = true;
@@ -1482,11 +1894,12 @@ bool HotkeyManager::setHotkeyArmed(const std::string& name, bool armed) {
         return true;
     }
 
-    if (m_fullscreenSuspended.load(std::memory_order_relaxed) ||
+    const bool fsSuspend = shouldSuspendForFullscreenLocked(name, it->second.def);
+    if (fsSuspend ||
         m_remoteSuspended.load(std::memory_order_relaxed) ||
         shouldSuspendForCaptureModalLocked(it->second) ||
         shouldSuspendForAppLocked(name)) {
-        it->second.suspendedByFullscreen = m_fullscreenSuspended.load(std::memory_order_relaxed);
+        it->second.suspendedByFullscreen = fsSuspend;
         it->second.suspendedByRemote = m_remoteSuspended.load(std::memory_order_relaxed);
         it->second.suspendedByCaptureModal = shouldSuspendForCaptureModalLocked(it->second);
         it->second.suspendedByApp = shouldSuspendForAppLocked(name);
@@ -1571,11 +1984,12 @@ bool HotkeyManager::applyHotkeyFeatureEnabledLocked(const std::string& name, boo
         return true;
     }
 
-    if (m_fullscreenSuspended.load(std::memory_order_relaxed) ||
+    const bool fsSuspend = shouldSuspendForFullscreenLocked(name, entry.def);
+    if (fsSuspend ||
         m_remoteSuspended.load(std::memory_order_relaxed) ||
         shouldSuspendForCaptureModalLocked(entry) ||
         shouldSuspendForAppLocked(name)) {
-        entry.suspendedByFullscreen = m_fullscreenSuspended.load(std::memory_order_relaxed);
+        entry.suspendedByFullscreen = fsSuspend;
         entry.suspendedByRemote = m_remoteSuspended.load(std::memory_order_relaxed);
         entry.suspendedByCaptureModal = shouldSuspendForCaptureModalLocked(entry);
         entry.suspendedByApp = shouldSuspendForAppLocked(name);
@@ -1680,7 +2094,7 @@ bool HotkeyManager::setHotkeyScope(const std::string& name, const std::string& s
         } else if (!wantSuspend && it->second.suspendedByCaptureModal) {
             it->second.suspendedByCaptureModal = false;
             if (!m_paused.load(std::memory_order_relaxed) &&
-                !m_fullscreenSuspended.load(std::memory_order_relaxed) &&
+                !shouldSuspendForFullscreenLocked(name, it->second.def) &&
                 !m_remoteSuspended.load(std::memory_order_relaxed) &&
                 !it->second.suspendedByApp && !it->second.registered) {
                 bool useHook = false;
@@ -1712,6 +2126,23 @@ bool HotkeyManager::isConflict(const HotkeyDef& def) const {
     return false;
 }
 
+HotkeyConflictInfo HotkeyManager::checkInternalConflictLocked(
+    const HotkeyDef& def,
+    const std::string& currentName) const {
+    for (const auto& [name, entry] : m_hotkeys) {
+        if (!entry.featureEnabled) {
+            continue;
+        }
+        if (name != currentName && !entry.def.isEmpty() && entry.def == def) {
+            return {true, "internal", UiI18n::trFmtUtf8("与 [{0}] 冲突", "Conflicts with [{0}]", {name})};
+        }
+    }
+    if (const std::string extOwner = checkExternalDoubleTapConflictLocked(def); !extOwner.empty()) {
+        return {true, "internal", UiI18n::trFmtUtf8("与 [{0}] 冲突", "Conflicts with [{0}]", {extOwner})};
+    }
+    return {false, "none", ""};
+}
+
 HotkeyConflictInfo HotkeyManager::checkConflict(const HotkeyDef& def, const std::string& currentName) const {
     const DWORD ownerThreadId = m_ownerThreadId.load(std::memory_order_acquire);
     if (isForeignHotkeyThread(ownerThreadId)) {
@@ -1727,10 +2158,8 @@ HotkeyConflictInfo HotkeyManager::checkConflict(const HotkeyDef& def, const std:
     if (!def.isSafe()) {
         return {true, "unsafe", UiI18n::trUtf8("字母与符号键请搭配 Ctrl、Alt 或 Win 使用", "Letter and symbol keys must be combined with Ctrl, Alt, or Win")};
     }
-    if (!def.isDoubleTap() && def.virtualKey == 'L' &&
-        (static_cast<UINT>(def.modifiers) & static_cast<UINT>(ModKey::Win)) != 0 &&
-        (static_cast<UINT>(def.modifiers) & ~static_cast<UINT>(ModKey::Win)) == 0) {
-        return {true, "unsafe", UiI18n::trUtf8("Win+L 为系统锁屏保留键，不可覆盖", "Win+L is reserved for Windows Lock Screen and cannot be overridden")};
+    if (classifySafety(def) == HotkeySafetyLevel::HardBlocked) {
+        return {true, "unsafe", describeHardBlockedHotkey(def)};
     }
 
     std::lock_guard lock(m_mutex);
@@ -1740,16 +2169,9 @@ HotkeyConflictInfo HotkeyManager::checkConflict(const HotkeyDef& def, const std:
     if (const auto selfIt = m_hotkeys.find(currentName); selfIt != m_hotkeys.end()) {
         currentIsScopedUnarmed = !selfIt->second.armed || !selfIt->second.featureEnabled;
     }
-    for (const auto& [name, entry] : m_hotkeys) {
-        if (!entry.featureEnabled) {
-            continue;
-        }
-        if (name != currentName && !entry.def.isEmpty() && entry.def == def) {
-            return {true, "internal", UiI18n::trFmtUtf8("与 [{0}] 冲突", "Conflicts with [{0}]", {name})};
-        }
-    }
-    if (const std::string extOwner = checkExternalDoubleTapConflictLocked(def); !extOwner.empty()) {
-        return {true, "internal", UiI18n::trFmtUtf8("与 [{0}] 冲突", "Conflicts with [{0}]", {extOwner})};
+    if (const auto internalConflict = checkInternalConflictLocked(def, currentName);
+        internalConflict.hasConflict) {
+        return internalConflict;
     }
 
     // 场景按需热键（如文件对话框前台热键、录屏期间热键）平时不占用全局系统热键，无需用全局探针误报外部冲突
@@ -1781,13 +2203,13 @@ HotkeyConflictInfo HotkeyManager::checkConflict(const HotkeyDef& def, const std:
 
 void HotkeyManager::handleHotkeyMessage(WPARAM wParam) {
     if (m_paused.load(std::memory_order_relaxed) ||
-        m_fullscreenSuspended.load(std::memory_order_relaxed) ||
         m_remoteSuspended.load(std::memory_order_relaxed)) {
         LOG_DEBUG("快捷键已暂停触发 (录制模式中)");
         return;
     }
     int id = static_cast<int>(wParam);
     std::string name;
+    HotkeyDef def;
     HotkeyCallback callback;
 
     {
@@ -1798,10 +2220,20 @@ void HotkeyManager::handleHotkeyMessage(WPARAM wParam) {
         name = it->second;
         auto entryIt = m_hotkeys.find(name);
         if (entryIt == m_hotkeys.end()) return;
-        if (!entryIt->second.featureEnabled || entryIt->second.suspendedByApp ||
-            entryIt->second.suspendedByCaptureModal) return;
+        if (!entryIt->second.featureEnabled || entryIt->second.suspendedByFullscreen ||
+            entryIt->second.suspendedByApp || entryIt->second.suspendedByCaptureModal) return;
 
+        def = entryIt->second.def;
         callback = entryIt->second.callback;
+    }
+
+    // Issue #153 防线 1：RegisterHotKey(WM_HOTKEY) 触发含 Alt（非 Win）热键（如 Alt+V）后，
+    // 当用户松开 Alt 时，Chrome/Edge/Electron/Office 会将未伴随其他窗内键的 Alt 抬起判定为
+    // 激活顶部三点菜单栏并强行劫走 <textarea> 焦点；立即注入 0xFC (VK_NONAME) 中和脉冲彻底阻断。
+    const UINT effectiveMods = static_cast<UINT>(def.modifiers) & ~(static_cast<UINT>(MOD_NOREPEAT));
+    if ((effectiveMods & static_cast<UINT>(MOD_ALT)) != 0 &&
+        (effectiveMods & static_cast<UINT>(MOD_WIN)) == 0) {
+        KeyboardHook::suppressAltMenuActivation();
     }
 
     LOG_DEBUG("快捷键触发: name={}", name);
@@ -1836,6 +2268,8 @@ std::vector<HotkeyEntry> HotkeyManager::getAllHotkeys() const {
             continue;
         }
         HotkeyEntry item = entry;
+        item.userFullscreenExempt = m_userFullscreenExemptHotkeys.contains(name);
+        item.fullscreenExempt = item.userFullscreenExempt || m_fullscreenExemptHotkeys.contains(name);
         if (const auto exIt = m_perHotkeyExcludedApps.find(name); exIt != m_perHotkeyExcludedApps.end()) {
             item.excludedApps = exIt->second;
         }

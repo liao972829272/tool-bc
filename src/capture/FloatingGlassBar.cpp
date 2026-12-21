@@ -2,49 +2,98 @@
 #include "capture/CaptureHudPalette.h"
 #include "core/utils/ThemeUtils.h"
 #include <algorithm>
+#include <cmath>
 #include <string>
+
+extern "C" uint32_t tools3000_ui_accent(const char* id, size_t length, uint8_t dark);
 
 namespace tools3000::capture {
 
 using namespace Microsoft::WRL;
+namespace {
+thread_local const FloatingGlassBar::ThemePalette* displayPalette = nullptr;
+thread_local const FloatingGlassBar::GlassBackdropContext* glassBackdrop = nullptr;
+
+inline float clamp01(float v) noexcept {
+    return std::clamp(v, 0.0f, 1.0f);
+}
+
+inline D2D1_COLOR_F shiftLuminance(D2D1_COLOR_F c, float delta, float alpha) noexcept {
+    return D2D1::ColorF(clamp01(c.r + delta), clamp01(c.g + delta), clamp01(c.b + delta), clamp01(alpha));
+}
+
+core::AccentColorRGB sourceAccent(bool dark) {
+    const auto id = core::ConfigManager::instance().get<std::string>("/general/accentColor", "blue");
+    if (core::isValidHexColor(id)) return core::parseHexColor(id);
+    const auto color = D2D1::ColorF(tools3000_ui_accent(id.data(), id.size(), dark ? 1 : 0));
+    return {color.r, color.g, color.b};
+}
+}
+
+const FloatingGlassBar::ThemePalette* FloatingGlassBar::exchangeDisplayPalette(
+        const ThemePalette* palette) noexcept {
+    const auto* previous = displayPalette;
+    displayPalette = palette;
+    return previous;
+}
+
+const FloatingGlassBar::GlassBackdropContext* FloatingGlassBar::exchangeGlassBackdrop(
+        const GlassBackdropContext* context) noexcept {
+    const auto* previous = glassBackdrop;
+    glassBackdrop = context;
+    return previous;
+}
 
 bool FloatingGlassBar::isEffectiveDarkMode() noexcept {
-    const std::string theme = tools3000::core::ConfigManager::instance().get<std::string>(
-        "/general/theme", "system");
-    if (theme == "dark") return true;
-    if (theme == "light") return false;
-    return tools3000::core::WinUtils::isSystemDarkMode();
+    return displayPalette ? displayPalette->isDark : core::NativeThemePalette::isEffectiveDarkMode();
 }
 
 tools3000::core::AccentColorRGB FloatingGlassBar::effectiveAccentRGB() noexcept {
-    const std::string accent = tools3000::core::ConfigManager::instance().get<std::string>(
-        "/general/accentColor", "blue");
-    if (!accent.empty() && accent.front() == '#') {
-        return tools3000::core::parseHexColor(accent);
+    if (displayPalette) {
+        const auto& color = displayPalette->accent;
+        return {color.r, color.g, color.b};
     }
-    if (accent == "emerald") {
-        return tools3000::core::getAccentColorRGB("mint");
-    }
-    return tools3000::core::getAccentColorRGB(accent);
+    return sourceAccent(isEffectiveDarkMode());
 }
 
 D2D1_COLOR_F FloatingGlassBar::effectiveAccentColor(float alpha) noexcept {
+    if (displayPalette) {
+        auto color = displayPalette->accent;
+        color.a = alpha;
+        return color;
+    }
     const auto rgb = effectiveAccentRGB();
     return D2D1::ColorF(rgb.r, rgb.g, rgb.b, alpha);
 }
 
+D2D1_COLOR_F FloatingGlassBar::surfaceTint(bool dark, std::string_view material) noexcept {
+    if (material == "solid") return D2D1::ColorF(dark ? 0x1A1D24u : 0xFCFDFFu, 1.0f);
+    if (material == "warm") return D2D1::ColorF(dark ? 0x26211Fu : 0xFFFAF0u, 1.0f);
+    if (material == "mica_alt") return D2D1::ColorF(dark ? 0x171A22u : 0xEEF2F9u, 0.955f);
+    if (material == "acrylic") return D2D1::ColorF(dark ? 0x151A22u : 0xF7FAFFu, 0.905f);
+    return D2D1::ColorF(dark ? 0x181B23u : 0xF9FBFFu, 0.945f);
+}
+
+D2D1_COLOR_F FloatingGlassBar::contrastingInk(D2D1_COLOR_F bg) noexcept {
+    const auto linear = [](float v) {
+        return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+    };
+    const float y = 0.2126f * linear(bg.r) + 0.7152f * linear(bg.g) + 0.0722f * linear(bg.b);
+    return D2D1::ColorF(y > 0.32f ? 0x000000u : 0xFFFFFFu);
+}
+
 FloatingGlassBar::ThemePalette FloatingGlassBar::resolveThemePalette() noexcept {
+    if (displayPalette) return *displayPalette;
     return resolveThemePalette(isEffectiveDarkMode());
 }
 
 FloatingGlassBar::ThemePalette FloatingGlassBar::resolveHudPalette() noexcept {
-    // 截图、录屏与贴图操作期 HUD 恒定锁定「黑曜石暗房光学玻璃」深色体系：
-    // 在纯白文档、彩色网页或深色 IDE 上均稳定隐退不刺眼，始终保持专业创作心流
+    // Legacy dark surface for standalone pinned windows.
     return resolveThemePalette(true);
 }
 
 FloatingGlassBar::ThemePalette FloatingGlassBar::resolveThemePalette(bool isDark) noexcept {
-    const auto rgb = effectiveAccentRGB();
+    const auto rgb = sourceAccent(isDark);
     ThemePalette p{};
     p.isDark = isDark;
     p.accent = D2D1::ColorF(rgb.r, rgb.g, rgb.b, 1.0f);
@@ -60,16 +109,18 @@ FloatingGlassBar::ThemePalette FloatingGlassBar::resolveThemePalette(bool isDark
             std::min(1.0f, rgb.b * 0.62f + 0.38f),
             0.98f);
 
-        p.panelBg = D2D1::ColorF(18.0f / 255.0f, 20.0f / 255.0f, 26.0f / 255.0f, 0.96f);
-        p.panelHoverBg = D2D1::ColorF(29.0f / 255.0f, 32.0f / 255.0f, 41.0f / 255.0f, 0.98f);
-        p.panelBorder = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.13f);
-        p.panelHoverBorder = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.25f);
-        p.panelInnerHighlight = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f);
+        p.panelBg = D2D1::ColorF(20.0f / 255.0f, 22.0f / 255.0f, 28.0f / 255.0f, 0.96f);
+        p.panelHoverBg = D2D1::ColorF(31.0f / 255.0f, 34.0f / 255.0f, 44.0f / 255.0f, 0.98f);
+        p.panelBorder = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.11f);
+        p.panelHoverBorder = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f);
+        p.panelInnerHighlight = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.18f);
 
         p.primaryText = D2D1::ColorF(248.0f / 255.0f, 250.0f / 255.0f, 252.0f / 255.0f, 0.98f);
-        p.secondaryText = D2D1::ColorF(196.0f / 255.0f, 204.0f / 255.0f, 218.0f / 255.0f, 0.92f);
-        p.mutedText = D2D1::ColorF(138.0f / 255.0f, 148.0f / 255.0f, 166.0f / 255.0f, 0.88f);
-        p.divider = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f);
+        p.secondaryText = D2D1::ColorF(196.0f / 255.0f, 204.0f / 255.0f, 218.0f / 255.0f, 0.90f);
+        p.mutedText = D2D1::ColorF(142.0f / 255.0f, 152.0f / 255.0f, 170.0f / 255.0f, 0.85f);
+        p.iconDefault = D2D1::ColorF(214.0f / 255.0f, 221.0f / 255.0f, 233.0f / 255.0f, 0.86f);
+        p.iconHover = D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f);
+        p.divider = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f);
         p.hoverBg = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.095f);
 
         p.chipBg = D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.075f);
@@ -105,8 +156,10 @@ FloatingGlassBar::ThemePalette FloatingGlassBar::resolveThemePalette(bool isDark
         p.primaryText = CaptureHudPalette::kPrimaryText;
         p.secondaryText = CaptureHudPalette::kSecondaryText;
         p.mutedText = CaptureHudPalette::kMutedText;
-        p.divider = CaptureHudPalette::kSizeHudDivider;
-        p.hoverBg = D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.06f);
+        p.iconDefault = D2D1::ColorF(45.0f / 255.0f, 56.0f / 255.0f, 75.0f / 255.0f, 0.86f);
+        p.iconHover = D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.98f);
+        p.divider = D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.145f);
+        p.hoverBg = D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.068f);
         p.pressBg = D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.12f);
         p.dangerSoftBg = D2D1::ColorF(239.0f / 255.0f, 68.0f / 255.0f, 68.0f / 255.0f, 0.12f);
         p.dangerText = D2D1::ColorF(185.0f / 255.0f, 28.0f / 255.0f, 28.0f / 255.0f, 0.98f);
@@ -122,6 +175,12 @@ FloatingGlassBar::ThemePalette FloatingGlassBar::resolveThemePalette(bool isDark
         p.toggleOnBg = D2D1::ColorF(rgb.r, rgb.g, rgb.b, 0.95f);
         p.toggleOffBg = CaptureHudPalette::kToggleOffBg;
     }
+    p.panelBg = surfaceTint(isDark, tools3000::core::ConfigManager::instance()
+        .get<std::string>("/general/surfaceMaterial", "mica"));
+    p.onAccent = contrastingInk(p.accent);
+    // Custom accents near the surface luminance need a readable icon.
+    if (contrastingInk(p.accentText).r == contrastingInk(p.panelBg).r)
+        p.accentText = p.primaryText;
     p.accentSubtle = p.accentSoftBg;
     p.panelOuterBorder = p.panelBorder;
     p.textPrimary = p.primaryText;
@@ -145,7 +204,7 @@ void FloatingGlassBar::drawGlassPanel(
         // 独立无边框浮窗模式（如录制状态悬浮条）：先清空四角透明像素，外阴影与圆角交由系统 DWM/Rgn 双保险承接
         rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
     } else {
-        // 1. 画布内浮岛模式：多级物理深度高斯微阴影 (Multi-Step Optical Depth & Key Shadows)
+        // 1. 画布内浮岛模式：双层光学扩散微阴影（贴地 Key Shadow + 宽柔 Ambient Shadow）
         struct ShadowStep {
             float dx;
             float dy;
@@ -154,25 +213,28 @@ void FloatingGlassBar::drawGlassPanel(
         };
 
         static const ShadowStep keySteps[] = {
-            { 0.0f, 1.0f, 0.5f, 0.045f },
-            { 0.0f, 2.0f, 1.5f, 0.032f },
-            { 0.0f, 3.2f, 2.8f, 0.020f },
+            { 0.0f, 1.0f, 0.4f, 0.050f },
+            { 0.0f, 2.2f, 1.4f, 0.036f },
+            { 0.0f, 3.6f, 2.8f, 0.022f },
         };
 
         static const ShadowStep ambientSteps[] = {
-            { 0.0f, 4.0f, 4.0f,  0.022f },
-            { 0.0f, 6.5f, 7.5f,  0.017f },
-            { 0.0f, 9.0f, 12.0f, 0.012f },
-            { 0.0f, 12.0f, 17.5f, 0.007f },
+            { 0.0f, 4.5f, 4.2f,  0.026f },
+            { 0.0f, 7.5f, 8.2f,  0.018f },
+            { 0.0f, 11.0f, 13.5f, 0.012f },
+            { 0.0f, 15.0f, 20.0f, 0.006f },
         };
 
-        const float shadowMul = isDark ? 2.5f : 1.15f;
+        const float shadowMul = isDark ? 1.28f : 0.72f;
+        const float sr = isDark ? 0.0f : (10.0f / 255.0f);
+        const float sg = isDark ? 0.0f : (18.0f / 255.0f);
+        const float sb = isDark ? 0.0f : (34.0f / 255.0f);
 
         auto renderShadow = [&](const ShadowStep* steps, size_t count) {
             for (size_t i = 0; i < count; ++i) {
                 ComPtr<ID2D1SolidColorBrush> b;
                 rt->CreateSolidColorBrush(
-                    D2D1::ColorF(0.0f, 0.0f, 0.0f, std::min(0.65f, steps[i].alpha * shadowMul)),
+                    D2D1::ColorF(sr, sg, sb, std::min(0.65f, steps[i].alpha * shadowMul)),
                     b.GetAddressOf());
                 if (b) {
                     const float exp = steps[i].expand * ss;
@@ -193,122 +255,245 @@ void FloatingGlassBar::drawGlassPanel(
 
         renderShadow(ambientSteps, sizeof(ambientSteps) / sizeof(ambientSteps[0]));
         renderShadow(keySteps, sizeof(keySteps) / sizeof(keySteps[0]));
-
-        // 2. 画布内浮岛外围 1px 高反差环境暗廓环 (Outer Crisp Separation Contour)
-        const auto outerContourRect = D2D1::RectF(rect.left - 0.5f, rect.top - 0.5f, rect.right + 0.5f, rect.bottom + 0.5f);
-        ComPtr<ID2D1SolidColorBrush> outerContourBrush;
-        rt->CreateSolidColorBrush(
-            isDark ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.68f)
-                   : D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.12f),
-            outerContourBrush.GetAddressOf());
-        if (outerContourBrush) {
-            rt->DrawRoundedRectangle(D2D1::RoundedRect(outerContourRect, radius + 0.5f, radius + 0.5f),
-                                     outerContourBrush.Get(), 1.0f);
-        }
     }
 
     auto rr = D2D1::RoundedRect(rect, radius, radius);
+    const std::string material = tools3000::core::ConfigManager::instance()
+        .get<std::string>("/general/surfaceMaterial", "mica");
 
-    // 3. 高定暗房丝绒黑曜石 / 纯净雪瓷微晶渐变主体 (Obsidian Darkroom & Porcelain Glassmorphism Body)
-    ComPtr<ID2D1GradientStopCollection> stopCollection;
-    D2D1_GRADIENT_STOP stops[3];
-    if (isDark) {
-        stops[0].position = 0.0f;
-        stops[0].color = D2D1::ColorF(30.0f / 255.0f, 33.0f / 255.0f, 41.0f / 255.0f, 0.945f);
-        stops[1].position = 0.42f;
-        stops[1].color = D2D1::ColorF(20.0f / 255.0f, 22.0f / 255.0f, 28.0f / 255.0f, 0.960f);
-        stops[2].position = 1.0f;
-        stops[2].color = D2D1::ColorF(13.0f / 255.0f, 15.0f / 255.0f, 20.0f / 255.0f, 0.975f);
-    } else {
-        stops[0].position = 0.0f;
-        stops[0].color = D2D1::ColorF(255.0f / 255.0f, 255.0f / 255.0f, 255.0f / 255.0f, 0.98f);
-        stops[1].position = 0.5f;
-        stops[1].color = D2D1::ColorF(250.0f / 255.0f, 251.0f / 255.0f, 254.0f / 255.0f, 0.96f);
-        stops[2].position = 1.0f;
-        stops[2].color = D2D1::ColorF(243.0f / 255.0f, 246.0f / 255.0f, 251.0f / 255.0f, 0.95f);
-    }
+    // 2. 真实背景毛玻璃折射层（对冻结全屏缓存高斯模糊纹理做圆角几何遮罩实时采样；solid/warm 保持不透明实体材质）
+    const bool useLiveBackdrop =
+        !fullSurfaceWindowMode &&
+        material != "solid" &&
+        material != "warm" &&
+        glassBackdrop != nullptr &&
+        glassBackdrop->factory != nullptr &&
+        glassBackdrop->blurredBitmap != nullptr &&
+        glassBackdrop->canvasSize.width > 1.0f &&
+        glassBackdrop->canvasSize.height > 1.0f &&
+        (rect.right - rect.left) > 1.0f &&
+        (rect.bottom - rect.top) > 1.0f;
 
-    bool filledBody = false;
-    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 3, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, stopCollection.GetAddressOf())) && stopCollection) {
-        D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES gradProps = D2D1::LinearGradientBrushProperties(
-            D2D1::Point2F(rect.left, rect.top),
-            D2D1::Point2F(rect.left, rect.bottom)
-        );
-        ComPtr<ID2D1LinearGradientBrush> gradBrush;
-        if (SUCCEEDED(rt->CreateLinearGradientBrush(gradProps, stopCollection.Get(), gradBrush.GetAddressOf())) && gradBrush) {
-            rt->FillRoundedRectangle(rr, gradBrush.Get());
-            filledBody = true;
+    bool backdropDrawn = false;
+    if (useLiveBackdrop) {
+        const D2D1_SIZE_F bmpSize = glassBackdrop->blurredBitmap->GetSize();
+        if (bmpSize.width > 1.0f && bmpSize.height > 1.0f) {
+            ComPtr<ID2D1RoundedRectangleGeometry> clipGeo;
+            ComPtr<ID2D1Layer> clipLayer;
+            if (SUCCEEDED(glassBackdrop->factory->CreateRoundedRectangleGeometry(rr, clipGeo.GetAddressOf())) &&
+                clipGeo &&
+                SUCCEEDED(rt->CreateLayer(nullptr, clipLayer.GetAddressOf())) &&
+                clipLayer) {
+                const float invW = 1.0f / glassBackdrop->canvasSize.width;
+                const float invH = 1.0f / glassBackdrop->canvasSize.height;
+                const D2D1_RECT_F srcRect = D2D1::RectF(
+                    clamp01(rect.left * invW) * bmpSize.width,
+                    clamp01(rect.top * invH) * bmpSize.height,
+                    clamp01(rect.right * invW) * bmpSize.width,
+                    clamp01(rect.bottom * invH) * bmpSize.height);
+                if (srcRect.right > srcRect.left + 0.05f && srcRect.bottom > srcRect.top + 0.05f) {
+                    rt->PushLayer(
+                        D2D1::LayerParameters(rect, clipGeo.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE),
+                        clipLayer.Get());
+                    rt->DrawBitmap(
+                        glassBackdrop->blurredBitmap,
+                        rect,
+                        1.0f,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        srcRect);
+                    rt->PopLayer();
+                    backdropDrawn = true;
+                }
+            }
         }
     }
 
-    if (!filledBody) {
-        ComPtr<ID2D1SolidColorBrush> fallbackBrush;
-        rt->CreateSolidColorBrush(
-            isDark ? D2D1::ColorF(18.0f / 255.0f, 20.0f / 255.0f, 26.0f / 255.0f, 0.96f)
-                   : D2D1::ColorF(250.0f / 255.0f, 251.0f / 255.0f, 253.0f / 255.0f, 0.96f),
-            fallbackBrush.GetAddressOf());
-        if (fallbackBrush) rt->FillRoundedRectangle(rr, fallbackBrush.Get());
+    // 3. 通透瓷雾磨砂 / 深邃黑曜石磨砂垂直光学渐变主体 (Porcelain Frost & Obsidian Frost)
+    const auto baseTint = (displayPalette && displayPalette->isDark == isDark)
+        ? displayPalette->panelBg
+        : surfaceTint(isDark, material);
+
+    float topAlpha = baseTint.a;
+    float bottomAlpha = baseTint.a;
+    if (backdropDrawn) {
+        if (material == "acrylic") {
+            // Fluent 2 发光瓷白 (Porcelain White) 光学校准：
+            // 浅色玻璃压在深色 IDE 暗幕上必须保持 >=0.91 高亮瓷白基底防变“脏水泥灰”，同时在彩底保留微妙色彩折射
+            topAlpha = isDark ? 0.78f : 0.930f;
+            bottomAlpha = isDark ? 0.84f : 0.905f;
+        } else if (material == "warm") {
+            topAlpha = isDark ? 0.84f : 0.945f;
+            bottomAlpha = isDark ? 0.90f : 0.925f;
+        } else {
+            topAlpha = isDark ? 0.82f : 0.945f;
+            bottomAlpha = isDark ? 0.88f : 0.925f;
+        }
     }
 
+    const D2D1_COLOR_F bodyTop = isDark
+        ? shiftLuminance(baseTint, +0.028f, topAlpha)
+        : (material == "warm"
+            ? shiftLuminance(baseTint, +0.012f, topAlpha)
+            : D2D1::ColorF(1.0f, 1.0f, 1.0f, topAlpha));
+    const D2D1_COLOR_F bodyBottom = isDark
+        ? shiftLuminance(baseTint, -0.014f, bottomAlpha)
+        : (material == "warm"
+            ? shiftLuminance(baseTint, -0.008f, bottomAlpha)
+            : D2D1::ColorF(246.0f / 255.0f, 248.0f / 255.0f, 252.0f / 255.0f, bottomAlpha));
+
+    D2D1_GRADIENT_STOP bodyStops[2] = {
+        { 0.0f, bodyTop },
+        { 1.0f, bodyBottom },
+    };
+    ComPtr<ID2D1GradientStopCollection> bodyStopCol;
+    ComPtr<ID2D1LinearGradientBrush> bodyGrad;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(
+            bodyStops, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, bodyStopCol.GetAddressOf())) &&
+        SUCCEEDED(rt->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(
+                D2D1::Point2F(rect.left, rect.top),
+                D2D1::Point2F(rect.left, rect.bottom)),
+            bodyStopCol.Get(), bodyGrad.GetAddressOf())) && bodyGrad) {
+        rt->FillRoundedRectangle(rr, bodyGrad.Get());
+    } else {
+        ComPtr<ID2D1SolidColorBrush> body;
+        if (SUCCEEDED(rt->CreateSolidColorBrush(bodyTop, body.GetAddressOf()))) {
+            rt->FillRoundedRectangle(rr, body.Get());
+        }
+    }
+
+    // 4. 顶部 1px 微晶玻璃高光内环（赋予玻璃实体边缘折射光泽）
+    const float rimInset = 0.55f;
+    const D2D1_RECT_F innerRimRect = D2D1::RectF(
+        rect.left + rimInset, rect.top + rimInset,
+        rect.right - rimInset, rect.bottom - rimInset);
+    if (innerRimRect.right > innerRimRect.left && innerRimRect.bottom > innerRimRect.top) {
+        const float innerRimR = (std::max)(1.0f, radius - rimInset);
+        D2D1_GRADIENT_STOP rimStops[3] = {
+            { 0.0f, isDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f)
+                           : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f) },
+            { 0.42f, isDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f)
+                            : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.45f) },
+            { 1.0f, isDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.04f)
+                           : D2D1::ColorF(226.0f / 255.0f, 232.0f / 255.0f, 240.0f / 255.0f, 0.34f) },
+        };
+        ComPtr<ID2D1GradientStopCollection> rimStopCol;
+        ComPtr<ID2D1LinearGradientBrush> rimGrad;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(
+                rimStops, 3, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, rimStopCol.GetAddressOf())) &&
+            SUCCEEDED(rt->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(
+                    D2D1::Point2F(innerRimRect.left, innerRimRect.top),
+                    D2D1::Point2F(innerRimRect.left, innerRimRect.bottom)),
+                rimStopCol.Get(), rimGrad.GetAddressOf())) && rimGrad) {
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(innerRimRect, innerRimR, innerRimR), rimGrad.Get(), 1.0f);
+        }
+    }
+
+    // 5. 极细防融边外分离轮廓丝（亮屏/暗幕全天候利落收边）
     if (fullSurfaceWindowMode) {
-        // 独立窗口内侧 1px 分离轮廓环，防止被窗口物理边缘裁切一半线宽
         const auto safeOuterRect = D2D1::RectF(rect.left + 0.5f, rect.top + 0.5f, rect.right - 0.5f, rect.bottom - 0.5f);
         ComPtr<ID2D1SolidColorBrush> safeOuterBrush;
         rt->CreateSolidColorBrush(
             isDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f)
-                   : D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.14f),
+                   : D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.13f),
             safeOuterBrush.GetAddressOf());
         if (safeOuterBrush) {
             const float safeR = std::max(1.0f, radius - 0.5f);
             rt->DrawRoundedRectangle(D2D1::RoundedRect(safeOuterRect, safeR, safeR), safeOuterBrush.Get(), 1.0f);
         }
-    }
-
-    // 4. 贴合完整圆角弧度的纵向渐变光学高光内环 (Continuous Specular Inner Rim)
-    const float rimInset = fullSurfaceWindowMode ? 1.35f : 0.5f;
-    const auto innerRimRect = D2D1::RectF(rect.left + rimInset, rect.top + rimInset, rect.right - rimInset, rect.bottom - rimInset);
-    const float innerRadius = std::max(1.0f, radius - rimInset);
-    D2D1_GRADIENT_STOP rimStops[3];
-    if (isDark) {
-        rimStops[0] = { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f) };
-        rimStops[1] = { 0.35f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.085f) };
-        rimStops[2] = { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.045f) };
     } else {
-        rimStops[0] = { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f) };
-        rimStops[1] = { 0.45f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.45f) };
-        rimStops[2] = { 1.0f, D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.05f) };
+        const auto outerContourRect = D2D1::RectF(rect.left - 0.45f, rect.top - 0.45f, rect.right + 0.45f, rect.bottom + 0.45f);
+        ComPtr<ID2D1SolidColorBrush> outerContourBrush;
+        rt->CreateSolidColorBrush(
+            isDark ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.50f)
+                   : D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.115f),
+            outerContourBrush.GetAddressOf());
+        if (outerContourBrush) {
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(outerContourRect, radius + 0.45f, radius + 0.45f),
+                                     outerContourBrush.Get(), 0.9f);
+        }
+    }
+}
+
+void FloatingGlassBar::drawOpaqueGlassSurface(
+    ID2D1RenderTarget* rt,
+    const D2D1_RECT_F& rect,
+    float radius,
+    bool isDark) {
+    if (!rt) return;
+
+    const std::string material = tools3000::core::ConfigManager::instance()
+        .get<std::string>("/general/surfaceMaterial", "mica");
+    const auto baseTint = (displayPalette && displayPalette->isDark == isDark)
+        ? displayPalette->panelBg
+        : surfaceTint(isDark, material);
+
+    // 1. 先用不透明基色填满物理画布四角（防止被 SetWindowRgn 裁切时出现黑角）
+    const D2D1_COLOR_F opaqueBase = D2D1::ColorF(baseTint.r, baseTint.g, baseTint.b, 1.0f);
+    rt->Clear(opaqueBase);
+
+    // 2. 与 drawGlassPanel 同源的丝滑垂直微晶光感渐变
+    const D2D1_COLOR_F bodyTop = isDark
+        ? shiftLuminance(opaqueBase, +0.026f, 1.0f)
+        : shiftLuminance(opaqueBase, +0.016f, 1.0f);
+    const D2D1_COLOR_F bodyBottom = isDark
+        ? shiftLuminance(opaqueBase, -0.014f, 1.0f)
+        : shiftLuminance(opaqueBase, -0.024f, 1.0f);
+
+    D2D1_GRADIENT_STOP bodyStops[2] = { { 0.0f, bodyTop }, { 1.0f, bodyBottom } };
+    ComPtr<ID2D1GradientStopCollection> bodyStopCol;
+    ComPtr<ID2D1LinearGradientBrush> bodyGrad;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(
+            bodyStops, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, bodyStopCol.GetAddressOf())) &&
+        SUCCEEDED(rt->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(
+                D2D1::Point2F(rect.left, rect.top),
+                D2D1::Point2F(rect.left, rect.bottom)),
+            bodyStopCol.Get(), bodyGrad.GetAddressOf())) && bodyGrad) {
+        rt->FillRectangle(rect, bodyGrad.Get());
     }
 
-    ComPtr<ID2D1GradientStopCollection> rimStopCol;
-    if (SUCCEEDED(rt->CreateGradientStopCollection(rimStops, 3, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, rimStopCol.GetAddressOf())) && rimStopCol) {
+    // 3. 顶部 1px 微晶玻璃高光内环（内缩避开 RGN 边缘）
+    const float rimInset = 1.1f;
+    const D2D1_RECT_F innerRimRect = D2D1::RectF(
+        rect.left + rimInset, rect.top + rimInset,
+        rect.right - rimInset, rect.bottom - rimInset);
+    if (innerRimRect.right > innerRimRect.left && innerRimRect.bottom > innerRimRect.top) {
+        const float innerRimR = (std::max)(1.0f, radius - rimInset);
+        D2D1_GRADIENT_STOP rimStops[3] = {
+            { 0.0f, isDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f)
+                           : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.90f) },
+            { 0.45f, isDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f)
+                            : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.42f) },
+            { 1.0f, isDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.04f)
+                           : D2D1::ColorF(226.0f / 255.0f, 232.0f / 255.0f, 240.0f / 255.0f, 0.30f) },
+        };
+        ComPtr<ID2D1GradientStopCollection> rimStopCol;
         ComPtr<ID2D1LinearGradientBrush> rimGrad;
-        if (SUCCEEDED(rt->CreateLinearGradientBrush(
+        if (SUCCEEDED(rt->CreateGradientStopCollection(
+                rimStops, 3, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, rimStopCol.GetAddressOf())) &&
+            SUCCEEDED(rt->CreateLinearGradientBrush(
                 D2D1::LinearGradientBrushProperties(
                     D2D1::Point2F(innerRimRect.left, innerRimRect.top),
                     D2D1::Point2F(innerRimRect.left, innerRimRect.bottom)),
                 rimStopCol.Get(), rimGrad.GetAddressOf())) && rimGrad) {
-            rt->DrawRoundedRectangle(D2D1::RoundedRect(innerRimRect, innerRadius, innerRadius), rimGrad.Get(), 1.0f);
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(innerRimRect, innerRimR, innerRimR), rimGrad.Get(), 1.0f);
         }
     }
 
-    // 5. 顶部光学漫反射月光冠线 (Top Specular Crown Light) — 深浅双态均呈现精密仪器研磨玻璃立体感
-    if ((rect.right - rect.left) > radius * 2.4f + 8.0f) {
-        const float crownX0 = rect.left + radius * 0.9f;
-        const float crownX1 = rect.right - radius * 0.9f;
-        const float crownY = rect.top + (fullSurfaceWindowMode ? 1.5f : 0.75f);
-        D2D1_GRADIENT_STOP crownStops[3] = {
-            { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f) },
-            { 0.5f, D2D1::ColorF(1.0f, 1.0f, 1.0f, isDark ? 0.24f : 0.96f) },
-            { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f) }
-        };
-        ComPtr<ID2D1GradientStopCollection> crownCol;
-        ComPtr<ID2D1LinearGradientBrush> crownGrad;
-        if (SUCCEEDED(rt->CreateGradientStopCollection(crownStops, 3, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, crownCol.GetAddressOf())) &&
-            SUCCEEDED(rt->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(D2D1::Point2F(crownX0, crownY), D2D1::Point2F(crownX1, crownY)),
-                crownCol.Get(), crownGrad.GetAddressOf())) && crownGrad) {
-            rt->DrawLine(D2D1::Point2F(crownX0, crownY), D2D1::Point2F(crownX1, crownY), crownGrad.Get(), 1.0f);
-        }
+    // 4. 细腻内分离外框丝（确保白底与暗底均有精致边界感）
+    const D2D1_RECT_F safeOuterRect = D2D1::RectF(
+        rect.left + 0.5f, rect.top + 0.5f,
+        rect.right - 0.5f, rect.bottom - 0.5f);
+    ComPtr<ID2D1SolidColorBrush> safeOuterBrush;
+    rt->CreateSolidColorBrush(
+        isDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f)
+               : D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.13f),
+        safeOuterBrush.GetAddressOf());
+    if (safeOuterBrush) {
+        const float safeR = (std::max)(1.0f, radius - 0.5f);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(safeOuterRect, safeR, safeR), safeOuterBrush.Get(), 1.0f);
     }
 }
 
@@ -327,29 +512,67 @@ void FloatingGlassBar::drawButtonPill(
     auto rr = D2D1::RoundedRect(rect, radius, radius);
 
     if (isConfirm) {
-        D2D1_GRADIENT_STOP cStops[2] = {
-            { 0.0f, D2D1::ColorF(0.08f, 0.78f, 0.49f, (isHovered ? 1.0f : 0.96f) * alpha) },
-            { 1.0f, D2D1::ColorF(0.04f, 0.60f, 0.37f, (isHovered ? 1.0f : 0.96f) * alpha) }
-        };
-        ComPtr<ID2D1GradientStopCollection> cCol;
-        ComPtr<ID2D1LinearGradientBrush> cGrad;
-        if (SUCCEEDED(rt->CreateGradientStopCollection(cStops, 2, cCol.GetAddressOf())) &&
+        const D2D1_COLOR_F base = effectiveAccentColor(alpha);
+        const float hoverBoost = isHovered ? 0.055f : 0.0f;
+        const D2D1_COLOR_F topCol = D2D1::ColorF(
+            clamp01(base.r + (1.0f - base.r) * (0.11f + hoverBoost)),
+            clamp01(base.g + (1.0f - base.g) * (0.11f + hoverBoost)),
+            clamp01(base.b + (1.0f - base.b) * (0.11f + hoverBoost)),
+            alpha);
+        const D2D1_COLOR_F botCol = D2D1::ColorF(
+            clamp01(base.r * (0.94f + hoverBoost * 0.6f)),
+            clamp01(base.g * (0.94f + hoverBoost * 0.6f)),
+            clamp01(base.b * (0.96f + hoverBoost * 0.4f)),
+            alpha);
+
+        // 极轻同色微辉光（取代旧式黑块下移投影与粗蓝描边）
+        const float unit = (std::max)(0.5f, (rect.bottom - rect.top) / 32.0f);
+        ComPtr<ID2D1SolidColorBrush> glowBrush;
+        rt->CreateSolidColorBrush(
+            D2D1::ColorF(base.r, base.g, base.b, alpha * (isHovered ? 0.30f : 0.20f)),
+            glowBrush.GetAddressOf());
+        if (glowBrush) {
+            auto glowRect = D2D1::RectF(
+                rect.left - 0.6f * unit, rect.top + 1.0f * unit,
+                rect.right + 0.6f * unit, rect.bottom + 2.0f * unit);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(glowRect, radius + 0.6f * unit, radius + 0.6f * unit), glowBrush.Get());
+        }
+
+        D2D1_GRADIENT_STOP stops[2] = { { 0.0f, topCol }, { 1.0f, botCol } };
+        ComPtr<ID2D1GradientStopCollection> col;
+        ComPtr<ID2D1LinearGradientBrush> grad;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, col.GetAddressOf())) &&
             SUCCEEDED(rt->CreateLinearGradientBrush(
                 D2D1::LinearGradientBrushProperties(D2D1::Point2F(rect.left, rect.top), D2D1::Point2F(rect.left, rect.bottom)),
-                cCol.Get(), cGrad.GetAddressOf())) && cGrad) {
-            rt->FillRoundedRectangle(rr, cGrad.Get());
+                col.Get(), grad.GetAddressOf())) && grad) {
+            rt->FillRoundedRectangle(rr, grad.Get());
         } else {
-            ComPtr<ID2D1SolidColorBrush> confirmBrush;
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.06f, 0.72f, 0.44f, (isHovered ? 1.0f : 0.95f) * alpha), confirmBrush.GetAddressOf());
-            if (confirmBrush) rt->FillRoundedRectangle(rr, confirmBrush.Get());
+            ComPtr<ID2D1SolidColorBrush> fallback;
+            if (SUCCEEDED(rt->CreateSolidColorBrush(base, fallback.GetAddressOf())) && fallback) {
+                rt->FillRoundedRectangle(rr, fallback.Get());
+            }
         }
-        ComPtr<ID2D1SolidColorBrush> sheen;
-        rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.26f * alpha), sheen.GetAddressOf());
-        if (sheen) {
-            const float ir = std::max(1.0f, radius - 0.6f);
-            rt->DrawRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(rect.left + 0.6f, rect.top + 0.6f, rect.right - 0.6f, rect.bottom - 0.6f), ir, ir),
-                sheen.Get(), 0.9f);
+
+        // 顶部柔和亮白微晶内高光棱
+        const float inset = 0.55f * unit;
+        const D2D1_RECT_F innerRc = D2D1::RectF(
+            rect.left + inset, rect.top + inset,
+            rect.right - inset, rect.bottom - inset);
+        if (innerRc.right > innerRc.left && innerRc.bottom > innerRc.top) {
+            D2D1_GRADIENT_STOP sheenStops[2] = {
+                { 0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.30f * alpha) },
+                { 1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.05f * alpha) },
+            };
+            ComPtr<ID2D1GradientStopCollection> sCol;
+            ComPtr<ID2D1LinearGradientBrush> sGrad;
+            if (SUCCEEDED(rt->CreateGradientStopCollection(sheenStops, 2, sCol.GetAddressOf())) &&
+                SUCCEEDED(rt->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(innerRc.left, innerRc.top), D2D1::Point2F(innerRc.left, innerRc.bottom)),
+                    sCol.Get(), sGrad.GetAddressOf())) && sGrad) {
+                rt->DrawRoundedRectangle(
+                    D2D1::RoundedRect(innerRc, (std::max)(1.0f, radius - inset), (std::max)(1.0f, radius - inset)),
+                    sGrad.Get(), 0.85f * unit);
+            }
         }
         return;
     }
@@ -357,96 +580,42 @@ void FloatingGlassBar::drawButtonPill(
     if (isDanger) {
         if (!isHovered && !isActive) return;
         ComPtr<ID2D1SolidColorBrush> dangerBrush, dangerBorder;
-        const float a = (isHovered ? (isDark ? 0.26f : 0.16f) : (isDark ? 0.16f : 0.08f)) * alpha;
-        rt->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.25f, 0.37f, a), dangerBrush.GetAddressOf());
-        rt->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.32f, 0.42f, (isHovered ? 0.42f : 0.24f) * alpha), dangerBorder.GetAddressOf());
+        const float a = (isHovered ? (isDark ? 0.24f : 0.14f) : (isDark ? 0.14f : 0.08f)) * alpha;
+        rt->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.25f, 0.36f, a), dangerBrush.GetAddressOf());
+        rt->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.30f, 0.40f, (isHovered ? 0.34f : 0.20f) * alpha), dangerBorder.GetAddressOf());
         if (dangerBrush) rt->FillRoundedRectangle(rr, dangerBrush.Get());
-        if (dangerBorder) rt->DrawRoundedRectangle(rr, dangerBorder.Get(), 0.9f);
+        if (dangerBorder) rt->DrawRoundedRectangle(rr, dangerBorder.Get(), 0.85f);
         return;
     }
 
     if (isActive) {
         const tools3000::core::AccentColorRGB themeRgb = effectiveAccentRGB();
+        ComPtr<ID2D1SolidColorBrush> activeBg, activeBorder;
         if (isDark) {
-            // 暗房高定立体微浮键帽：柔和石墨高光渐变 + 品牌主题微润 + 极细光学上沿边
-            D2D1_GRADIENT_STOP aStops[2] = {
-                { 0.0f, D2D1::ColorF(
-                    std::min(1.0f, themeRgb.r * 0.42f + 0.14f),
-                    std::min(1.0f, themeRgb.g * 0.42f + 0.15f),
-                    std::min(1.0f, themeRgb.b * 0.42f + 0.18f),
-                    0.46f * alpha) },
-                { 1.0f, D2D1::ColorF(
-                    std::min(1.0f, themeRgb.r * 0.34f + 0.06f),
-                    std::min(1.0f, themeRgb.g * 0.34f + 0.07f),
-                    std::min(1.0f, themeRgb.b * 0.34f + 0.10f),
-                    0.34f * alpha) }
-            };
-            ComPtr<ID2D1GradientStopCollection> aCol;
-            ComPtr<ID2D1LinearGradientBrush> aGrad;
-            if (SUCCEEDED(rt->CreateGradientStopCollection(aStops, 2, aCol.GetAddressOf())) &&
-                SUCCEEDED(rt->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(rect.left, rect.top), D2D1::Point2F(rect.left, rect.bottom)),
-                    aCol.Get(), aGrad.GetAddressOf())) && aGrad) {
-                rt->FillRoundedRectangle(rr, aGrad.Get());
-            } else {
-                ComPtr<ID2D1SolidColorBrush> activeBg;
-                rt->CreateSolidColorBrush(D2D1::ColorF(themeRgb.r, themeRgb.g, themeRgb.b, 0.24f * alpha), activeBg.GetAddressOf());
-                if (activeBg) rt->FillRoundedRectangle(rr, activeBg.Get());
-            }
-            ComPtr<ID2D1SolidColorBrush> activeBorder;
+            rt->CreateSolidColorBrush(D2D1::ColorF(themeRgb.r, themeRgb.g, themeRgb.b, 0.22f * alpha), activeBg.GetAddressOf());
             rt->CreateSolidColorBrush(
                 D2D1::ColorF(
                     std::min(1.0f, themeRgb.r * 0.72f + 0.28f),
                     std::min(1.0f, themeRgb.g * 0.72f + 0.28f),
                     std::min(1.0f, themeRgb.b * 0.72f + 0.28f),
-                    0.50f * alpha),
+                    0.38f * alpha),
                 activeBorder.GetAddressOf());
-            if (activeBorder) rt->DrawRoundedRectangle(rr, activeBorder.Get(), 0.95f);
         } else {
-            // 浅色雪瓷高定立体微浮键帽：顶部柔和冷白微润 -> 底部品牌微晶底色 + 细腻主题折射边
-            D2D1_GRADIENT_STOP lStops[2] = {
-                { 0.0f, D2D1::ColorF(
-                    std::min(1.0f, themeRgb.r * 0.14f + 0.86f),
-                    std::min(1.0f, themeRgb.g * 0.14f + 0.86f),
-                    std::min(1.0f, themeRgb.b * 0.14f + 0.86f),
-                    0.96f * alpha) },
-                { 1.0f, D2D1::ColorF(
-                    std::min(1.0f, themeRgb.r * 0.22f + 0.78f),
-                    std::min(1.0f, themeRgb.g * 0.22f + 0.78f),
-                    std::min(1.0f, themeRgb.b * 0.22f + 0.78f),
-                    0.94f * alpha) }
-            };
-            ComPtr<ID2D1GradientStopCollection> lCol;
-            ComPtr<ID2D1LinearGradientBrush> lGrad;
-            if (SUCCEEDED(rt->CreateGradientStopCollection(lStops, 2, lCol.GetAddressOf())) &&
-                SUCCEEDED(rt->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(rect.left, rect.top), D2D1::Point2F(rect.left, rect.bottom)),
-                    lCol.Get(), lGrad.GetAddressOf())) && lGrad) {
-                rt->FillRoundedRectangle(rr, lGrad.Get());
-            } else {
-                ComPtr<ID2D1SolidColorBrush> activeBg;
-                rt->CreateSolidColorBrush(D2D1::ColorF(themeRgb.r, themeRgb.g, themeRgb.b, 0.14f * alpha), activeBg.GetAddressOf());
-                if (activeBg) rt->FillRoundedRectangle(rr, activeBg.Get());
-            }
-            ComPtr<ID2D1SolidColorBrush> activeBorder;
-            rt->CreateSolidColorBrush(D2D1::ColorF(themeRgb.r, themeRgb.g, themeRgb.b, 0.40f * alpha), activeBorder.GetAddressOf());
-            if (activeBorder) rt->DrawRoundedRectangle(rr, activeBorder.Get(), 0.95f);
+            rt->CreateSolidColorBrush(D2D1::ColorF(themeRgb.r, themeRgb.g, themeRgb.b, 0.12f * alpha), activeBg.GetAddressOf());
+            rt->CreateSolidColorBrush(D2D1::ColorF(themeRgb.r, themeRgb.g, themeRgb.b, 0.24f * alpha), activeBorder.GetAddressOf());
         }
+        if (activeBg) rt->FillRoundedRectangle(rr, activeBg.Get());
+        if (activeBorder) rt->DrawRoundedRectangle(rr, activeBorder.Get(), 0.85f);
         return;
     }
 
     if (isHovered) {
-        ComPtr<ID2D1SolidColorBrush> hoverBrush, hoverBorder;
-        const float hAlpha = (isDark ? 0.095f : 0.060f) * alpha;
+        ComPtr<ID2D1SolidColorBrush> hoverBrush;
+        const float hAlpha = (isDark ? 0.105f : 0.068f) * alpha;
         rt->CreateSolidColorBrush(isDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, hAlpha)
                                          : D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, hAlpha),
                                   hoverBrush.GetAddressOf());
         if (hoverBrush) rt->FillRoundedRectangle(rr, hoverBrush.Get());
-        rt->CreateSolidColorBrush(
-            isDark ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.13f * alpha)
-                   : D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.10f * alpha),
-            hoverBorder.GetAddressOf());
-        if (hoverBorder) rt->DrawRoundedRectangle(rr, hoverBorder.Get(), 0.85f);
     }
 }
 
@@ -499,8 +668,8 @@ void FloatingGlassBar::drawSeparator(
     // 纵向渐隐发丝级微晶分隔线 (Tapered Hairline Divider)
     D2D1_GRADIENT_STOP stops[3];
     const D2D1_COLOR_F base = isDark
-        ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.15f * alpha)
-        : D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.11f * alpha);
+        ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.165f * alpha)
+        : D2D1::ColorF(15.0f / 255.0f, 23.0f / 255.0f, 42.0f / 255.0f, 0.165f * alpha);
     const D2D1_COLOR_F edge = D2D1::ColorF(base.r, base.g, base.b, 0.01f * alpha);
     stops[0] = { 0.0f, edge };
     stops[1] = { 0.5f, base };

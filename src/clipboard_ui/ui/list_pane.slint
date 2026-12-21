@@ -4,7 +4,6 @@
 //                      富文本/分组/队列/置顶徽标、5px 阈值原生拖拽与右键菜单
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { ListView } from "std-widgets.slint";
 import { ThemeTokens, I18nStrings } from "tokens.slint";
 import { VectorIcon, LucideIcons } from "icons.slint";
 import { CodeBadge } from "components.slint";
@@ -13,6 +12,7 @@ export struct ClipListItemView {
     index: int,
     item-id: string,
     kind: string,              // "text" | "image" | "files" | "color"
+    note: string,              // 自定义备注（检索提权、图片/文件主标题、另存默认名；粘贴永不混入）
     preview: string,
     single-line-preview: string,
     meta-left: string,         // "2912x1687 · 737.4 KB" / "42 chars" / "3 files"
@@ -46,7 +46,7 @@ component SelectionOrderBadge inherits Rectangle {
     in property <bool> compact: false;
     callback clicked();
 
-    property <length> badge-size: root.compact ? 18px : 20px;
+    property <length> badge-size: round((root.compact ? 18.0 : 20.0) * ThemeTokens.ui-scale) * 1px;
 
     height: self.badge-size;
     min-width: self.badge-size;
@@ -61,13 +61,13 @@ component SelectionOrderBadge inherits Rectangle {
         : ThemeTokens.checkbox-ring-border;
 
     if root.checked && root.order-badge != "" : HorizontalLayout {
-        padding-left: 5px;
-        padding-right: 5px;
+        padding-left: round(5.0 * ThemeTokens.ui-scale) * 1px;
+        padding-right: round(5.0 * ThemeTokens.ui-scale) * 1px;
         alignment: center;
         Text {
             text: root.order-badge;
             font-family: ThemeTokens.mono-font-family;
-            font-size: 11.8px;
+            font-size: ThemeTokens.font-caption;
             font-weight: 700;
             color: ThemeTokens.text-on-accent;
             horizontal-alignment: center;
@@ -79,7 +79,7 @@ component SelectionOrderBadge inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         icon-source: LucideIcons.check;
-        icon-size: root.compact ? 11px : 12px;
+        icon-size: round((root.compact ? 11.0 : 12.0) * ThemeTokens.ui-scale) * 1px;
         icon-color: ThemeTokens.text-on-accent;
     }
 
@@ -96,6 +96,7 @@ export component ClipListCard inherits Rectangle {
     in property <bool> multi-select-active: false;
     in property <bool> single-click-paste: false;
     in property <bool> editing-active: false;
+    in property <bool> is-scrolling: false;
 
     callback card-pointer-down(int);
     callback card-clicked(int);
@@ -104,13 +105,16 @@ export component ClipListCard inherits Rectangle {
     callback card-drag-start(int) -> bool;
     callback card-context-menu(int, length, length);
     callback card-inline-action(int, string); // "copy" | "pinImage" | "pin" | "delete"
+    callback card-hover-changed(int, bool, length);
     callback hover-tooltip(string, length, length);
 
     property <bool> is-compact: root.list-density == "compact";
     property <bool> is-standard: root.list-density == "standard";
     property <bool> is-comfortable: !self.is-compact && !self.is-standard;
 
-    height: self.is-compact ? 34px : (self.is-standard ? 68px : 116px);
+    height: self.is-compact
+        ? ThemeTokens.card-height-compact
+        : (self.is-standard ? ThemeTokens.card-height-standard : ThemeTokens.card-height-comfortable);
     background: transparent;
 
     card-box := Rectangle {
@@ -119,9 +123,17 @@ export component ClipListCard inherits Rectangle {
             || act-pin-img-ta.has-hover
             || act-pin-ta.has-hover
             || act-del-ta.has-hover;
-        property <bool> card-hovered: card-ta.has-hover || self.inline-btn-hovered;
+        property <bool> card-hovered: !root.is-scrolling && (card-ta.has-hover || self.inline-btn-hovered);
+        changed card-hovered => {
+            root.card-hover-changed(
+                root.item.index,
+                self.card-hovered,
+                self.absolute-position.y + self.height / 2
+            );
+        }
         property <bool> show-inline-actions: !root.multi-select-active
             && !root.item.dragging
+            && !root.is-scrolling
             && (root.item.selected || self.card-hovered);
 
         property <length> outer-radius: root.is-compact ? 6px : (root.is-standard ? 8px : 10px);
@@ -140,7 +152,6 @@ export component ClipListCard inherits Rectangle {
             ? parent.height - 4px
             : (root.is-standard ? parent.height - 6px : parent.height - 8px);
         border-radius: self.outer-radius;
-        clip: true;
         opacity: root.item.dragging ? 0.72 : 1.0;
         // 外层同心包边壳：选中/勾选态呈现顺滑弯曲包裹的圆角包边色，未选中时呈现 1px 中性细边
         background: root.item.selected
@@ -221,22 +232,22 @@ export component ClipListCard inherits Rectangle {
         // 档位 1：舒适卡片视图 (116px，100% 保持原精美三行卡片质感)
         // ═════════════════════════════════════════════════════════════════════
         if root.is-comfortable : VerticalLayout {
-            padding-left: ThemeTokens.is-rtl ? 11px : 12px;
-            padding-right: ThemeTokens.is-rtl ? 12px : 11px;
-            padding-top: 7px;
-            padding-bottom: 7px;
-            spacing: 5px;
+            padding-left: round((ThemeTokens.is-rtl ? 11.0 : 12.0) * ThemeTokens.ui-scale) * 1px;
+            padding-right: round((ThemeTokens.is-rtl ? 12.0 : 11.0) * ThemeTokens.ui-scale) * 1px;
+            padding-top: round(7.0 * ThemeTokens.ui-scale) * 1px;
+            padding-bottom: round(7.0 * ThemeTokens.ui-scale) * 1px;
+            spacing: round(5.0 * ThemeTokens.ui-scale) * 1px;
 
             // ── Row 1: 编号/复选框 + 类型图标 + 来源应用胶囊 + 富文本/分组 + 右侧徽标与拖拽手柄 ──
             HorizontalLayout {
-                height: 22px;
-                spacing: 6px;
+                height: round(22.0 * ThemeTokens.ui-scale) * 1px;
+                spacing: round(6.0 * ThemeTokens.ui-scale) * 1px;
                 alignment: stretch;
 
                 // 左侧信息簇
                 HorizontalLayout {
                     horizontal-stretch: 1;
-                    spacing: 6px;
+                    spacing: round(6.0 * ThemeTokens.ui-scale) * 1px;
                     alignment: start;
 
                     // 正圆形融合式有序多选徽章
@@ -250,17 +261,17 @@ export component ClipListCard inherits Rectangle {
 
                     // 常规态前 9 条 Alt+1..9 编号圆徽标
                     if !root.show-checkbox && root.item.slot-label != "" : Rectangle {
-                        width: 20px;
-                        height: 20px;
+                        width: round(20.0 * ThemeTokens.ui-scale) * 1px;
+                        height: round(20.0 * ThemeTokens.ui-scale) * 1px;
                         y: (parent.height - self.height) / 2;
-                        border-radius: 10px;
+                        border-radius: self.height / 2;
                         background: ThemeTokens.badge-bg;
                         Text {
                             width: 100%;
                             height: 100%;
                             text: root.item.slot-label;
                             font-family: ThemeTokens.mono-font-family;
-                            font-size: 11.8px;
+                            font-size: ThemeTokens.font-caption;
                             font-weight: 650;
                             color: ThemeTokens.text-secondary;
                             horizontal-alignment: center;
@@ -278,26 +289,26 @@ export component ClipListCard inherits Rectangle {
                                 : root.item.kind == "color"
                                     ? LucideIcons.palette
                                     : LucideIcons.file-text;
-                        icon-size: 14px;
+                        icon-size: round(14.0 * ThemeTokens.ui-scale) * 1px;
                         icon-color: ThemeTokens.text-secondary;
                     }
 
                     // 来源应用胶囊（真实彩色 15x15 应用图标 + 友好名）
                     if root.item.source-app-name != "" : Rectangle {
-                        height: 22px;
+                        height: round(22.0 * ThemeTokens.ui-scale) * 1px;
                         y: (parent.height - self.height) / 2;
-                        border-radius: 6px;
+                        border-radius: round(6.0 * ThemeTokens.ui-scale) * 1px;
                         background: ThemeTokens.badge-bg;
 
                         HorizontalLayout {
-                            padding-left: 6px;
-                            padding-right: 7px;
-                            spacing: 5px;
+                            padding-left: round(6.0 * ThemeTokens.ui-scale) * 1px;
+                            padding-right: round(7.0 * ThemeTokens.ui-scale) * 1px;
+                            spacing: round(5.0 * ThemeTokens.ui-scale) * 1px;
                             alignment: center;
 
                             if root.item.has-source-icon : Image {
-                                width: 14px;
-                                height: 14px;
+                                width: round(14.0 * ThemeTokens.ui-scale) * 1px;
+                                height: round(14.0 * ThemeTokens.ui-scale) * 1px;
                                 y: (parent.height - self.height) / 2;
                                 source: root.item.source-app-icon;
                                 image-fit: contain;
@@ -305,41 +316,41 @@ export component ClipListCard inherits Rectangle {
                             if !root.item.has-source-icon : VectorIcon {
                                 y: (parent.height - self.height) / 2;
                                 icon-source: LucideIcons.app-window;
-                                icon-size: 13px;
+                                icon-size: round(13.0 * ThemeTokens.ui-scale) * 1px;
                                 icon-color: ThemeTokens.text-secondary;
                             }
                             Text {
                                 text: root.item.source-app-name;
-                                font-size: 12px;
+                                font-size: ThemeTokens.font-caption;
                                 font-weight: 600;
                                 color: ThemeTokens.text-primary;
                                 vertical-alignment: center;
                                 overflow: elide;
-                                max-width: 120px;
+                                max-width: round(120.0 * ThemeTokens.ui-scale) * 1px;
                             }
                         }
                     }
 
                     // 富文本保留标识
                     if root.item.has-rich-text : Rectangle {
-                        height: 20px;
+                        height: round(20.0 * ThemeTokens.ui-scale) * 1px;
                         y: (parent.height - self.height) / 2;
-                        border-radius: 6px;
+                        border-radius: round(6.0 * ThemeTokens.ui-scale) * 1px;
                         background: ThemeTokens.accent-soft-bg;
                         HorizontalLayout {
-                            padding-left: 5px;
-                            padding-right: 6px;
+                            padding-left: round(5.0 * ThemeTokens.ui-scale) * 1px;
+                            padding-right: round(6.0 * ThemeTokens.ui-scale) * 1px;
                             spacing: 3px;
                             alignment: center;
                             VectorIcon {
                                 y: (parent.height - self.height) / 2;
                                 icon-source: LucideIcons.sparkles;
-                                icon-size: 11px;
+                                icon-size: round(11.0 * ThemeTokens.ui-scale) * 1px;
                                 icon-color: ThemeTokens.accent;
                             }
                             Text {
                                 text: I18nStrings.rich-text-badge;
-                                font-size: 12px;
+                                font-size: ThemeTokens.font-caption;
                                 font-weight: 600;
                                 color: ThemeTokens.accent;
                                 vertical-alignment: center;
@@ -349,24 +360,55 @@ export component ClipListCard inherits Rectangle {
 
                     // 分组标签
                     if root.item.group-label != "" : Rectangle {
-                        height: 20px;
+                        height: round(20.0 * ThemeTokens.ui-scale) * 1px;
                         y: (parent.height - self.height) / 2;
-                        border-radius: 6px;
+                        border-radius: round(6.0 * ThemeTokens.ui-scale) * 1px;
                         background: ThemeTokens.pill-bg;
                         border-width: 1px;
                         border-color: ThemeTokens.border-subtle;
                         HorizontalLayout {
-                            padding-left: 6px;
-                            padding-right: 6px;
+                            padding-left: round(6.0 * ThemeTokens.ui-scale) * 1px;
+                            padding-right: round(6.0 * ThemeTokens.ui-scale) * 1px;
                             alignment: center;
                             Text {
                                 text: root.item.group-label;
-                                font-size: 12px;
+                                font-size: ThemeTokens.font-caption;
                                 font-weight: 600;
                                 color: ThemeTokens.text-secondary;
                                 vertical-alignment: center;
                                 overflow: elide;
-                                max-width: 72px;
+                                max-width: round(72.0 * ThemeTokens.ui-scale) * 1px;
+                            }
+                        }
+                    }
+
+                    // 自定义备注微胶囊（文本条目独立展示，不污染正文；图片/文件/颜色已优先在主标题展示备注）
+                    if root.item.note != "" && root.item.kind == "text" : Rectangle {
+                        height: round(20.0 * ThemeTokens.ui-scale) * 1px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: round(6.0 * ThemeTokens.ui-scale) * 1px;
+                        background: ThemeTokens.accent-soft-bg;
+                        border-width: 1px;
+                        border-color: ThemeTokens.accent-subtle-border;
+                        HorizontalLayout {
+                            padding-left: round(5.0 * ThemeTokens.ui-scale) * 1px;
+                            padding-right: round(6.0 * ThemeTokens.ui-scale) * 1px;
+                            spacing: 3px;
+                            alignment: center;
+                            VectorIcon {
+                                y: (parent.height - self.height) / 2;
+                                icon-source: LucideIcons.pencil;
+                                icon-size: round(10.0 * ThemeTokens.ui-scale) * 1px;
+                                icon-color: ThemeTokens.accent;
+                            }
+                            Text {
+                                text: root.item.note;
+                                font-size: ThemeTokens.font-caption;
+                                font-weight: 600;
+                                color: ThemeTokens.accent;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                max-width: round(112.0 * ThemeTokens.ui-scale) * 1px;
                             }
                         }
                     }
@@ -378,18 +420,18 @@ export component ClipListCard inherits Rectangle {
                     alignment: end;
 
                     if root.item.queue-badge != "" : Rectangle {
-                        height: 19px;
+                        height: round(19.0 * ThemeTokens.ui-scale) * 1px;
                         y: (parent.height - self.height) / 2;
-                        border-radius: 9px;
+                        border-radius: self.height / 2;
                         background: ThemeTokens.accent;
                         HorizontalLayout {
-                            padding-left: 6px;
-                            padding-right: 6px;
+                            padding-left: round(6.0 * ThemeTokens.ui-scale) * 1px;
+                            padding-right: round(6.0 * ThemeTokens.ui-scale) * 1px;
                             alignment: center;
                             Text {
                                 text: root.item.queue-badge;
                                 font-family: ThemeTokens.mono-font-family;
-                                font-size: 12px;
+                                font-size: ThemeTokens.font-caption;
                                 font-weight: 700;
                                 color: ThemeTokens.text-on-accent;
                                 vertical-alignment: center;
@@ -405,14 +447,14 @@ export component ClipListCard inherits Rectangle {
                     if root.item.pinned && !card-box.show-inline-actions : VectorIcon {
                         y: (parent.height - self.height) / 2;
                         icon-source: LucideIcons.pin;
-                        icon-size: 13px;
+                        icon-size: round(13.0 * ThemeTokens.ui-scale) * 1px;
                         icon-color: ThemeTokens.accent;
                     }
 
                     if !card-box.show-inline-actions : VectorIcon {
                         y: (parent.height - self.height) / 2;
                         icon-source: LucideIcons.grip-vertical;
-                        icon-size: 14px;
+                        icon-size: round(14.0 * ThemeTokens.ui-scale) * 1px;
                         icon-color: ThemeTokens.text-muted;
                         opacity: 0.35;
                     }
@@ -426,12 +468,12 @@ export component ClipListCard inherits Rectangle {
                 clip: true;
 
                 if root.item.kind == "image" : HorizontalLayout {
-                    spacing: 10px;
+                    spacing: round(10.0 * ThemeTokens.ui-scale) * 1px;
                     alignment: start;
 
                     Rectangle {
-                        width: 56px;
-                        height: 40px;
+                        width: round(56.0 * ThemeTokens.ui-scale) * 1px;
+                        height: round(40.0 * ThemeTokens.ui-scale) * 1px;
                         y: (parent.height - self.height) / 2;
                         border-radius: 6px;
                         background: ThemeTokens.bg-surface;
@@ -449,7 +491,7 @@ export component ClipListCard inherits Rectangle {
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
                             icon-source: LucideIcons.image;
-                            icon-size: 18px;
+                            icon-size: round(18.0 * ThemeTokens.ui-scale) * 1px;
                             icon-color: ThemeTokens.text-muted;
                         }
                     }
@@ -457,7 +499,7 @@ export component ClipListCard inherits Rectangle {
                     Text {
                         horizontal-stretch: 1;
                         text: root.item.preview;
-                        font-size: 13px;
+                        font-size: ThemeTokens.font-body;
                         font-weight: 500;
                         color: ThemeTokens.text-primary;
                         vertical-alignment: center;
@@ -466,12 +508,12 @@ export component ClipListCard inherits Rectangle {
                 }
 
                 if root.item.kind == "color" : HorizontalLayout {
-                    spacing: 10px;
+                    spacing: round(10.0 * ThemeTokens.ui-scale) * 1px;
                     alignment: start;
 
                     Rectangle {
-                        width: 26px;
-                        height: 26px;
+                        width: round(26.0 * ThemeTokens.ui-scale) * 1px;
+                        height: round(26.0 * ThemeTokens.ui-scale) * 1px;
                         y: (parent.height - self.height) / 2;
                         border-radius: 6px;
                         background: root.item.color-swatch;
@@ -481,14 +523,14 @@ export component ClipListCard inherits Rectangle {
 
                     HorizontalLayout {
                         horizontal-stretch: 1;
-                        spacing: 8px;
+                        spacing: round(8.0 * ThemeTokens.ui-scale) * 1px;
                         alignment: start;
 
                         Text {
                             horizontal-stretch: 0;
                             text: root.item.color-hex;
                             font-family: ThemeTokens.mono-font-family;
-                            font-size: 13px;
+                            font-size: ThemeTokens.font-body;
                             font-weight: 650;
                             color: ThemeTokens.text-primary;
                             vertical-alignment: center;
@@ -498,7 +540,7 @@ export component ClipListCard inherits Rectangle {
                             horizontal-stretch: 1;
                             text: root.item.preview;
                             font-family: ThemeTokens.mono-font-family;
-                            font-size: 12px;
+                            font-size: ThemeTokens.font-caption;
                             font-weight: 500;
                             color: ThemeTokens.text-secondary;
                             vertical-alignment: center;
@@ -513,7 +555,7 @@ export component ClipListCard inherits Rectangle {
                     width: 100%;
                     height: parent.height - 2px;
                     text: root.item.preview;
-                    font-size: 13px;
+                    font-size: ThemeTokens.font-body;
                     font-weight: 500;
                     color: ThemeTokens.text-primary;
                     wrap: word-wrap;
@@ -525,12 +567,12 @@ export component ClipListCard inherits Rectangle {
 
             // ── Row 3: 底部元信息（尺寸/大小/字符数 + 相对时间） ──
             HorizontalLayout {
-                height: 18px;
+                height: round(18.0 * ThemeTokens.ui-scale) * 1px;
                 alignment: space-between;
 
                 Text {
                     text: root.item.meta-left;
-                    font-size: 12px;
+                    font-size: ThemeTokens.font-caption;
                     font-weight: 500;
                     color: ThemeTokens.text-secondary;
                     vertical-alignment: center;
@@ -540,7 +582,7 @@ export component ClipListCard inherits Rectangle {
                 Text {
                     text: root.item.meta-right;
                     font-family: ThemeTokens.mono-font-family;
-                    font-size: 12px;
+                    font-size: ThemeTokens.font-caption;
                     font-weight: 500;
                     color: ThemeTokens.text-secondary;
                     vertical-alignment: center;
@@ -552,22 +594,22 @@ export component ClipListCard inherits Rectangle {
         // 档位 2：标准双行卡片视图 (68px，内盒 62px：Row1 32px + 4px + Row2 18px)
         // ═════════════════════════════════════════════════════════════════════
         if root.is-standard : VerticalLayout {
-            padding-left: ThemeTokens.is-rtl ? 10px : 11px;
-            padding-right: ThemeTokens.is-rtl ? 11px : 10px;
-            padding-top: 4px;
-            padding-bottom: 4px;
-            spacing: 4px;
+            padding-left: round((ThemeTokens.is-rtl ? 10.0 : 11.0) * ThemeTokens.ui-scale) * 1px;
+            padding-right: round((ThemeTokens.is-rtl ? 11.0 : 10.0) * ThemeTokens.ui-scale) * 1px;
+            padding-top: round(4.0 * ThemeTokens.ui-scale) * 1px;
+            padding-bottom: round(4.0 * ThemeTokens.ui-scale) * 1px;
+            spacing: round(4.0 * ThemeTokens.ui-scale) * 1px;
 
             // Row 1: 序号/复选框 + 14px类型图标/32x32缩略图/16x16色块 + 单行精炼内容摘要 + 非悬停右侧微标
             HorizontalLayout {
-                height: 32px;
-                spacing: 7px;
+                height: round(32.0 * ThemeTokens.ui-scale) * 1px;
+                spacing: round(7.0 * ThemeTokens.ui-scale) * 1px;
                 alignment: stretch;
 
                 // 左侧复选框 / 序号徽标 / 内容缩略标识
                 HorizontalLayout {
                     horizontal-stretch: 0;
-                    spacing: 6px;
+                    spacing: round(6.0 * ThemeTokens.ui-scale) * 1px;
                     alignment: start;
 
                     if root.show-checkbox : SelectionOrderBadge {
@@ -579,17 +621,17 @@ export component ClipListCard inherits Rectangle {
                     }
 
                     if !root.show-checkbox && root.item.slot-label != "" : Rectangle {
-                        width: 19px;
-                        height: 19px;
+                        width: round(19.0 * ThemeTokens.ui-scale) * 1px;
+                        height: round(19.0 * ThemeTokens.ui-scale) * 1px;
                         y: (parent.height - self.height) / 2;
-                        border-radius: 9.5px;
+                        border-radius: self.height / 2;
                         background: ThemeTokens.badge-bg;
                         Text {
                             width: 100%;
                             height: 100%;
                             text: root.item.slot-label;
                             font-family: ThemeTokens.mono-font-family;
-                            font-size: 11.8px;
+                            font-size: ThemeTokens.font-caption;
                             font-weight: 650;
                             color: ThemeTokens.text-secondary;
                             horizontal-alignment: center;
@@ -598,8 +640,8 @@ export component ClipListCard inherits Rectangle {
                     }
 
                     if root.item.kind == "image" : Rectangle {
-                        width: 32px;
-                        height: 32px;
+                        width: round(32.0 * ThemeTokens.ui-scale) * 1px;
+                        height: round(32.0 * ThemeTokens.ui-scale) * 1px;
                         y: (parent.height - self.height) / 2;
                         border-radius: 5px;
                         background: ThemeTokens.bg-surface;
@@ -617,14 +659,14 @@ export component ClipListCard inherits Rectangle {
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
                             icon-source: LucideIcons.image;
-                            icon-size: 14px;
+                            icon-size: round(14.0 * ThemeTokens.ui-scale) * 1px;
                             icon-color: ThemeTokens.text-muted;
                         }
                     }
 
                     if root.item.kind == "color" : Rectangle {
-                        width: 16px;
-                        height: 16px;
+                        width: round(16.0 * ThemeTokens.ui-scale) * 1px;
+                        height: round(16.0 * ThemeTokens.ui-scale) * 1px;
                         y: (parent.height - self.height) / 2;
                         border-radius: 4px;
                         background: root.item.color-swatch;
@@ -635,7 +677,7 @@ export component ClipListCard inherits Rectangle {
                     if root.item.kind != "image" && root.item.kind != "color" : VectorIcon {
                         y: (parent.height - self.height) / 2;
                         icon-source: root.item.kind == "files" ? LucideIcons.folder-open : LucideIcons.file-text;
-                        icon-size: 14px;
+                        icon-size: round(14.0 * ThemeTokens.ui-scale) * 1px;
                         icon-color: ThemeTokens.text-secondary;
                     }
                 }
@@ -657,7 +699,7 @@ export component ClipListCard inherits Rectangle {
                             horizontal-stretch: 0;
                             text: root.item.color-hex;
                             font-family: ThemeTokens.mono-font-family;
-                            font-size: 12.5px;
+                            font-size: ThemeTokens.font-small;
                             font-weight: 650;
                             color: ThemeTokens.text-primary;
                             vertical-alignment: center;
@@ -667,7 +709,7 @@ export component ClipListCard inherits Rectangle {
                             min-width: 0px;
                             text: root.item.single-line-preview;
                             font-family: ThemeTokens.mono-font-family;
-                            font-size: 12px;
+                            font-size: ThemeTokens.font-caption;
                             font-weight: 500;
                             color: ThemeTokens.text-secondary;
                             vertical-alignment: center;
@@ -679,7 +721,7 @@ export component ClipListCard inherits Rectangle {
                         width: 100%;
                         height: 100%;
                         text: root.item.single-line-preview;
-                        font-size: 12.5px;
+                        font-size: ThemeTokens.font-small;
                         font-weight: 550;
                         color: ThemeTokens.text-primary;
                         vertical-alignment: center;
@@ -695,18 +737,18 @@ export component ClipListCard inherits Rectangle {
                     alignment: end;
 
                     if root.item.queue-badge != "" : Rectangle {
-                        height: 18px;
+                        height: round(18.0 * ThemeTokens.ui-scale) * 1px;
                         y: (parent.height - self.height) / 2;
-                        border-radius: 9px;
+                        border-radius: self.height / 2;
                         background: ThemeTokens.accent;
                         HorizontalLayout {
-                            padding-left: 5px;
-                            padding-right: 5px;
+                            padding-left: round(5.0 * ThemeTokens.ui-scale) * 1px;
+                            padding-right: round(5.0 * ThemeTokens.ui-scale) * 1px;
                             alignment: center;
                             Text {
                                 text: root.item.queue-badge;
                                 font-family: ThemeTokens.mono-font-family;
-                                font-size: 12px;
+                                font-size: ThemeTokens.font-caption;
                                 font-weight: 700;
                                 color: ThemeTokens.text-on-accent;
                                 vertical-alignment: center;
@@ -722,7 +764,7 @@ export component ClipListCard inherits Rectangle {
                     VectorIcon {
                         y: (parent.height - self.height) / 2;
                         icon-source: LucideIcons.grip-vertical;
-                        icon-size: 13px;
+                        icon-size: round(13.0 * ThemeTokens.ui-scale) * 1px;
                         icon-color: ThemeTokens.text-muted;
                         opacity: 0.3;
                     }
@@ -731,14 +773,14 @@ export component ClipListCard inherits Rectangle {
 
             // Row 2: 来源应用迷你图标与名称 + 置顶/分组/富文本徽标 + 右侧简短时间与字数
             HorizontalLayout {
-                height: 18px;
-                spacing: 6px;
+                height: round(18.0 * ThemeTokens.ui-scale) * 1px;
+                spacing: round(6.0 * ThemeTokens.ui-scale) * 1px;
                 alignment: space-between;
 
                 HorizontalLayout {
                     horizontal-stretch: 1;
                     min-width: 0px;
-                    spacing: 5px;
+                    spacing: round(5.0 * ThemeTokens.ui-scale) * 1px;
                     alignment: start;
 
                     if root.item.source-app-name != "" : HorizontalLayout {
@@ -746,8 +788,8 @@ export component ClipListCard inherits Rectangle {
                         alignment: center;
 
                         if root.item.has-source-icon : Image {
-                            width: 13px;
-                            height: 13px;
+                            width: round(13.0 * ThemeTokens.ui-scale) * 1px;
+                            height: round(13.0 * ThemeTokens.ui-scale) * 1px;
                             y: (parent.height - self.height) / 2;
                             source: root.item.source-app-icon;
                             image-fit: contain;
@@ -755,46 +797,46 @@ export component ClipListCard inherits Rectangle {
                         if !root.item.has-source-icon : VectorIcon {
                             y: (parent.height - self.height) / 2;
                             icon-source: LucideIcons.app-window;
-                            icon-size: 12px;
+                            icon-size: round(12.0 * ThemeTokens.ui-scale) * 1px;
                             icon-color: ThemeTokens.text-muted;
                         }
                         Text {
                             text: root.item.source-app-name;
-                            font-size: 12px;
+                            font-size: ThemeTokens.font-caption;
                             font-weight: 500;
                             color: ThemeTokens.text-secondary;
                             vertical-alignment: center;
                             overflow: elide;
-                            max-width: 112px;
+                            max-width: round(112.0 * ThemeTokens.ui-scale) * 1px;
                         }
                     }
 
                     if root.item.pinned : VectorIcon {
                         y: (parent.height - self.height) / 2;
                         icon-source: LucideIcons.pin;
-                        icon-size: 12px;
+                        icon-size: round(12.0 * ThemeTokens.ui-scale) * 1px;
                         icon-color: ThemeTokens.accent;
                     }
 
                     if root.item.has-rich-text : Rectangle {
-                        height: 18px;
+                        height: round(18.0 * ThemeTokens.ui-scale) * 1px;
                         y: (parent.height - self.height) / 2;
                         border-radius: 5px;
                         background: ThemeTokens.accent-soft-bg;
                         HorizontalLayout {
-                            padding-left: 5px;
-                            padding-right: 5px;
+                            padding-left: round(5.0 * ThemeTokens.ui-scale) * 1px;
+                            padding-right: round(5.0 * ThemeTokens.ui-scale) * 1px;
                             spacing: 2px;
                             alignment: center;
                             VectorIcon {
                                 y: (parent.height - self.height) / 2;
                                 icon-source: LucideIcons.sparkles;
-                                icon-size: 10px;
+                                icon-size: round(10.0 * ThemeTokens.ui-scale) * 1px;
                                 icon-color: ThemeTokens.accent;
                             }
                             Text {
                                 text: I18nStrings.rich-text-badge;
-                                font-size: 12px;
+                                font-size: ThemeTokens.font-caption;
                                 font-weight: 550;
                                 color: ThemeTokens.accent;
                                 vertical-alignment: center;
@@ -803,24 +845,45 @@ export component ClipListCard inherits Rectangle {
                     }
 
                     if root.item.group-label != "" : Rectangle {
-                        height: 18px;
+                        height: round(18.0 * ThemeTokens.ui-scale) * 1px;
                         y: (parent.height - self.height) / 2;
                         border-radius: 5px;
                         background: ThemeTokens.pill-bg;
                         border-width: 1px;
                         border-color: ThemeTokens.border-subtle;
                         HorizontalLayout {
-                            padding-left: 5px;
-                            padding-right: 5px;
+                            padding-left: round(5.0 * ThemeTokens.ui-scale) * 1px;
+                            padding-right: round(5.0 * ThemeTokens.ui-scale) * 1px;
                             alignment: center;
                             Text {
                                 text: root.item.group-label;
-                                font-size: 12px;
+                                font-size: ThemeTokens.font-caption;
                                 font-weight: 500;
                                 color: ThemeTokens.text-secondary;
                                 vertical-alignment: center;
                                 overflow: elide;
-                                max-width: 72px;
+                                max-width: round(72.0 * ThemeTokens.ui-scale) * 1px;
+                            }
+                        }
+                    }
+
+                    if root.item.note != "" && root.item.kind == "text" : Rectangle {
+                        height: round(18.0 * ThemeTokens.ui-scale) * 1px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 5px;
+                        background: ThemeTokens.accent-soft-bg;
+                        HorizontalLayout {
+                            padding-left: round(5.0 * ThemeTokens.ui-scale) * 1px;
+                            padding-right: round(5.0 * ThemeTokens.ui-scale) * 1px;
+                            alignment: center;
+                            Text {
+                                text: root.item.note;
+                                font-size: ThemeTokens.font-caption;
+                                font-weight: 600;
+                                color: ThemeTokens.accent;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                max-width: round(96.0 * ThemeTokens.ui-scale) * 1px;
                             }
                         }
                     }
@@ -833,7 +896,7 @@ export component ClipListCard inherits Rectangle {
 
                     Text {
                         text: root.item.meta-left;
-                        font-size: 12px;
+                        font-size: ThemeTokens.font-caption;
                         font-weight: 500;
                         color: ThemeTokens.text-secondary;
                         vertical-alignment: center;
@@ -843,7 +906,7 @@ export component ClipListCard inherits Rectangle {
                     Text {
                         text: root.item.meta-right;
                         font-family: ThemeTokens.mono-font-family;
-                        font-size: 12px;
+                        font-size: ThemeTokens.font-caption;
                         font-weight: 500;
                         color: ThemeTokens.text-secondary;
                         vertical-alignment: center;
@@ -856,15 +919,15 @@ export component ClipListCard inherits Rectangle {
         // 档位 3：紧凑单行高密度视图 (34px，内盒 30px，700px 视口轻松呈现 20-21 条)
         // ═════════════════════════════════════════════════════════════════════
         if root.is-compact : HorizontalLayout {
-            padding-left: ThemeTokens.is-rtl ? 8px : 10px;
-            padding-right: ThemeTokens.is-rtl ? 10px : 8px;
-            spacing: 6px;
+            padding-left: round((ThemeTokens.is-rtl ? 8.0 : 10.0) * ThemeTokens.ui-scale) * 1px;
+            padding-right: round((ThemeTokens.is-rtl ? 10.0 : 8.0) * ThemeTokens.ui-scale) * 1px;
+            spacing: round(6.0 * ThemeTokens.ui-scale) * 1px;
             alignment: stretch;
 
             // 左侧序号/复选框 + 迷你类型图标/20x20缩略图/14x14色块 + 队列徽标
             HorizontalLayout {
                 horizontal-stretch: 0;
-                spacing: 5px;
+                spacing: round(5.0 * ThemeTokens.ui-scale) * 1px;
                 alignment: start;
 
                 if root.show-checkbox : SelectionOrderBadge {
@@ -876,17 +939,17 @@ export component ClipListCard inherits Rectangle {
                 }
 
                 if !root.show-checkbox && root.item.slot-label != "" : Rectangle {
-                    width: 18px;
-                    height: 18px;
+                    width: round(18.0 * ThemeTokens.ui-scale) * 1px;
+                    height: round(18.0 * ThemeTokens.ui-scale) * 1px;
                     y: (parent.height - self.height) / 2;
-                    border-radius: 9px;
+                    border-radius: self.height / 2;
                     background: ThemeTokens.badge-bg;
                     Text {
                         width: 100%;
                         height: 100%;
                         text: root.item.slot-label;
                         font-family: ThemeTokens.mono-font-family;
-                        font-size: 11.8px;
+                        font-size: ThemeTokens.font-caption;
                         font-weight: 650;
                         color: ThemeTokens.text-secondary;
                         horizontal-alignment: center;
@@ -895,8 +958,8 @@ export component ClipListCard inherits Rectangle {
                 }
 
                 if root.item.kind == "image" : Rectangle {
-                    width: 20px;
-                    height: 20px;
+                    width: round(20.0 * ThemeTokens.ui-scale) * 1px;
+                    height: round(20.0 * ThemeTokens.ui-scale) * 1px;
                     y: (parent.height - self.height) / 2;
                     border-radius: 4px;
                     background: ThemeTokens.bg-surface;
@@ -914,14 +977,14 @@ export component ClipListCard inherits Rectangle {
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
                         icon-source: LucideIcons.image;
-                        icon-size: 12px;
+                        icon-size: round(12.0 * ThemeTokens.ui-scale) * 1px;
                         icon-color: ThemeTokens.text-muted;
                     }
                 }
 
                 if root.item.kind == "color" : Rectangle {
-                    width: 14px;
-                    height: 14px;
+                    width: round(14.0 * ThemeTokens.ui-scale) * 1px;
+                    height: round(14.0 * ThemeTokens.ui-scale) * 1px;
                     y: (parent.height - self.height) / 2;
                     border-radius: 4px;
                     background: root.item.color-swatch;
@@ -932,23 +995,23 @@ export component ClipListCard inherits Rectangle {
                 if root.item.kind != "image" && root.item.kind != "color" : VectorIcon {
                     y: (parent.height - self.height) / 2;
                     icon-source: root.item.kind == "files" ? LucideIcons.folder-open : LucideIcons.file-text;
-                    icon-size: 14px;
+                    icon-size: round(14.0 * ThemeTokens.ui-scale) * 1px;
                     icon-color: ThemeTokens.text-secondary;
                 }
 
                 if root.item.queue-badge != "" : Rectangle {
-                    height: 18px;
+                    height: round(18.0 * ThemeTokens.ui-scale) * 1px;
                     y: (parent.height - self.height) / 2;
-                    border-radius: 9px;
+                    border-radius: self.height / 2;
                     background: ThemeTokens.accent;
                     HorizontalLayout {
-                        padding-left: 5px;
-                        padding-right: 5px;
+                        padding-left: round(5.0 * ThemeTokens.ui-scale) * 1px;
+                        padding-right: round(5.0 * ThemeTokens.ui-scale) * 1px;
                         alignment: center;
                         Text {
                             text: root.item.queue-badge;
                             font-family: ThemeTokens.mono-font-family;
-                            font-size: 12px;
+                            font-size: ThemeTokens.font-caption;
                             font-weight: 700;
                             color: ThemeTokens.text-on-accent;
                             vertical-alignment: center;
@@ -957,7 +1020,7 @@ export component ClipListCard inherits Rectangle {
                 }
             }
 
-            // 单行省略号内容摘要（严格 12px / font-weight 500 守住字号字重底线）
+            // 单行省略号内容摘要（严格 >= 12px / font-weight 500 守住字号字重底线）
             Rectangle {
                 horizontal-stretch: 1;
                 min-width: 0px;
@@ -974,7 +1037,7 @@ export component ClipListCard inherits Rectangle {
                         horizontal-stretch: 0;
                         text: root.item.color-hex;
                         font-family: ThemeTokens.mono-font-family;
-                        font-size: 12px;
+                        font-size: ThemeTokens.font-caption;
                         font-weight: 650;
                         color: ThemeTokens.text-primary;
                         vertical-alignment: center;
@@ -984,7 +1047,7 @@ export component ClipListCard inherits Rectangle {
                         min-width: 0px;
                         text: root.item.single-line-preview;
                         font-family: ThemeTokens.mono-font-family;
-                        font-size: 12px;
+                        font-size: ThemeTokens.font-caption;
                         font-weight: 500;
                         color: ThemeTokens.text-secondary;
                         vertical-alignment: center;
@@ -996,7 +1059,7 @@ export component ClipListCard inherits Rectangle {
                     width: 100%;
                     height: 100%;
                     text: root.item.single-line-preview;
-                    font-size: 12px;
+                    font-size: ThemeTokens.font-caption;
                     font-weight: 500;
                     color: ThemeTokens.text-primary;
                     vertical-alignment: center;
@@ -1014,14 +1077,14 @@ export component ClipListCard inherits Rectangle {
                 if root.item.pinned : VectorIcon {
                     y: (parent.height - self.height) / 2;
                     icon-source: LucideIcons.pin;
-                    icon-size: 12px;
+                    icon-size: round(12.0 * ThemeTokens.ui-scale) * 1px;
                     icon-color: ThemeTokens.accent;
                 }
 
                 Text {
                     text: root.item.meta-right;
                     font-family: ThemeTokens.mono-font-family;
-                    font-size: 12px;
+                    font-size: ThemeTokens.font-caption;
                     font-weight: 500;
                     color: ThemeTokens.text-secondary;
                     vertical-alignment: center;
@@ -1038,39 +1101,48 @@ export component ClipListCard inherits Rectangle {
             y: root.is-compact
                 ? (parent.height - self.height) / 2
                 : (root.is-standard ? 4px : 5px);
-            height: root.is-compact ? 22px : 24px;
+            height: round((root.is-compact ? 22.0 : 24.0) * ThemeTokens.ui-scale) * 1px;
             width: inline-actions-row.preferred-width + 4px;
             border-radius: root.is-compact ? 6px : 7px;
             background: root.item.selected ? ThemeTokens.bg-elevated : ThemeTokens.card-hover;
             border-width: 1px;
             border-color: root.item.selected ? ThemeTokens.card-active-border : ThemeTokens.border-subtle;
 
-            // 底层拦截器：吃掉按钮间隙内的点击，防止穿透到底层卡片误触发粘贴或拖放
+            // 底层拦截器：吃掉按钮间隙内的左键点击防误触粘贴，右键仍照常唤起当前卡片菜单
             inline-bar-ta := TouchArea {
                 enabled: card-box.show-inline-actions;
                 width: 100%;
                 height: 100%;
                 mouse-cursor: default;
+                pointer-event(ev) => {
+                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                        root.card-context-menu(
+                            root.item.index,
+                            self.absolute-position.x + self.mouse-x,
+                            self.absolute-position.y + self.mouse-y
+                        );
+                    }
+                }
             }
 
             inline-actions-row := HorizontalLayout {
                 x: 2px;
                 y: (parent.height - self.height) / 2;
-                height: 20px;
+                height: round(20.0 * ThemeTokens.ui-scale) * 1px;
                 spacing: 2px;
                 alignment: center;
 
                 // 1. 仅复制
                 Rectangle {
-                    width: 22px;
-                    height: 20px;
+                    width: round(22.0 * ThemeTokens.ui-scale) * 1px;
+                    height: round(20.0 * ThemeTokens.ui-scale) * 1px;
                     border-radius: 5px;
                     background: act-copy-ta.has-hover ? ThemeTokens.pill-hover : transparent;
                     VectorIcon {
-                        x: 4px;
-                        y: 3px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
                         icon-source: LucideIcons.copy;
-                        icon-size: 13px;
+                        icon-size: round(13.0 * ThemeTokens.ui-scale) * 1px;
                         icon-color: act-copy-ta.has-hover ? ThemeTokens.text-primary : ThemeTokens.text-secondary;
                     }
                     act-copy-ta := TouchArea {
@@ -1090,51 +1162,55 @@ export component ClipListCard inherits Rectangle {
                     }
                 }
 
-                // 2. 贴图到屏幕（仅图片条目显示）
+                // 2. 贴图到桌面（图片 / 文本 / 色值全类型支持）
                 Rectangle {
-                    visible: root.item.kind == "image";
-                    width: root.item.kind == "image" ? 22px : 0px;
-                    height: 20px;
+                    property <bool> can-pin-screen: root.item.kind == "image"
+                        || root.item.kind == "text"
+                        || root.item.kind == "color";
+                    visible: self.can-pin-screen;
+                    width: self.can-pin-screen ? round(22.0 * ThemeTokens.ui-scale) * 1px : 0px;
+                    height: round(20.0 * ThemeTokens.ui-scale) * 1px;
                     clip: true;
                     border-radius: 5px;
                     background: act-pin-img-ta.has-hover ? ThemeTokens.accent-soft-bg : transparent;
                     VectorIcon {
-                        x: 4px;
-                        y: 3px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
                         icon-source: LucideIcons.sticky-note;
-                        icon-size: 13px;
+                        icon-size: round(13.0 * ThemeTokens.ui-scale) * 1px;
                         icon-color: act-pin-img-ta.has-hover ? ThemeTokens.accent : ThemeTokens.text-secondary;
                     }
                     act-pin-img-ta := TouchArea {
-                        enabled: card-box.show-inline-actions && root.item.kind == "image";
+                        enabled: card-box.show-inline-actions
+                            && (root.item.kind == "image" || root.item.kind == "text" || root.item.kind == "color");
                         mouse-cursor: pointer;
                         changed has-hover => {
                             root.hover-tooltip(
-                                self.has-hover ? I18nStrings.action-pin-image : "",
+                                self.has-hover ? I18nStrings.action-pin-to-screen : "",
                                 self.absolute-position.x + self.width / 2,
                                 self.absolute-position.y + self.height + 6px
                             );
                         }
                         clicked => {
                             root.hover-tooltip("", 0px, 0px);
-                            root.card-inline-action(root.item.index, "pinImage");
+                            root.card-inline-action(root.item.index, "pinItem");
                         }
                     }
                 }
 
                 // 3. 置顶 / 取消置顶
                 Rectangle {
-                    width: 22px;
-                    height: 20px;
+                    width: round(22.0 * ThemeTokens.ui-scale) * 1px;
+                    height: round(20.0 * ThemeTokens.ui-scale) * 1px;
                     border-radius: 5px;
                     background: root.item.pinned
                         ? ThemeTokens.accent-soft-bg
                         : (act-pin-ta.has-hover ? ThemeTokens.pill-hover : transparent);
                     VectorIcon {
-                        x: 4px;
-                        y: 3px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
                         icon-source: root.item.pinned ? LucideIcons.pin-off : LucideIcons.pin;
-                        icon-size: 13px;
+                        icon-size: round(13.0 * ThemeTokens.ui-scale) * 1px;
                         icon-color: root.item.pinned
                             ? ThemeTokens.accent
                             : (act-pin-ta.has-hover ? ThemeTokens.accent : ThemeTokens.text-secondary);
@@ -1158,15 +1234,15 @@ export component ClipListCard inherits Rectangle {
 
                 // 4. 删除
                 Rectangle {
-                    width: 22px;
-                    height: 20px;
+                    width: round(22.0 * ThemeTokens.ui-scale) * 1px;
+                    height: round(20.0 * ThemeTokens.ui-scale) * 1px;
                     border-radius: 5px;
                     background: act-del-ta.has-hover ? ThemeTokens.danger-soft-bg : transparent;
                     VectorIcon {
-                        x: 4px;
-                        y: 3px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
                         icon-source: LucideIcons.trash;
-                        icon-size: 13px;
+                        icon-size: round(13.0 * ThemeTokens.ui-scale) * 1px;
                         icon-color: act-del-ta.has-hover ? ThemeTokens.danger : ThemeTokens.text-secondary;
                     }
                     act-del-ta := TouchArea {
@@ -1198,6 +1274,7 @@ export component ClipListPane inherits Rectangle {
     in property <bool> multi-select-active: false;
     in property <bool> single-click-paste: false;
     in property <bool> editing-active: false;
+    in property <bool> is-scrolling: false;
 
     callback card-pointer-down(int);
     callback card-clicked(int);
@@ -1206,21 +1283,73 @@ export component ClipListPane inherits Rectangle {
     callback card-drag-start(int) -> bool;
     callback card-context-menu(int, length, length);
     callback card-inline-action(int, string);
+    callback card-hover-changed(int, bool, length);
+    callback list-scrolled(int);
+    callback pane-interacted();
     callback hover-tooltip(string, length, length);
 
+    // 路线 B 模锚定虚拟池单一事实源几何参数（48 常驻槽位 + 顶部 2 行 overscan，彻底消除顶部条目闪烁）
+    property <length> row-h: root.list-density == "compact"
+        ? ThemeTokens.card-height-compact
+        : (root.list-density == "standard" ? ThemeTokens.card-height-standard : ThemeTokens.card-height-comfortable);
+    property <int> first-visible-row: max(0, floor(-list-view.content-y / max(1px, root.row-h)));
+    property <int> pool-start: max(0, self.first-visible-row - 2);
+
     public function scroll-to-row(idx: int) {
-        if (idx >= 0 && idx < root.items.length) {
-            list-view.ensure-row-visible(idx, ScrollBehavior.instant);
+        if (root.items.length == 0 || idx <= 0) {
+            list-view.content-y = 0px;
+            return;
+        }
+        let clamped-idx = clamp(idx, 0, root.items.length - 1);
+        let top-y = clamped-idx * root.row-h;
+        let bot-y = top-y + root.row-h;
+        let cur-top = -list-view.content-y;
+        let cur-bot = cur-top + list-view.height;
+        let max-scroll = max(0px, root.items.length * root.row-h - list-view.height);
+        if (top-y < cur-top || list-view.height <= root.row-h) {
+            list-view.content-y = -clamp(top-y, 0px, max-scroll);
+        } else if (bot-y > cur-bot) {
+            list-view.content-y = -clamp(bot-y - list-view.height, 0px, max-scroll);
+        } else if (cur-top > max-scroll) {
+            list-view.content-y = -max-scroll;
         }
     }
 
+    // 精确将窗口逻辑坐标映射为当前可见虚拟列表行号（跨条目无缝右键菜单切换的坐标基石）
+    public function row-at-window-point(gx: length, gy: length) -> int {
+        if (root.items.length == 0) {
+            return -1;
+        }
+        let lx = gx - list-view.absolute-position.x;
+        let ly = gy - list-view.absolute-position.y;
+        if (lx < 0px || lx > list-view.width || ly < 0px || ly > list-view.height) {
+            return -1;
+        }
+        let idx = floor((ly - list-view.content-y) / max(1px, root.row-h));
+        if (idx >= 0 && idx < root.items.length) {
+            return idx;
+        }
+        return -1;
+    }
+
     background: transparent;
+
+    // 列表空白区轻触归焦热区（置于 Flickable 底层，点击卡片下方空白或空态区时把 Slint 焦点归还给 root key-scope）
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.pane-interacted();
+            }
+        }
+    }
 
     if root.loading && root.items.length == 0 : Text {
         width: 100%;
         height: 100%;
         text: I18nStrings.loading;
-        font-size: 13px;
+        font-size: ThemeTokens.font-body;
         font-weight: 500;
         color: ThemeTokens.text-secondary;
         horizontal-alignment: center;
@@ -1236,7 +1365,7 @@ export component ClipListPane inherits Rectangle {
             width: parent.width - 48px;
             height: 100%;
             text: I18nStrings.empty-hint;
-            font-size: 13px;
+            font-size: ThemeTokens.font-body;
             font-weight: 500;
             color: ThemeTokens.text-secondary;
             wrap: word-wrap;
@@ -1245,22 +1374,34 @@ export component ClipListPane inherits Rectangle {
         }
     }
 
-    // Slint 原生真虚拟滚动 ListView：仅实例化当前视口可见卡片，500~5000 条 0 卡顿！
-    list-view := ListView {
-        x: 10px;
+    // 路线 B：原生 Flickable + 48 槽位模锚定常驻虚拟池（上下各 2 行 overscan）
+    // 彻底绕开 Slint ListView 顶部 extra_above=0 即毁即建机制：同一逻辑行穿越视口全程恒定绑定同一物理槽位，0 重建、0 闪烁！
+    list-view := Flickable {
+        x: ThemeTokens.is-rtl ? 4px : 10px;
         y: 4px;
-        width: parent.width - 12px;
-        height: parent.height - 8px;
+        width: max(160px, parent.width - 14px);
+        height: max(32px, parent.height - 8px);
         visible: root.items.length > 0;
+        interactive: true;
+        mouse-drag-pan-enabled: false;
+        content-width: self.width;
+        content-height: max(self.height, root.items.length * root.row-h);
+        changed content-y => { root.list-scrolled(root.first-visible-row); }
 
-        for item in root.items : ClipListCard {
-            width: list-view.visible-width;
-            item: item;
+        for slot-idx in 48 : ClipListCard {
+            property <int> bound-row: root.pool-start + mod(slot-idx - mod(root.pool-start, 48) + 48, 48);
+            property <bool> slot-active: self.bound-row >= 0 && self.bound-row < root.items.length;
+            x: 0px;
+            y: self.slot-active ? (self.bound-row * root.row-h) : -10000px;
+            width: list-view.width;
+            visible: self.slot-active;
+            item: root.items[self.bound-row];
             list-density: root.list-density;
             show-checkbox: root.show-checkbox;
             multi-select-active: root.multi-select-active;
             single-click-paste: root.single-click-paste;
             editing-active: root.editing-active;
+            is-scrolling: root.is-scrolling;
             card-pointer-down(i) => { root.card-pointer-down(i); }
             card-clicked(i) => { root.card-clicked(i); }
             card-double-clicked(i) => { root.card-double-clicked(i); }
@@ -1268,7 +1409,119 @@ export component ClipListPane inherits Rectangle {
             card-drag-start(i) => { root.card-drag-start(i); }
             card-context-menu(i, gx, gy) => { root.card-context-menu(i, gx, gy); }
             card-inline-action(i, act) => { root.card-inline-action(i, act); }
+            card-hover-changed(i, hov, cy) => { root.card-hover-changed(i, hov, cy); }
             hover-tooltip(t, tx, ty) => { root.hover-tooltip(t, tx, ty); }
+        }
+    }
+
+    // 列表顶边 8px 柔和渐隐遮罩（仅向下滚离顶部时渐显，柔和过渡滚动卡片顶边裁切线，纯视觉穿透零阻挡）
+    if root.items.length > 0 && -list-view.content-y > 2px : Rectangle {
+        x: ThemeTokens.is-rtl ? (list-view.x + 14px) : list-view.x;
+        y: list-view.y;
+        width: max(0px, list-view.width - 14px);
+        height: 8px;
+        background: @linear-gradient(180deg, ThemeTokens.bg-base 0%, ThemeTokens.bg-base.with-alpha(0.0) 100%);
+    }
+
+    // 现代三态独立自绘滚动条（常态 5px 清晰圆角条 -> 14px 专属热区悬停/拖拽平滑加宽至 8px，最小滑块 >= 36px，
+    // 支持点击轨道即刻跳转并顺势跟手拖拽、热区内滚轮直通，且与中间 col-resize 分栏线保留 4px 呼吸隔离区）
+    list-scrollbar := Rectangle {
+        property <length> max-scroll: max(0px, list-view.content-height - list-view.height);
+        property <bool> has-overflow: root.items.length > 0 && self.max-scroll > 1px;
+        property <length> track-pad-y: 3px;
+        property <length> track-h: max(1px, self.height - self.track-pad-y * 2);
+        property <length> thumb-h: self.has-overflow
+            ? min(
+                self.track-h,
+                max(36px, self.track-h * (list-view.height / max(1px, list-view.content-height)))
+            )
+            : 0px;
+        property <length> thumb-travel: max(1px, self.track-h - self.thumb-h);
+        property <float> scroll-ratio: self.has-overflow
+            ? clamp(-list-view.content-y / max(1px, self.max-scroll), 0.0, 1.0)
+            : 0.0;
+        property <length> thumb-y: self.track-pad-y + self.thumb-travel * self.scroll-ratio;
+        property <bool> expanded: sb-ta.has-hover || sb-ta.pressed;
+        property <length> thumb-w: self.expanded ? 8px : 5px;
+
+        visible: self.has-overflow;
+        x: ThemeTokens.is-rtl ? list-view.x : (list-view.x + list-view.width - 14px);
+        y: list-view.y;
+        width: 14px;
+        height: list-view.height;
+        border-radius: 7px;
+        background: self.expanded ? ThemeTokens.scrollbar-track-hover : transparent;
+        animate background { duration: 130ms; }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: parent.thumb-y;
+            width: parent.thumb-w;
+            height: parent.thumb-h;
+            border-radius: self.width / 2;
+            background: sb-ta.pressed
+                ? ThemeTokens.scrollbar-thumb-active
+                : (sb-ta.has-hover ? ThemeTokens.scrollbar-thumb-hover : ThemeTokens.scrollbar-thumb);
+            animate width { duration: 130ms; easing: ease-out; }
+            animate background { duration: 130ms; }
+        }
+
+        sb-ta := TouchArea {
+            width: 100%;
+            height: 100%;
+            mouse-cursor: self.pressed ? grabbing : pointer;
+            property <length> drag-anchor-y: 0px;
+            property <length> drag-anchor-offset: 0px;
+            property <length> drag-anchor-max: 0px;
+
+            pointer-event(ev) => {
+                if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                    root.pane-interacted();
+                    let in-thumb = self.mouse-y >= list-scrollbar.thumb-y
+                        && self.mouse-y <= list-scrollbar.thumb-y + list-scrollbar.thumb-h;
+                    if (!in-thumb && list-scrollbar.max-scroll > 0px) {
+                        let jump-ratio = clamp(
+                            (self.mouse-y - list-scrollbar.track-pad-y - list-scrollbar.thumb-h / 2)
+                                / list-scrollbar.thumb-travel,
+                            0.0,
+                            1.0
+                        );
+                        list-view.content-y = -(list-scrollbar.max-scroll * jump-ratio);
+                    }
+                    self.drag-anchor-y = self.mouse-y;
+                    self.drag-anchor-offset = -list-view.content-y;
+                    self.drag-anchor-max = list-scrollbar.max-scroll;
+                }
+            }
+
+            moved => {
+                if (self.pressed && list-scrollbar.max-scroll > 0px) {
+                    if (self.drag-anchor-max != list-scrollbar.max-scroll) {
+                        self.drag-anchor-y = self.mouse-y;
+                        self.drag-anchor-offset = -list-view.content-y;
+                        self.drag-anchor-max = list-scrollbar.max-scroll;
+                    }
+                    let dy = self.mouse-y - self.drag-anchor-y;
+                    let next-offset = clamp(
+                        self.drag-anchor-offset + dy * (list-scrollbar.max-scroll / list-scrollbar.thumb-travel),
+                        0px,
+                        list-scrollbar.max-scroll
+                    );
+                    list-view.content-y = -next-offset;
+                }
+            }
+
+            scroll-event(ev) => {
+                if (ev.delta-y != 0px && list-scrollbar.max-scroll > 0px) {
+                    list-view.content-y = clamp(
+                        list-view.content-y + ev.delta-y,
+                        -list-scrollbar.max-scroll,
+                        0px
+                    );
+                    return accept;
+                }
+                reject
+            }
         }
     }
 }

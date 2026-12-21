@@ -225,8 +225,22 @@ public:
     /// 获取全部多显示器合并后的真实物理边界
     static RECT getVirtualScreenPhysicalBounds();
 
-    /// 获取指定窗口的 DPI 缩放比例 (例如 125% DPI 时返回 1.25)
+    /// 获取指定窗口的物理 DPI 缩放比例 (例如 125% DPI 时返回 1.25；截图 1:1 坐标映射始终使用本函数)
     static float getDpiScale(HWND hwnd = nullptr);
+
+    /// 设置/查询全局界面视觉缩放偏好（SSOT：`/general/uiScale`，"auto" 或 "85".."150"）
+    static void setUiScalePreference(const std::string& pref);
+    static std::string getUiScalePreference();
+
+    /// 解析指定窗口/显示器上的用户界面缩放乘数（"auto" 时依高分屏分辨率与系统 DPI 自适应，范围 [0.85, 1.50]）
+    static float getUserUiScaleMultiplier(HWND hwnd = nullptr);
+    static float getUserUiScaleMultiplierForMonitor(HMONITOR monitor);
+
+    /// 获取全栈统一视觉 UI 缩放倍率（= 物理 DPI 缩放 * 用户界面缩放乘数，供全部原生 D2D 工具栏/菜单/HUD 消费）
+    static float getUiScale(HWND hwnd = nullptr);
+    static float getUiScaleForMonitor(HMONITOR monitor);
+    static float getUiScaleForDpi(unsigned dpi, HMONITOR monitor = nullptr);
+    static float getUiScaleAtPoint(POINT screenPt);
 
     /// 零隐私防截策略 (Zero WDA_EXCLUDEFROMCAPTURE)：
     /// 保证 Tools3000 所有 UI 均支持被截图抓取，显式设置 WDA_NONE
@@ -380,6 +394,36 @@ public:
     /// 离线快速校验目标二进制文件是否具备有效的 Authenticode 数字签名
     static bool hasValidAuthenticodeSignature(const std::filesystem::path& filePath);
 
+    /// 判断 WinVerifyTrust 返回值是否仅因根证书/主题未被系统信任导致（严禁放行篡改、未签名、过期、吊销或显式不信任）
+    static bool isUntrustedRootOnlyTrustStatus(long trustStatus);
+
+    /// 独立复核 PE 内嵌 Authenticode 签名与内容摘要：验证 PKCS#7 密码学签名有效，且 PE 真实内容摘要与
+    /// SPC_INDIRECT_DATA_CONTENT 中声明的强摘要（SHA-256/384/512）100% 字节级一致
+    static bool verifyAuthenticodeFileDigest(const std::filesystem::path& filePath);
+
+    /// 提取 PE 内嵌 Authenticode 叶签名者证书的 64 位小写 SHA-256 指纹（同步验证 PKCS#7 签名与 PE 内容摘要有效，失败返回空串）
+    static std::string getAuthenticodeSignerSha256(const std::filesystem::path& filePath);
+
+    /// Authenticode 签名校验结构化诊断结果（用于排障日志与回归断言）
+    struct AuthenticodeVerifyDiagnostics {
+        bool ok = false;
+        long targetStatus = 0;
+        long hostStatus = 0;
+        std::string targetThumbPrefix;
+        std::string hostThumbPrefix;
+        std::string reason;
+    };
+
+    /// 校验目标可执行文件签名并返回结构化诊断结果（含目标/宿主 WinVerifyTrust 状态码、叶证书 SHA-256 前 8 位前缀与判定原因）
+    static AuthenticodeVerifyDiagnostics verifyTrustedOrMatchingAuthenticodeSignature(
+        const std::filesystem::path& filePath,
+        const std::filesystem::path& referenceHostPath = {});
+
+    /// 校验目标可执行文件签名：系统受信任 CA 签名直接放行；过渡自签态下仅当 PE 摘要完整无篡改且叶签名者 SHA-256 与运行宿主一致时放行（严禁降级公信签宿主）
+    static bool hasTrustedOrMatchingAuthenticodeSignature(
+        const std::filesystem::path& filePath,
+        const std::filesystem::path& referenceHostPath = {});
+
     struct WindowProcessQuery {
         bool queryLimitedOk = false;
         bool queryInformationOk = false;
@@ -436,6 +480,9 @@ public:
 
     /// 获取当前活动资源管理器（Explorer）或桌面所选中的文件/文件夹完整物理路径（含跨进程 IShellWindows COM 查询，严禁在 WH_KEYBOARD_LL 内同步调用）
     static std::optional<std::wstring> getSelectedExplorerFile();
+
+    /// 判定给定可执行文件名/路径是否属于异步读取或分步写入剪贴板的 IM 客户端（微信/企微/QQ/TIM/钉钉/飞书等）
+    static bool isLateClipboardProcessName(std::wstring_view exeFileName) noexcept;
 
     /// 自动捕获当前选中的文本（释放多余修饰键后发送 Ctrl+C 并校验剪贴板序列号；若未产生新复制则返回空串，绝不泄露原有剪贴板隐私）
     static std::string captureSelectedText();
@@ -587,6 +634,13 @@ public:
 
     /// 应急输入状态自愈与清理：强制释放鼠标捕获、解除光标裁剪并使用 VK_F24 中立脉冲安全释放被卡住的修饰键
     static void emergencyFlushInputState() noexcept;
+
+    /// 构造零剪贴板污染的 Unicode SendInput 键入序列（UTF-16 逐码元 KEYEVENTF_UNICODE，
+    /// 统一归一化 CRLF/CR/LF 换行为 VK_RETURN 或 Shift+Enter，全量打标内部输入标签防自回环）
+    static std::vector<INPUT> buildUnicodeTypeInputs(std::wstring_view wtext, bool shiftEnterForNewline = false);
+
+    /// 通过 Win32 SendInput + KEYEVENTF_UNICODE 直接向当前焦点窗口键入 UTF-8 文本（零剪贴板污染）
+    static bool typeUnicodeText(std::string_view utf8Text, bool shiftEnterForNewline = false);
 
     /// 清理任意 UTF-8 字节串中的孤立续字节与非法多字节序列（替换为 U+FFFD），确保可安全传入 nlohmann::json::dump()
     static std::string sanitizeUtf8(std::string_view input);

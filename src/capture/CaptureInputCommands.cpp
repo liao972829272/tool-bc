@@ -2,6 +2,7 @@
 // CaptureInputCommands.cpp — 截图工具栏命令执行与下拉菜单提交子模块
 // ─────────────────────────────────────────────────────────────────────────────
 
+#include "capture/CaptureBindings.h"
 #include <algorithm>
 #include "core/i18n/UiI18n.h"
 #include "capture/CaptureFeedbackSound.h"
@@ -19,6 +20,7 @@
 #include "capture/ShortcutHintOverlay.h"
 #include "capture/CornerRadiusHelper.h"
 #include "capture/CaptureToolbarLayout.h"
+#include "capture/CaptureToolbarCustomizer.h"
 #include "capture/CaptureToolbarAccessibility.h"
 #include "capture/CaptureInteractionPolicy.h"
 #include "capture/CaptureShortcutPolicy.h"
@@ -32,6 +34,7 @@
 #include "capture/MarkupArrowGeometry.h"
 #include "capture/MarkupCurvedText.h"
 #include "capture/CaptureMarkupPreferences.h"
+#include "capture/CaptureFilenameTemplate.h"
 #include "capture/WatermarkRenderer.h"
 #include "capture/TextAnnotationHelper.h"
 #include "ocr/OcrEngine.h"
@@ -59,13 +62,28 @@ namespace tools3000::capture {
 
 using namespace input_detail;
 
-void CaptureInput::executeToolbarCommand(const ToolbarButton& button) {
+void CaptureInput::executeToolbarCommand(const ToolbarButton& button, bool pointerClick) {
     // CaptureInput only receives window messages on the overlay UI thread. The
     // announcement therefore never calls UIA/Win32 from a hook or worker
     // thread, and remains invisible to sighted users.
     tools3000::core::accessibility::announceOverlay(
         m_hwnd, toolbarButtonAccessibleName(button));
 
+    if (button.command == ToolbarCommand::StartCollage) {
+        if (m_state->canStartCollage()) startCollage(nullptr);
+        return;
+    }
+    // Opening the menu must not commit a partially drawn line or deselect the active object.
+    if (button.command == ToolbarCommand::ToggleToolbarCustomizer) {
+        if (m_state->toolbarCustomizer.visible) closeToolbarCustomizerPopover(*m_state);
+        else {
+            closeAllCapturePopups(*m_state, false);
+            const auto surf = m_state->toolbarLayoutSurface;
+            openToolbarCustomizerPopover(*m_state, button.rect, surf, &m_state->toolbarLayoutViewport, true);
+        }
+        if (m_renderer) m_renderer->invalidate();
+        return;
+    }
     if (m_state->isDrawingMultiPointLine) {
         const bool keepMultiPointAlive =
             (button.command == ToolbarCommand::SelectColor ||
@@ -114,6 +132,7 @@ void CaptureInput::executeToolbarCommand(const ToolbarButton& button) {
         button.command != ToolbarCommand::ToggleEndCapDropdown &&
         button.command != ToolbarCommand::SelectEndCap &&
         button.command != ToolbarCommand::SelectMosaicType &&
+        button.command != ToolbarCommand::ToggleEffectBrushMode &&
         button.command != ToolbarCommand::SelectTextMarkupMode &&
         button.command != ToolbarCommand::ToggleNumberShape &&
         button.command != ToolbarCommand::ToggleNumberFormatDropdown &&
@@ -124,6 +143,7 @@ void CaptureInput::executeToolbarCommand(const ToolbarButton& button) {
         button.command != ToolbarCommand::ToggleMagnifierCalloutStyleDropdown &&
         button.command != ToolbarCommand::ResetNumberCounter &&
         button.command != ToolbarCommand::ToggleBeautyShell &&
+        button.command != ToolbarCommand::ToggleCaptureWatermark &&
         button.command != ToolbarCommand::CycleBeautyStyle &&
         button.command != ToolbarCommand::CycleBeautyMacTheme &&
         button.command != ToolbarCommand::CycleBeautyBg &&
@@ -1123,6 +1143,20 @@ void CaptureInput::executeToolbarCommand(const ToolbarButton& button) {
         }
 
         case ToolbarCommand::CycleStrokeWidth: {
+            const auto spType = resolveStylePopoverForButton(button, *m_state);
+            if (spType != StylePopoverType::None) {
+                if (m_state->stylePopover.type == spType) {
+                    closeStylePopover(*m_state);
+                    m_state->hoverMenu.active = false;
+                    m_state->hoverMenu.openedByHover = false;
+                } else {
+                    triggerHoverExpandableButton(button, false);
+                    return;
+                }
+                m_state->toolbarLayoutValid = false;
+                m_renderer->invalidate();
+                break;
+            }
             if (m_state->sliderPopup.type == SliderPopupType::StrokeWidth ||
                 m_state->sliderPopup.type == SliderPopupType::MosaicBlockSize ||
                 m_state->sliderPopup.type == SliderPopupType::TextFontSize) {
@@ -1133,6 +1167,19 @@ void CaptureInput::executeToolbarCommand(const ToolbarButton& button) {
                 triggerHoverExpandableButton(button, false);
                 return;
             }
+            m_state->toolbarLayoutValid = false;
+            m_renderer->invalidate();
+            break;
+        }
+
+        case ToolbarCommand::ToggleEffectBrushMode: {
+            const bool wantFreehand = (button.intParam != 0);
+            m_state->effectFreehandMode = wantFreehand;
+            const bool zh = tools3000::core::isUiLanguageChinese();
+            m_state->loupeToastUntil = GetTickCount() + 1300;
+            m_state->loupeToastMessage = wantFreehand
+                ? tools3000::core::trWCstrFor(zh, L"已切换为自由画笔涂抹", L"Switched to Freehand Brush")
+                : tools3000::core::trWCstrFor(zh, L"已切换为矩形框选", L"Switched to Rectangle Box");
             m_state->toolbarLayoutValid = false;
             m_renderer->invalidate();
             break;
@@ -1289,6 +1336,7 @@ void CaptureInput::executeToolbarCommand(const ToolbarButton& button) {
                 case ArrowStyle::Tech:
                 case ArrowStyle::SweepFade:
                 case ArrowStyle::CubicRibbon:
+                case ArrowStyle::HollowTapered:
                     m_state->currentStartCap = LineCapStyle::None;
                     m_state->currentEndCap = LineCapStyle::StealthArrow;
                     break;
@@ -1332,6 +1380,9 @@ void CaptureInput::executeToolbarCommand(const ToolbarButton& button) {
                             m_state->activeElement->endPt
                         };
                     }
+                } else if (m_state->currentArrowStyle == ArrowStyle::HollowTapered) {
+                    m_state->activeElement->smoothCurve = false;
+                    m_state->activeElement->penPoints.clear();
                 } else if (m_state->activeElement->penPoints.size() == 4) {
                     m_state->activeElement->penPoints.clear();
                 }
@@ -1486,6 +1537,7 @@ void CaptureInput::executeToolbarCommand(const ToolbarButton& button) {
 
         case ToolbarCommand::ToggleBeautyShell: {
             m_state->beautyShell.enabled = !m_state->beautyShell.enabled;
+            if (m_state->beautyShell.enabled) m_state->isMarkupToolActive = false;
             tools3000::core::ConfigManager::instance().set<bool>(
                 "/capture/beautyShellEnabled", m_state->beautyShell.enabled);
             if (!m_state->beautyShell.enabled &&
@@ -1905,7 +1957,7 @@ void CaptureInput::executeToolbarCommand(const ToolbarButton& button) {
 
                 cv::Mat cropped;
                 if (m_state->markup.elementCount() > 0) cropped = m_state->markup.getCompositeImage();
-                else cropped = cropMarkupBase(m_state->frozenScreen, cv::Rect(x1, y1, w, h));
+                else cropped = cropOffsetMarkupBase(m_state->activeBaseImage(), m_state->activeBaseOrigin(), cv::Rect(x1, y1, w, h));
 
                 int offsetX = GetSystemMetrics(SM_XVIRTUALSCREEN);
                 int offsetY = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -1945,7 +1997,7 @@ void CaptureInput::executeToolbarCommand(const ToolbarButton& button) {
 
                 cv::Mat cropped;
                 if (m_state->markup.elementCount() > 0) cropped = m_state->markup.getCompositeImage();
-                else cropped = cropMarkupBase(m_state->frozenScreen, cv::Rect(x1, y1, w, h));
+                else cropped = cropOffsetMarkupBase(m_state->activeBaseImage(), m_state->activeBaseOrigin(), cv::Rect(x1, y1, w, h));
 
                 int offsetX = GetSystemMetrics(SM_XVIRTUALSCREEN);
                 int offsetY = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -2028,20 +2080,39 @@ void CaptureInput::executeToolbarCommand(const ToolbarButton& button) {
             int padX = (cropped.cols > reg.width && reg.width > 0) ? (cropped.cols - reg.width) / 2 : 0;
             int padY = (cropped.rows > reg.height && reg.height > 0) ? (cropped.rows - reg.height) / 2 : 0;
 
+            const bool cfgCopyToClipboard =
+                tools3000::core::ConfigManager::instance().get<bool>("/capture/copyToClipboard", true);
+            const bool cfgSaveToFile =
+                tools3000::core::ConfigManager::instance().get<bool>("/capture/saveToFile", true);
+
             // 若用户开启「自动复制到剪贴板」，优先写入剪贴板并复用单次极速 PNG 字节流给历史记录，避免二次编码卡顿
             std::vector<uint8_t> pinSharedPng;
-            if (tools3000::core::ConfigManager::instance().get<bool>("/capture/copyToClipboard", true)) {
+            if (cfgCopyToClipboard) {
                 const cv::Mat clipboardCopy = WatermarkRenderer::applyGlobalCaptureWatermarkIfEnabled(cropped);
                 if (!clipboardCopy.empty()) {
                     cv::imencode(".png", clipboardCopy, pinSharedPng, {cv::IMWRITE_PNG_COMPRESSION, 1});
                 }
                 const std::vector<uint8_t>* preEncoded = pinSharedPng.empty() ? nullptr : &pinSharedPng;
-                ClipboardUtils::copyImageToClipboard(clipboardCopy, L"", nullptr, &reg, padX, padY, preEncoded);
+                const bool pinCopiedOk =
+                    ClipboardUtils::copyImageToClipboard(clipboardCopy, L"", nullptr, &reg, padX, padY, preEncoded);
+                if (!pinCopiedOk) {
+                    LOG_WARN("CaptureInputCommands: pin auto-copy to clipboard failed; scheduling background retry");
+                    ScreenCapture::instance().scheduleClipboardCopyRetry(
+                        clipboardCopy, L"", &reg, padX, padY, pinSharedPng,
+                        /*recordedHistory=*/(cfgCopyToClipboard || cfgSaveToFile),
+                        /*emitSuccessToast=*/false);
+                }
                 if (clipboardCopy.data != cropped.data) {
                     pinSharedPng.clear();
                 }
             }
-            CaptureHistory::instance().push(cropped, reg, "", pinSharedPng.empty() ? nullptr : &pinSharedPng);
+            // 规则 A（方案 B2）：当「自动复制」与「自动保存」双关时，桌面贴图保持临时悬浮态，不偷偷记入截图历史
+            if (cfgCopyToClipboard || cfgSaveToFile) {
+                CaptureHistory::instance().push(
+                    cropped, reg, "",
+                    pinSharedPng.empty() ? nullptr : &pinSharedPng,
+                    m_state->sourceApp, m_state->sourceWindowTitle);
+            }
 
             // 计算智能贴图坐标（原位对齐并避让重叠）
             POINT spawnPos = PinWindow::calculateSmartSpawnPosition(cropped.cols, cropped.rows, nullptr, &reg, padX, padY);
@@ -2055,41 +2126,26 @@ void CaptureInput::executeToolbarCommand(const ToolbarButton& button) {
             break;
         }
 
+        case ToolbarCommand::ToggleCaptureWatermark: {
+            const bool zh = tools3000::core::isUiLanguageChinese();
+            const auto wmCfg = WatermarkRenderer::loadGlobalCaptureConfig();
+            m_state->loupeToastUntil = GetTickCount() + 1500;
+            if (wmCfg.policyForced) { m_state->loupeToastMessage = tools3000::core::trWCstrFor(zh, L"水印已由企业策略强制锁定", L"Watermark locked by policy"); break; }
+            const bool nextOn = !wmCfg.enabled;
+            tools3000::core::ConfigManager::instance().set<bool>("/capture/watermark/enabled", nextOn);
+            m_state->loupeToastMessage = nextOn ? tools3000::core::trWCstrFor(zh, L"截图水印: 已开启", L"Capture Watermark: On") : tools3000::core::trWCstrFor(zh, L"截图水印: 已关闭", L"Capture Watermark: Off");
+            break;
+        }
+
         case ToolbarCommand::ScrollCapture: {
-            int x1 = std::min(m_state->dragStart.x, m_state->dragEnd.x);
-            int y1 = std::min(m_state->dragStart.y, m_state->dragEnd.y);
-            int w = std::abs(m_state->dragEnd.x - m_state->dragStart.x);
-            int h = std::abs(m_state->dragEnd.y - m_state->dragStart.y);
-
-            int offsetX = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            int offsetY = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            RECT winRc{};
-            if (m_hwnd && IsWindow(m_hwnd) && GetWindowRect(m_hwnd, &winRc)) {
-                offsetX = winRc.left;
-                offsetY = winRc.top;
-            }
-
-            RECT capRect = {x1 + offsetX, y1 + offsetY, x1 + offsetX + w, y1 + offsetY + h};
-            if (!m_state->isLongImageMode() && !CaptureOverlay::instance().isEditingPinned()) {
-                CaptureRegionHistory::instance().record(capRect);
-            }
-
-            // 先关闭常规覆盖层与提示浮窗，长截图统一使用带硬件防截隔离的专属交互式控制台
-            ShortcutHintOverlay::instance().hide();
-            if (m_cancelCb) m_cancelCb();
-
-            ScrollCaptureOptions opts;
-            opts.captureRect = capRect;
-            opts.mode = ScrollMode::Auto;
-            opts.interactiveHoldAtBottom = true;
-            opts.isUiHotZone = [](POINT pt) {
-                return ScrollCaptureOverlay::instance().isPointInControlZone(pt);
-            };
-            ScrollCaptureOverlay::instance().show(capRect);
-            ScrollCapture::instance().start(opts);
-            if (!ScrollCapture::instance().isRunning()) {
-                ScrollCaptureOverlay::instance().hide();
-            }
+            // 彻底解绑与多区拼图冲突的 Ctrl 修饰键 (#383)：
+            // 默认单击按用户滚动模式偏好启动纵向长截图，悬停下拉菜单一键直选纵向自动 / 纵向手动 / 横向 / 全向；
+            // 仍保留不与拼图冲突的 Alt+点击 横向 / Shift+点击 全向 极客快捷手势。
+            const bool autoStart = tools3000::core::ConfigManager::instance().get<bool>("/capture/scrollAutoStart", true);
+            const auto mode = pointerClick && (GetKeyState(VK_SHIFT) & 0x8000) ? ScrollMode::FreePan :
+                              pointerClick && (GetKeyState(VK_MENU) & 0x8000) ? ScrollMode::Horizontal :
+                              (autoStart ? ScrollMode::Auto : ScrollMode::Manual);
+            launchScrollCaptureWithMode(mode);
             break;
         }
 
@@ -2111,7 +2167,9 @@ void CaptureInput::executeToolbarCommand(const ToolbarButton& button) {
             break;
 
         case ToolbarCommand::QuickSave:
-            triggerQuickSave();
+            if (resolveToolbarCompletionAction(button.command, false) == CaptureCompletionAction::SaveAs)
+                triggerSaveSelectionAs(m_hwnd);
+            else triggerQuickSave();
             break;
 
         case ToolbarCommand::Confirm:
@@ -2273,6 +2331,9 @@ void CaptureInput::triggerHoverExpandableButton(const ToolbarButton& btn, bool o
             case ToolbarCommand::RecordToggleSettingsMenu:
                 openDropdownMenu(DropdownType::RecordMoreSettings, btn.rect);
                 break;
+            case ToolbarCommand::ScrollCapture:
+                openDropdownMenu(DropdownType::ScrollCaptureMode, btn.rect);
+                break;
             case ToolbarCommand::RecordSelectMicSource: {
                 if (m_state->recordSetup.format == RecordFormat::GIF) return;
                 D2D1_RECT_F splitAnchor = btn.rect;
@@ -2319,7 +2380,8 @@ void CaptureInput::updateHoverMenuStateOnMouseMove(HWND hwnd, POINT pt, bool isA
     }
 
     auto& hm = m_state->hoverMenu;
-    const float scale = std::clamp(m_state->dpiScale > 0.0f ? m_state->dpiScale : 1.0f, 1.0f, 5.0f);
+    const float rawScale = (m_state->toolbarLayoutScale > 0.1f) ? m_state->toolbarLayoutScale : m_state->dpiScale;
+    const float scale = std::clamp(rawScale > 0.0f ? rawScale : 1.0f, 0.85f, 6.0f);
 
     // 1. 探测当前悬停的工具栏按钮（若按钮为多项二级菜单触发器，支持 95ms 防误扫展开或 0ms 跨菜单瞬切）
     ToolbarButton* hoveredBtn = hitTestToolbar(pt);
@@ -2412,7 +2474,8 @@ void CaptureInput::handleHoverMenuTimer(HWND hwnd) {
 
     auto& hm = m_state->hoverMenu;
     const POINT pt = m_state->currentCursor;
-    const float scale = std::clamp(m_state->dpiScale > 0.0f ? m_state->dpiScale : 1.0f, 1.0f, 5.0f);
+    const float rawScale = (m_state->toolbarLayoutScale > 0.1f) ? m_state->toolbarLayoutScale : m_state->dpiScale;
+    const float scale = std::clamp(rawScale > 0.0f ? rawScale : 1.0f, 0.85f, 6.0f);
 
     if (hm.pendingOpen) {
         hm.pendingOpen = false;
@@ -2505,11 +2568,17 @@ void CaptureInput::triggerSaveSelectionAs(HWND hwnd) {
         return;
     }
     const auto defaultExtension = extensionForFormat(m_state->options.format);
+    auto& cfg = tools3000::core::ConfigManager::instance();
+    const std::string extUtf8 = tools3000::core::WinUtils::wstringToUtf8(defaultExtension);
+    const std::string defNameUtf8 = formatSaveAsCaptureFilenameNow(
+        cfg.get<std::string>("/capture/saveAsFilenameTemplate", "Tools3000_{datetime}"),
+        cfg.get<std::string>("/capture/filenameTemplate", "Tools3000_{datetime}"),
+        "Tools3000", extUtf8);
     tools3000::core::FileDialogRequest req;
     req.mode = tools3000::core::FileDialogMode::SaveFile;
     req.ownerHwnd = hwnd;
     req.defaultExtension = defaultExtension;
-    req.defaultFileName = buildTimestampedCaptureFileName(L"Tools3000", defaultExtension);
+    req.defaultFileName = tools3000::core::WinUtils::utf8ToWstring(defNameUtf8);
     req.initialDirectory = resolveConfiguredCaptureSaveDirectory();
     req.initialFilterIndex = filterIndexForFormat(m_state->options.format);
     req.filters = {
@@ -2554,8 +2623,42 @@ void CaptureInput::openDropdownMenu(DropdownType type, const D2D1_RECT_F& anchor
     if (m_renderer) m_renderer->invalidate();
 }
 
+void CaptureInput::launchScrollCaptureWithMode(ScrollMode mode) {
+    if (!m_state) return;
+    int x1 = std::min(m_state->dragStart.x, m_state->dragEnd.x), y1 = std::min(m_state->dragStart.y, m_state->dragEnd.y);
+    int w = std::abs(m_state->dragEnd.x - m_state->dragStart.x), h = std::abs(m_state->dragEnd.y - m_state->dragStart.y);
+    int offsetX = GetSystemMetrics(SM_XVIRTUALSCREEN), offsetY = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    RECT winRc{};
+    if (m_hwnd && IsWindow(m_hwnd) && GetWindowRect(m_hwnd, &winRc)) { offsetX = winRc.left; offsetY = winRc.top; }
+    RECT capRect = {x1 + offsetX, y1 + offsetY, x1 + offsetX + w, y1 + offsetY + h};
+    if (!m_state->isLongImageMode() && !CaptureOverlay::instance().isEditingPinned()) CaptureRegionHistory::instance().record(capRect);
+    ShortcutHintOverlay::instance().hide();
+    if (m_cancelCb) m_cancelCb();
+    ScrollCaptureOptions opts; opts.captureRect = capRect; opts.mode = mode; opts.interactiveHoldAtBottom = true;
+    opts.isUiHotZone = [](POINT pt) { return ScrollCaptureOverlay::instance().isPointInControlZone(pt); };
+    ScrollCaptureOverlay::instance().show(capRect); ScrollCapture::instance().start(opts);
+    if (!ScrollCapture::instance().isRunning()) ScrollCaptureOverlay::instance().hide();
+}
+
 void CaptureInput::commitDropdownSelection(DropdownType type, int id) {
     if (!m_state) return;
+    if (type == DropdownType::ScrollCaptureMode) {
+        closeDropdownMenu(*m_state, false);
+        const ScrollMode chosen = (id == 11) ? ScrollMode::Manual :
+                                  (id == 12) ? ScrollMode::Horizontal :
+                                  (id == 13) ? ScrollMode::FreePan : ScrollMode::Auto;
+        launchScrollCaptureWithMode(chosen);
+        return;
+    }
+    if (type==DropdownType::RecordMoreSettings && id==9001) {
+        const auto r = m_state->primaryToolbarRect;
+        RECT anchor{LONG(r.left),LONG(r.top),LONG(r.right),LONG(r.bottom)};
+        MapWindowPoints(m_hwnd,nullptr,reinterpret_cast<POINT*>(&anchor),2);
+        closeDropdownMenu(*m_state,false);
+        m_renderer->invalidate();
+        bindings::open(m_hwnd,bindings::Scope::Record,anchor);
+        return;
+    }
     tools3000::capture::commitDropdownSelection(*m_state, type, id);
     if (m_renderer) {
         if ((type == DropdownType::MagnifierCalloutStyle ||

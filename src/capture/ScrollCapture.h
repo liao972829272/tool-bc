@@ -36,6 +36,24 @@ inline constexpr ULONG_PTR kScrollCaptureWheelExtraTag = 0x54335343u;
 enum class ScrollMode {
     Auto,       // 自动滚动 + 手动滚轮混合接管
     Manual,     // 纯手动逐帧触发
+    Horizontal, // 用户水平滚动，锁定垂直坐标
+    FreePan,    // 用户在二维画布上平移
+};
+
+/// 自动滚动速度三档预设（FastStone / PixPin 标配，支持采集期线程安全实时热切换）
+enum class ScrollSpeedPreset : std::uint8_t {
+    Slow = 0,   // 慢速（懒加载友好，适配公众号/小红书/Notion 等延迟出图网页）
+    Normal = 1, // 标准（默认黄金平衡）
+    Fast = 2,   // 快速（纯文档/代码/聊天极速扫屏）
+};
+
+/// 滚动速度档位对应的运行参数快照（纯策略值，支持离线单测）
+struct ScrollSpeedProfile {
+    int delayMs = 260;              // 每次滚轮后的基础等待毫秒数
+    int settleStepMs = 38;          // 运动沉降门禁探测间隔
+    int maxSettleSteps = 4;         // 运动沉降最大步数
+    double targetDeltaFrac = 0.38;  // 每步目标位移占动态可视高度比例
+    int maxWheelNotches = 5;        // 单步最大滚轮格数上限
 };
 
 /// 长截图运行期实时状态（供悬浮控制台 HUD 展示）
@@ -73,6 +91,8 @@ struct ScrollCaptureOptions {
     // and permission failures deterministic; it is never created implicitly.
     std::filesystem::path stagingDirectory;
     int overlapPercent = 20;        // 兜底默认重叠区域百分比
+    bool manualBackgroundPolling = true; // 纵向手动模式下自动起 30Hz 后台抓帧线程紧跟用户滚轮/方向键（仅纯同步单步 memory 单测跳过）
+    bool forceManualPollForMemoryTest = false; // 仅供单元测试在 memory 后端上验证 Manual 后台抓帧线程
     RECT captureRect{};             // 截图区域（屏幕物理坐标）
     // 判断指定屏幕坐标是否位于悬浮控制台热区（解耦 UI 层，避免反向依赖与光标抢夺）
     std::function<bool(POINT)> isUiHotZone;
@@ -164,6 +184,11 @@ public:
     /// 查询运行状态与实时尺寸统计
     bool isRunning() const { return m_running.load(std::memory_order_acquire); }
     bool isAutoScrolling() const { return m_autoScrolling.load(std::memory_order_acquire); }
+    ScrollMode mode() const { return m_mode.load(std::memory_order_acquire); }
+    bool isPanCapture() const {
+        const auto current = mode();
+        return current == ScrollMode::Horizontal || current == ScrollMode::FreePan;
+    }
     ScrollRuntimeState runtimeState() const { return m_runtimeState.load(std::memory_order_acquire); }
     int currentFrameCount() const { return m_frameCount.load(std::memory_order_acquire); }
     std::uint64_t lastScrollTooFastTickMs() const noexcept { return m_lastTooFastTickMs.load(std::memory_order_acquire); }
@@ -171,8 +196,27 @@ public:
     bool wasPausedByUserWheel() const noexcept { return m_pausedByUserWheel.load(std::memory_order_acquire); }
     SIZE stitchedDimensions() const;
 
+    /// 自动滚动速度三档策略查询与运行期热切换（线程安全）
+    static ScrollSpeedProfile speedProfileFor(ScrollSpeedPreset preset, int baseDelayMs = 260) noexcept;
+    ScrollSpeedPreset scrollSpeedPreset() const noexcept { return m_speedPreset.load(std::memory_order_acquire); }
+    void setScrollSpeedPreset(ScrollSpeedPreset preset) noexcept { m_speedPreset.store(preset, std::memory_order_release); }
+    ScrollSpeedPreset cycleScrollSpeed() noexcept;
+
+    /// 一键撤回最后一段拼接内容（仅当分段数 >= 2 时生效，同步回退缩略胶片与裁切边界，支持继续手滚补截）
+    bool canUndoLastSegment() const noexcept;
+    bool undoLastSegment();
+
     /// 获取当前实时全景缩略胶片快照（若 revision 未变化则直接返回 false，零拷贝）
     bool copyFilmstripSnapshot(ScrollFilmstripSnapshot& outSnapshot, std::uint64_t knownRevision = 0) const;
+
+    /// 零整图克隆：按需提取当前拼接原图以 centerRow 为中心上下各 halfBandRows 行的 1:1 原始像素条带 (BGRA)，
+    /// 兼容内存分段 (m_segments) 与磁盘溢出分段 (m_spilledSegments)，供高清裁切放大带实时绘制。
+    bool copySourceBandAroundRow(int centerRow,
+                                 int halfBandRows,
+                                 cv::Mat& outBgra,
+                                 int& outStartRow,
+                                 int* outFullWidth = nullptr,
+                                 int* outFullHeight = nullptr) const;
 
     /// 同步侧边胶片舱原位顶/底裁切区间（原图像素行号，[0, 0] 表示未裁切）
     void setPendingCropRows(int topRow, int bottomRow) noexcept;
@@ -188,6 +232,7 @@ private:
 
     /// 自动滚动 + 手动补截混合工作线程
     void autoScrollLoop();
+    void panCaptureLoop();
 
     /// 截取当前区域
     cv::Mat captureRegion(const RECT& rect);
@@ -213,8 +258,8 @@ private:
     void appendFilmstripSegmentLocked(const cv::Mat& segment, int trimPrevRows, int totalRowsAfter);
     void clearStorage();
 
-    static constexpr int kFilmstripMaxWidthPx = 220;
-    static constexpr int kFilmstripMaxHeightPx = 4096;
+    static constexpr int kFilmstripMaxWidthPx = 420;
+    static constexpr int kFilmstripMaxHeightPx = 6144;
 
     struct SpilledSegment {
         std::uint64_t offset = 0;
@@ -251,11 +296,14 @@ private:
     std::atomic<bool> m_completionDelivered{false};
     std::atomic<bool> m_suppressCompletion{false};
     cv::Mat m_filmstripBgra;
+    std::vector<int> m_filmstripSegEndRows;
     std::uint64_t m_filmstripRevision = 0;
+    std::atomic<ScrollSpeedPreset> m_speedPreset{ScrollSpeedPreset::Normal};
     std::atomic<int> m_pendingCropTopRow{0};
     std::atomic<int> m_pendingCropBottomRow{0};
     ScrollProgressCallback m_progressCb;
     std::function<void(const ScrollCaptureResult&)> m_completionCb;
+    std::atomic<ScrollMode> m_mode{ScrollMode::Auto};
 };
 
 }  // namespace tools3000::capture

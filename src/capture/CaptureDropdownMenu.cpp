@@ -281,6 +281,7 @@ void populateRecordMoreSettingsItems(CaptureState& state, bool isZh) {
     sep2.isSeparator = true;
     state.dropdownMenu.items.push_back(sep2);
 
+    state.dropdownMenu.items.push_back({9001, core::trWCstrFor(isZh, L"编辑录屏快捷键", L"Recording shortcuts"), L"", false});
     state.dropdownMenu.items.push_back({ 400, tools3000::core::trWCstrFor(isZh, L"更多设置", L"More Settings"), L"", false });
 }
 
@@ -917,6 +918,7 @@ void openDropdownMenu(CaptureState& state, DropdownType type, const D2D1_RECT_F&
     state.sliderPopup.isDragging = false;
     state.openSubmenu = SubmenuType::None;
     state.isSizeMenuOpen = false;
+    state.sizeInlineEdit.reset();
     state.qrResultPopup.reset();
     if (state.stylePopover.type != StylePopoverType::None) {
         closeStylePopover(state);
@@ -1130,6 +1132,12 @@ void openDropdownMenu(CaptureState& state, DropdownType type, const D2D1_RECT_F&
         }
 
         case DropdownType::NumberFormat: {
+            const bool activeHideLabel = (state.activeElement && state.activeElement->tool == MarkupTool::Number)
+                ? state.activeElement->hideNumberLabel
+                : state.currentNumberHideLabel;
+            const NumberFormat activeFmt = (state.activeElement && state.activeElement->tool == MarkupTool::Number)
+                ? state.activeElement->numberFormat
+                : state.currentNumberFormat;
             auto fmtSubLabel = [&](NumberFormat fmt, const wchar_t* sample) -> std::wstring {
                 const int nextVal = state.markup.currentNumber(fmt);
                 if (nextVal > 1) {
@@ -1139,12 +1147,20 @@ void openDropdownMenu(CaptureState& state, DropdownType type, const D2D1_RECT_F&
                 }
                 return sample;
             };
+            DropdownItem sep;
+            sep.isSeparator = true;
             state.dropdownMenu.items = {
-                { static_cast<int>(NumberFormat::Arabic),     numberFormatMenuLabel(NumberFormat::Arabic, isZh),     fmtSubLabel(NumberFormat::Arabic, L"1, 2, 3"),  state.currentNumberFormat == NumberFormat::Arabic },
-                { static_cast<int>(NumberFormat::UpperAlpha), numberFormatMenuLabel(NumberFormat::UpperAlpha, isZh), fmtSubLabel(NumberFormat::UpperAlpha, L"A, B, C"),  state.currentNumberFormat == NumberFormat::UpperAlpha },
-                { static_cast<int>(NumberFormat::LowerAlpha), numberFormatMenuLabel(NumberFormat::LowerAlpha, isZh), fmtSubLabel(NumberFormat::LowerAlpha, L"a, b, c"),  state.currentNumberFormat == NumberFormat::LowerAlpha },
-                { static_cast<int>(NumberFormat::Roman),      numberFormatMenuLabel(NumberFormat::Roman, isZh),      fmtSubLabel(NumberFormat::Roman, L"I, II, III"), state.currentNumberFormat == NumberFormat::Roman },
-                { static_cast<int>(NumberFormat::Chinese),    numberFormatMenuLabel(NumberFormat::Chinese, isZh),    fmtSubLabel(NumberFormat::Chinese, tools3000::core::trWCstrFor(isZh, L"一, 二, 三", L"一, 二, 三")), state.currentNumberFormat == NumberFormat::Chinese }
+                { static_cast<int>(NumberFormat::Arabic),     numberFormatMenuLabel(NumberFormat::Arabic, isZh),     fmtSubLabel(NumberFormat::Arabic, L"1, 2, 3"),  !activeHideLabel && activeFmt == NumberFormat::Arabic },
+                { static_cast<int>(NumberFormat::UpperAlpha), numberFormatMenuLabel(NumberFormat::UpperAlpha, isZh), fmtSubLabel(NumberFormat::UpperAlpha, L"A, B, C"),  !activeHideLabel && activeFmt == NumberFormat::UpperAlpha },
+                { static_cast<int>(NumberFormat::LowerAlpha), numberFormatMenuLabel(NumberFormat::LowerAlpha, isZh), fmtSubLabel(NumberFormat::LowerAlpha, L"a, b, c"),  !activeHideLabel && activeFmt == NumberFormat::LowerAlpha },
+                { static_cast<int>(NumberFormat::Roman),      numberFormatMenuLabel(NumberFormat::Roman, isZh),      fmtSubLabel(NumberFormat::Roman, L"I, II, III"), !activeHideLabel && activeFmt == NumberFormat::Roman },
+                { static_cast<int>(NumberFormat::Chinese),    numberFormatMenuLabel(NumberFormat::Chinese, isZh),    fmtSubLabel(NumberFormat::Chinese, tools3000::core::trWCstrFor(isZh, L"一, 二, 三", L"一, 二, 三")), !activeHideLabel && activeFmt == NumberFormat::Chinese },
+                sep,
+                { kNumberFormatHideLabelMenuId,
+                  tools3000::core::trWCstrFor(isZh, L"隐藏序号（仅显示徽章圆点）", L"Hide Numbers (Dot Only)"),
+                  activeHideLabel ? tools3000::core::trWCstrFor(isZh, L"开", L"On")
+                                  : tools3000::core::trWCstrFor(isZh, L"仅圆点", L"Dot Only"),
+                  activeHideLabel }
             };
             break;
         }
@@ -1186,6 +1202,29 @@ void openDropdownMenu(CaptureState& state, DropdownType type, const D2D1_RECT_F&
 
         case DropdownType::ArrowAppearancePanel: {
             populateArrowAppearancePanelItems(state, isZh);
+            break;
+        }
+
+        case DropdownType::ScrollCaptureMode: {
+            const bool autoStart = tools3000::core::ConfigManager::instance().get<bool>("/capture/scrollAutoStart", true);
+            state.dropdownMenu.items = {
+                { 10,
+                  tools3000::core::trWCstrFor(isZh, L"纵向自动滚动", L"Vertical Auto-Scroll"),
+                  tools3000::core::trWCstrFor(isZh, L"网页/文档", L"Web / Docs"),
+                  autoStart },
+                { 11,
+                  tools3000::core::trWCstrFor(isZh, L"纵向手动（滚轮 / 方向键）", L"Vertical Manual (Wheel / Keys)"),
+                  tools3000::core::trWCstrFor(isZh, L"防误缩放", L"No Auto-Wheel"),
+                  !autoStart },
+                { 12,
+                  tools3000::core::trWCstrFor(isZh, L"横向长截图", L"Horizontal Scroll"),
+                  tools3000::core::trWCstrFor(isZh, L"宽表格", L"Wide Tables"),
+                  false },
+                { 13,
+                  tools3000::core::trWCstrFor(isZh, L"全向自由拼接", L"Omni-Directional Pan"),
+                  tools3000::core::trWCstrFor(isZh, L"地图/画布", L"Maps / Canvas"),
+                  false },
+            };
             break;
         }
 
@@ -1540,9 +1579,27 @@ void commitDropdownSelection(CaptureState& state, DropdownType type, int id) {
         }
 
         case DropdownType::NumberFormat: {
+            if (id == kNumberFormatHideLabelMenuId) {
+                const bool hasActiveNumber = (state.activeElement && state.activeElement->tool == MarkupTool::Number);
+                const bool curHide = hasActiveNumber
+                    ? state.activeElement->hideNumberLabel
+                    : state.currentNumberHideLabel;
+                const bool nextHide = !curHide;
+                if (hasActiveNumber && state.activeElement->hideNumberLabel != nextHide) {
+                    state.markup.pushUndoSnapshot();
+                    state.activeElement->hideNumberLabel = nextHide;
+                }
+                state.currentNumberHideLabel = nextHide;
+                saveUserMarkupPreferences(state);
+                state.loupeToastMessage = nextHide
+                    ? tools3000::core::trWCstrFor(isZh, L"序号样式: 仅显示徽章圆点（隐藏序号）", L"Number Badge: Dot Only (Numbers Hidden)")
+                    : tools3000::core::trWCstrFor(isZh, L"序号样式: 已恢复显示序号", L"Number Badge: Show Numbers");
+                break;
+            }
             const int clamped = std::clamp(id, 0, static_cast<int>(NumberFormat::COUNT) - 1);
             const NumberFormat fmt = static_cast<NumberFormat>(clamped);
             state.currentNumberFormat = fmt;
+            state.currentNumberHideLabel = false;
             // 切换序号制式用于开启/续接对应制式的独立编号序列，自动解除上一枚落笔序号的激活态，防止误篡改已标好的旧序号
             if (state.activeElement && state.activeElement->tool == MarkupTool::Number) {
                 state.activeElement->isActive = false;
@@ -1983,7 +2040,8 @@ void closeDropdownMenu(CaptureState& state, bool restorePreview) {
 }
 
 bool hasAnyCapturePopupOpen(const CaptureState& state) noexcept {
-    return state.dropdownMenu.type != DropdownType::None ||
+    return state.toolbarCustomizer.visible ||
+           state.dropdownMenu.type != DropdownType::None ||
            state.stylePopover.type != StylePopoverType::None ||
            state.sliderPopup.type != SliderPopupType::None ||
            state.openSubmenu != SubmenuType::None ||
@@ -1992,6 +2050,9 @@ bool hasAnyCapturePopupOpen(const CaptureState& state) noexcept {
 }
 
 void closeAllCapturePopups(CaptureState& state, bool restoreDropdownPreview) {
+    if (state.toolbarCustomizer.visible) {
+        closeToolbarCustomizerPopover(state);
+    }
     if (state.dropdownMenu.type != DropdownType::None) {
         closeDropdownMenu(state, restoreDropdownPreview);
     }
@@ -2002,6 +2063,7 @@ void closeAllCapturePopups(CaptureState& state, bool restoreDropdownPreview) {
     state.sliderPopup.isDragging = false;
     state.openSubmenu = SubmenuType::None;
     state.isSizeMenuOpen = false;
+    state.sizeInlineEdit.reset();
     state.qrResultPopup.reset();
     state.hoverMenu.active = false;
     state.hoverMenu.openedByHover = false;

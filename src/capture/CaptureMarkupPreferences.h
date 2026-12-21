@@ -201,7 +201,7 @@ inline void saveUserMarkupPreferences(const CaptureState& state) {
         {"arrowOutlineWidth", std::clamp(state.currentArrowOutlineWidth, 0, 12)},
         {"arrowOutlineColor", formatMarkupColorRgbaHex(state.currentArrowOutlineColor)},
         {"families", std::move(familiesObj)},
-        {"arrowStyle", std::clamp(static_cast<int>(state.currentArrowStyle), 0, 5)},
+        {"arrowStyle", std::clamp(static_cast<int>(state.currentArrowStyle), 0, 6)},
         {"startCap", std::clamp(static_cast<int>(state.currentStartCap), 0, 9)},
         {"endCap", std::clamp(static_cast<int>(state.currentEndCap), 0, 9)},
         {"lineArrowEnabled", state.currentLineArrowEnabled},
@@ -210,6 +210,10 @@ inline void saveUserMarkupPreferences(const CaptureState& state) {
         {"numberShape", std::clamp(static_cast<int>(state.currentNumberShape), 0, 1)},
         {"numberFormat", std::clamp(static_cast<int>(state.currentNumberFormat), 0,
                                     static_cast<int>(NumberFormat::COUNT) - 1)},
+        {"numberHideLabel", state.currentNumberHideLabel},
+        {"numberSizeScale", state.currentNumberSizeScale > 0.0f
+            ? std::clamp(static_cast<double>(state.currentNumberSizeScale), 0.20, 3.00)
+            : 0.0},
         {"spotlightDim", std::clamp(static_cast<int>(std::lround(state.currentSpotlightDimAlpha * 100.0f)), 15, 85)},
         {"spotlightEllipse", state.currentSpotlightEllipse},
         {"spotlightBorder", state.currentSpotlightBorder},
@@ -273,7 +277,7 @@ inline void loadUserMarkupPreferencesFromConfig(CaptureState& state) {
     const int legacyFontSize = std::clamp(
         static_cast<int>(std::lround(config.get<double>("/capture/markup/text/fontSize", 18.0))), 10, 144);
     state.familyText.color = parseMarkupColorRgbaHex(
-        config.get<std::string>("/capture/markup/families/text/color", ""), state.currentColor, false);
+        config.get<std::string>("/capture/markup/families/text/color", ""), MarkupColor::White(), false);
     state.familyText.strokeWidth = std::clamp(
         config.get<int>("/capture/markup/families/text/fontSize", legacyFontSize), 10, 144);
     state.familyMagnifier.strokeWidth = std::clamp(
@@ -281,7 +285,7 @@ inline void loadUserMarkupPreferencesFromConfig(CaptureState& state) {
 
     // 2. 箭头与端点系统
     state.currentArrowStyle = static_cast<ArrowStyle>(
-        std::clamp(config.get<int>("/capture/markup/arrowStyle", static_cast<int>(ArrowStyle::Tech)), 0, 5));
+        std::clamp(config.get<int>("/capture/markup/arrowStyle", static_cast<int>(ArrowStyle::Tech)), 0, 6));
     state.currentStartCap = static_cast<LineCapStyle>(
         std::clamp(config.get<int>("/capture/markup/startCap", static_cast<int>(LineCapStyle::None)), 0, 9));
     state.currentEndCap = static_cast<LineCapStyle>(
@@ -296,6 +300,11 @@ inline void loadUserMarkupPreferencesFromConfig(CaptureState& state) {
         std::clamp(config.get<int>("/capture/markup/numberShape", static_cast<int>(NumberBadgeShape::Circle)), 0, 1));
     state.currentNumberFormat = static_cast<NumberFormat>(
         std::clamp(config.get<int>("/capture/markup/numberFormat", 0), 0, static_cast<int>(NumberFormat::COUNT) - 1));
+    state.currentNumberHideLabel = config.get<bool>("/capture/markup/numberHideLabel", false);
+    const double savedNumScale = config.get<double>("/capture/markup/numberSizeScale", 0.0);
+    state.currentNumberSizeScale = savedNumScale > 0.0
+        ? std::clamp(static_cast<float>(savedNumScale), 0.20f, 3.00f)
+        : 0.0f;
 
     const int savedSpotDim = std::clamp(config.get<int>("/capture/markup/spotlightDim", 55), 15, 85);
     state.currentSpotlightDimAlpha = static_cast<float>(savedSpotDim) / 100.0f;
@@ -324,9 +333,9 @@ inline void loadUserMarkupPreferencesFromConfig(CaptureState& state) {
     state.currentTextUnderline = config.get<bool>("/capture/markup/text/underline", false);
     state.currentTextAlign = static_cast<TextAlign>(
         std::clamp(config.get<int>("/capture/markup/text/align", 0), 0, 2));
-    state.currentTextOutline = config.get<bool>("/capture/markup/text/outline", false);
+    state.currentTextOutline = config.get<bool>("/capture/markup/text/outline", true);
     state.currentTextOutlineColor = parseMarkupColorRgbaHex(
-        config.get<std::string>("/capture/markup/text/outlineColor", "auto"), MarkupColor::Auto(), true);
+        config.get<std::string>("/capture/markup/text/outlineColor", ""), MarkupColor{15, 23, 42, 255}, true);
     state.currentTextBoxBorder = config.get<bool>("/capture/markup/text/boxBorder", false);
     state.currentTextBoxBorderColor = parseMarkupColorRgbaHex(
         config.get<std::string>("/capture/markup/text/boxBorderColor", ""), MarkupColor::Red(), false);
@@ -339,7 +348,7 @@ inline void loadUserMarkupPreferencesFromConfig(CaptureState& state) {
     state.currentTextBoxFill = config.get<bool>("/capture/markup/text/boxFill", false);
     state.currentTextBoxFillColor = parseMarkupColorRgbaHex(
         config.get<std::string>("/capture/markup/text/boxFillColor", ""), MarkupColor::White(), false);
-    state.currentTextShadow = config.get<bool>("/capture/markup/text/shadow", false);
+    state.currentTextShadow = config.get<bool>("/capture/markup/text/shadow", true);
     state.currentCurvedTextMode = config.get<bool>("/capture/markup/text/curvedMode", false);
     state.currentCurvedTextShowPath = config.get<bool>("/capture/markup/text/curvedShowPath", true);
     state.currentCurvedTextShowEndDots = config.get<bool>("/capture/markup/text/curvedShowEndDots", true);

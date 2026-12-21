@@ -1,5 +1,6 @@
 #pragma once
 
+#include "capture/CaptureBindings.h"
 #include "capture/CaptureState.h"
 #include "capture/CaptureActionShortcutsConfig.h"
 #include "core/i18n/UiI18n.h"
@@ -12,6 +13,7 @@ namespace tools3000::capture {
 // require UI/window construction in unit tests.
 inline std::wstring toolbarButtonAccessibleName(const ToolbarButton& button, bool zh) {
     switch (button.command) {
+        case ToolbarCommand::StartCollage: return tools3000::core::trWCstrFor(zh, L"多区拼图", L"Collage");
         case ToolbarCommand::SelectTool:
             switch (button.tool) {
                 case MarkupTool::Rectangle: return tools3000::core::trWCstrFor(zh, L"矩形标注", L"Rectangle Annotation");
@@ -28,6 +30,8 @@ inline std::wstring toolbarButtonAccessibleName(const ToolbarButton& button, boo
                 case MarkupTool::Watermark: return tools3000::core::trWCstrFor(zh, L"水印标注", L"Watermark Annotation");
                 case MarkupTool::Inpaint: return tools3000::core::trWCstrFor(zh, L"修复标注", L"Smart Eraser Annotation");
                 case MarkupTool::Blur: return tools3000::core::trWCstrFor(zh, L"模糊标注", L"Blur Annotation");
+                case MarkupTool::TextReplace: return tools3000::core::trWCstrFor(zh, L"原位改字", L"In-Place Text Edit");
+                case MarkupTool::Eraser: return tools3000::core::trWCstrFor(zh, L"标注橡皮擦（擦除已画标注与画笔 · 滚轮调大小）", L"Annotation Eraser (erase strokes & shapes · wheel for size)");
             }
             return tools3000::core::trWCstrFor(zh, L"标注工具", L"Annotation Tool");
         case ToolbarCommand::SelectColor: return tools3000::core::trWCstrFor(zh, L"标注颜色", L"Annotation Color");
@@ -57,6 +61,7 @@ inline std::wstring toolbarButtonAccessibleName(const ToolbarButton& button, boo
             if (button.tool == MarkupTool::Mosaic) return tools3000::core::trWCstrFor(zh, L"调节马赛克粒度", L"Adjust Mosaic Size");
             if (button.tool == MarkupTool::Blur) return tools3000::core::trWCstrFor(zh, L"调节模糊强度", L"Adjust Blur Strength");
             if (button.tool == MarkupTool::Inpaint) return tools3000::core::trWCstrFor(zh, L"调节涂抹笔刷大小", L"Adjust Eraser Brush Size");
+            if (button.tool == MarkupTool::Eraser) return tools3000::core::trWCstrFor(zh, L"调节橡皮擦大小", L"Adjust Eraser Size");
             if (button.tool == MarkupTool::Number) return tools3000::core::trWCstrFor(zh, L"调节序号尺寸", L"Adjust Badge Size");
             if (button.tool == MarkupTool::Magnifier) return tools3000::core::trWCstrFor(zh, L"调节镜框粗细", L"Adjust Lens Border Width");
             return tools3000::core::trWCstrFor(zh, L"调节线条粗细", L"Adjust Stroke Width");
@@ -74,6 +79,10 @@ inline std::wstring toolbarButtonAccessibleName(const ToolbarButton& button, boo
             return button.intParam == 0
                 ? (tools3000::core::trWCstrFor(zh, L"像素马赛克模式", L"Pixel Mosaic Mode"))
                 : (tools3000::core::trWCstrFor(zh, L"高斯模糊模式", L"Gaussian Blur Mode"));
+        case ToolbarCommand::ToggleEffectBrushMode:
+            return button.intParam == 1
+                ? (tools3000::core::trWCstrFor(zh, L"自由画笔涂抹", L"Freehand Brush"))
+                : (tools3000::core::trWCstrFor(zh, L"矩形框选", L"Rectangle Box"));
         case ToolbarCommand::SelectTextMarkupMode: {
             switch (static_cast<TextMarkupMode>(button.intParam)) {
                 case TextMarkupMode::Highlight: return tools3000::core::trWCstrFor(zh, L"选中文字荧光笔", L"Text Highlighter");
@@ -147,7 +156,8 @@ inline std::wstring toolbarButtonAccessibleName(const ToolbarButton& button, boo
         case ToolbarCommand::RecordToggleSettingsMenu: return tools3000::core::trWCstrFor(zh, L"录屏更多设置", L"More Recording Settings");
         case ToolbarCommand::RecordStartConfirm: return tools3000::core::trWCstrFor(zh, L"正式开始录屏", L"Start Recording");
         case ToolbarCommand::Copy: return tools3000::core::trWCstrFor(zh, L"复制到剪贴板", L"Copy to Clipboard");
-        case ToolbarCommand::QuickSave: return tools3000::core::trWCstrFor(zh, L"快速保存 (Ctrl+Shift+S，右键另存为)", L"Quick Save (Ctrl+Shift+S, Right-click Save As)");
+        case ToolbarCommand::QuickSave: return bindings::saveDescription(zh);
+        case ToolbarCommand::ToggleToolbarCustomizer: return tools3000::core::trWCstrFor(zh, L"更多工具", L"More tools");
         case ToolbarCommand::Confirm: return tools3000::core::trWCstrFor(zh, L"确认截图", L"Confirm Capture");
         case ToolbarCommand::Cancel: return tools3000::core::trWCstrFor(zh, L"取消截图", L"Cancel Capture");
         default: break;
@@ -162,20 +172,10 @@ inline std::wstring toolbarButtonAccessibleName(const ToolbarButton& button) {
 }
 
 inline std::wstring toolbarButtonKeyboardShortcut(const ToolbarButton& button) {
+    if (auto id = bindings::buttonId(button); !id.empty()) return bindings::get(id).toWString();
     switch (button.command) {
         case ToolbarCommand::ToggleCornerRadius: return L"[ / ]";
         case ToolbarCommand::SideCycleAspectRatio: return L"Shift+1..5";
-        case ToolbarCommand::ToggleBeautyShell: return L"B";
-        case ToolbarCommand::PinWindow: return loadCaptureActionShortcutsFromConfig().pin.toWString();
-        case ToolbarCommand::ExtractText: return loadCaptureActionShortcutsFromConfig().ocr.toWString();
-        case ToolbarCommand::Translate: return loadCaptureActionShortcutsFromConfig().translate.toWString();
-        case ToolbarCommand::ScanQrCode: return loadCaptureActionShortcutsFromConfig().qrCode.toWString();
-        case ToolbarCommand::ScrollCapture: return loadCaptureActionShortcutsFromConfig().scrollCapture.toWString();
-        case ToolbarCommand::Undo: return L"Ctrl+Z";
-        case ToolbarCommand::Redo: return L"Ctrl+Y";
-        case ToolbarCommand::Copy: return L"Ctrl+C";
-        case ToolbarCommand::QuickSave: return L"Ctrl+Shift+S";
-        case ToolbarCommand::Confirm: return L"Enter";
         case ToolbarCommand::Cancel: return L"Escape";
         default: return L"";
     }
@@ -186,8 +186,9 @@ inline bool isToolbarButtonSelected(const ToolbarButton& button, const CaptureSt
         if (button.isSecondary) {
             return button.tool == state.currentTool;
         }
-        if (button.tool == MarkupTool::Rectangle || button.tool == MarkupTool::Ellipse ||
-            button.tool == MarkupTool::Line || button.tool == MarkupTool::Spotlight) {
+        if (button.hasDropdown &&
+            (button.tool == MarkupTool::Rectangle || button.tool == MarkupTool::Ellipse ||
+             button.tool == MarkupTool::Line || button.tool == MarkupTool::Spotlight)) {
             return state.currentTool == MarkupTool::Rectangle || state.currentTool == MarkupTool::Ellipse ||
                    state.currentTool == MarkupTool::Line || state.currentTool == MarkupTool::Spotlight;
         }
@@ -331,6 +332,7 @@ inline bool isToolbarButtonEnabled(const ToolbarButton& button, const CaptureSta
     if (overlayState != OverlayState::Selected && overlayState != OverlayState::Marking) return false;
     switch (button.command) {
         case ToolbarCommand::Undo: return state.markup.canUndo();
+        case ToolbarCommand::StartCollage: return state.canStartCollage();
         case ToolbarCommand::Redo: return state.markup.canRedo();
         case ToolbarCommand::Clear: return state.markup.elementCount() > 0;
         case ToolbarCommand::ExtractText: return static_cast<bool>(state.ocrCallback);

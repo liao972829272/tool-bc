@@ -3,7 +3,9 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub mod import_export;
+pub mod ledger;
 pub mod model;
+pub mod nlp;
 pub mod store;
 
 pub use import_export::{
@@ -12,15 +14,23 @@ pub use import_export::{
     import_from_json_str, import_from_markdown_str, import_from_microsoft_todo_sqlite,
     DetectedMicrosoftTodoDb, ImportSummary,
 };
+pub use ledger::{
+    attention_priority, recompute_task_rollup, step_ledger_entries, task_needs_attention,
+    unresolved_alert_entries, unresolved_error_count, unresolved_pending_count, LedgerReportParams,
+};
 pub use model::{
     build_month_calendar, days_in_month, describe_due_date, describe_due_date_for_task,
     extract_hashtags, format_recurrence_summary_zh, format_reminder_display,
     format_reminder_local_input, normalize_line_breaks, now_unix_ms, offset_iso_date,
     parse_reminder_local_dt, parse_reminder_unix_ms, shift_reminder_for_next_due,
     snooze_reminder_from, suggested_later_today_reminder, suggested_next_monday_reminder,
-    today_iso_date, CalendarDayCell, DueUrgency, ListViewPref, RecurrenceRule, SmartCounts,
-    TodoAttachment, TodoDatabase, TodoList, TodoListGroup, TodoSortBy, TodoStep, TodoTask,
-    LIST_ALL, LIST_ASSIGNED, LIST_COMPLETED, LIST_IMPORTANT, LIST_MY_DAY, LIST_PLANNED, LIST_TASKS,
+    today_iso_date, CalendarDayCell, DueUrgency, LedgerKind, ListViewPref, RecurrenceRule,
+    SmartCounts, StepStatus, TaskLedgerEntry, TodoAttachment, TodoDatabase, TodoList,
+    TodoListGroup, TodoSortBy, TodoStep, TodoTask, WorkState, LIST_ALL, LIST_ASSIGNED,
+    LIST_ATTENTION, LIST_COMPLETED, LIST_IMPORTANT, LIST_MY_DAY, LIST_PLANNED, LIST_TASKS,
+};
+pub use nlp::{
+    parse_natural_todo_at, parse_natural_todo_now, NlpChipKind, NlpParseResult, NlpPreviewChip,
 };
 pub use store::{QuickAddParams, TodoStore};
 
@@ -29,12 +39,17 @@ mod tests {
     use super::*;
     use chrono::NaiveDate;
     use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
     fn temp_test_dir(tag: &str) -> std::path::PathBuf {
+        let seq = NEXT_TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "tools3000_todo_test_{tag}_{}_{}",
+            "tools3000_todo_test_{tag}_{}_{}_{}",
             std::process::id(),
-            model::now_unix_ms()
+            model::now_unix_ms(),
+            seq
         ));
         let _ = fs::remove_dir_all(&dir);
         dir
@@ -465,6 +480,38 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_same_millisecond_sqlite_imports_never_collide_on_snapshot_dir() {
+        // 防回退回归：多线程同毫秒并发调用 import_from_microsoft_todo_sqlite 必须各自独立快照目录，绝不互相覆盖
+        let base = temp_test_dir("sqlite_concurrent");
+        fs::create_dir_all(&base).expect("mkdir");
+        let shared_db = base.join("todosqlite.db");
+        import_export::create_mock_microsoft_todo_sqlite(&shared_db).expect("create mock db");
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let b = barrier.clone();
+            let db = shared_db.clone();
+            let store_dir = base.join(format!("store_{idx}"));
+            handles.push(std::thread::spawn(move || {
+                let mut store = TodoStore::open(&store_dir).expect("open store");
+                b.wait();
+                let first = import_from_microsoft_todo_sqlite(&mut store, &db).expect("first import");
+                assert_eq!(first.tasks_imported, 2);
+                assert_eq!(first.skipped_duplicates, 0);
+                let second = import_from_microsoft_todo_sqlite(&mut store, &db).expect("reimport");
+                assert_eq!(second.tasks_imported, 0);
+                assert_eq!(second.skipped_duplicates, 2);
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn lone_cr_and_unicode_line_separators_normalize_to_lf_on_open_and_edit() {
         let dir = temp_test_dir("lone_cr_norm");
@@ -524,5 +571,112 @@ mod tests {
         assert_eq!(urg_done_this_year, DueUrgency::Archived);
         assert_eq!(lbl_done_this_year, "5月31日");
         assert!(!lbl_done_this_year.contains("逾期"));
+    }
+
+    #[test]
+    fn backup_snapshot_export_restore_and_disk_reload_roundtrip_work() {
+        let dir_src = temp_test_dir("backup_snap_src");
+        let dir_dst = temp_test_dir("backup_snap_dst");
+
+        let exported_json = {
+            let mut store = TodoStore::open(&dir_src).expect("open src");
+            let grp = store.create_group("项目分组").expect("group");
+            let lst = store.create_list("Q4 交付", "blue", "list").expect("list");
+            store.assign_list_to_group(&lst.id, &grp.id).expect("assign");
+            store
+                .add_task(QuickAddParams {
+                    title: "验证 t3kpack v2 待办快照".into(),
+                    list_id: lst.id.clone(),
+                    important: true,
+                    note: "包含未压实 WAL".into(),
+                    ..Default::default()
+                })
+                .expect("add task");
+            store.export_snapshot_json().expect("export json")
+        };
+
+        {
+            let mut dst = TodoStore::open(&dir_dst).expect("open dst");
+            let restored = dst
+                .restore_from_snapshot_json(&exported_json)
+                .expect("restore json");
+            assert_eq!(restored, 1);
+            assert_eq!(dst.database().groups.len(), 1);
+            assert_eq!(dst.database().lists.len(), 1);
+            assert_eq!(dst.database().tasks.len(), 1);
+            assert_eq!(dst.database().tasks[0].title, "验证 t3kpack v2 待办快照");
+
+            // 模拟外部进程原子替换了 todo.db.json 并清空 WAL，验证 reload_from_disk 无缝刷新内存态
+            let mut external_db = dst.database().clone();
+            external_db.tasks[0].title = "外部备份恢复后的最新标题".to_string();
+            let raw = serde_json::to_string_pretty(&external_db).unwrap();
+            fs::write(dir_dst.join("todo.db.json"), raw).unwrap();
+            fs::write(dir_dst.join("todo.wal.jsonl"), b"").unwrap();
+
+            dst.reload_from_disk().expect("reload from disk");
+            assert_eq!(dst.database().tasks[0].title, "外部备份恢复后的最新标题");
+        }
+
+        let _ = fs::remove_dir_all(&dir_src);
+        let _ = fs::remove_dir_all(&dir_dst);
+    }
+
+    #[test]
+    fn ledger_step_report_rollup_attention_view_and_resolve_persist_across_reopen() {
+        let dir = temp_test_dir("ledger_rollup");
+        let task_id;
+        let entry_err_id;
+        {
+            let mut store = TodoStore::open(&dir).expect("open store");
+            let task = store
+                .add_task(QuickAddParams {
+                    title: "发版 v1.8 流水线".into(),
+                    steps: vec!["跑全量测试".into(), "生成安装包".into()],
+                    ..Default::default()
+                })
+                .expect("add task");
+            task_id = task.id.clone();
+            let s1 = task.steps[0].id.clone();
+            let (after_err, err_entry) = store
+                .add_ledger_entry(
+                    &task_id,
+                    LedgerReportParams {
+                        step_id: Some(s1.clone()),
+                        kind: LedgerKind::Error,
+                        actor: "claude-code".into(),
+                        summary: "签名证书服务超时".into(),
+                        detail: "timestamp server 504".into(),
+                        artifacts: vec!["logs/sign.log".into()],
+                        ..Default::default()
+                    },
+                )
+                .expect("report error")
+                .expect("task present");
+            entry_err_id = err_entry.id.clone();
+            assert_eq!(after_err.work_state, WorkState::Blocked);
+            assert_eq!(after_err.steps[0].status, StepStatus::Blocked);
+            assert_eq!(store.smart_counts().attention, 1);
+            assert_eq!(store.query_tasks(LIST_ATTENTION, "").len(), 1);
+        }
+
+        {
+            let mut store = TodoStore::open(&dir).expect("reopen store");
+            assert_eq!(store.smart_counts().attention, 1);
+            let t = store.get_task(&task_id).expect("task persisted");
+            assert_eq!(t.work_state, WorkState::Blocked);
+            assert_eq!(t.ledger.len(), 1);
+            assert_eq!(t.ledger[0].artifacts, vec!["logs/sign.log"]);
+
+            let resolved = store
+                .resolve_ledger_entry(&task_id, &entry_err_id, "user", Some("改用备用时间戳服务器"))
+                .expect("resolve")
+                .expect("task");
+            assert_eq!(resolved.work_state, WorkState::InProgress);
+            assert_eq!(resolved.ledger.len(), 2);
+            assert!(resolved.ledger[0].resolved);
+            assert_eq!(resolved.ledger[1].kind, LedgerKind::Decision);
+            assert_eq!(store.smart_counts().attention, 0);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

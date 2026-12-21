@@ -40,6 +40,10 @@ struct InstalledAppEntry {
     std::string nameLower;
     std::string stemLower;
     std::string acronymLower;                // 英文词首字母 + 汉字拼音首字母
+    std::string pinyinFullLower;             // 含汉字应用完整无空格全拼（如 "时钟"->"shizhong"、"画图 3D"->"huatu3d"）
+    std::vector<std::string> pinyinSyllablesLower; // 含汉字应用有序词元/音节表（支持全拼+首字母混合匹配如 "shiz"/"szhong"）
+    std::vector<std::string> pinyinAltFullLower;   // 多音字备选完整全拼（如 "音乐"->"yinle"、"银行"->"yinhang"）
+    std::vector<std::string> pinyinAltAcronymsLower; // 多音字备选简拼（首字母不同时保留，如 "银行"->"yh"）
     std::string pathLower;
     std::string targetPathLower;             // 解析后的目标可执行文件规范路径（用于跨源去重归并）
     std::vector<std::string> nameWordsLower; // 主名称词边界词元列表（用于有序词边界前缀匹配）
@@ -62,8 +66,11 @@ public:
     /// 解析显式 `app:` 前缀查询（大小写不敏感）
     static AppQueryParseResult parseAppQuery(std::string_view rawQuery);
 
-    /// 为 UTF-8 名称生成零外部依赖的轻量化拼音/英文词首字母索引（支持 GB2312 汉字与英文词首）
+    /// 为 UTF-8 名称生成零外部依赖的轻量化拼音/英文词首字母索引（支持 GB2312 汉字、二级字与英文词首）
     static std::string buildInitialsAcronym(std::string_view utf8Name);
+
+    /// 为 UTF-8 名称生成零外部依赖的完整无空格小写全拼（保留英文/数字折叠，如 "时钟"->"shizhong"）
+    static std::string buildFullPinyin(std::string_view utf8Name);
 
     /// 构造标准应用索引项并自动派生词边界分词与高置信习惯别名（纯函数，便于离线单测）
     static InstalledAppEntry buildEntryForMatching(
@@ -92,6 +99,12 @@ public:
         size_t limit = 30,
         bool allowEmptyQuery = false);
 
+    /// 离线检索用户桌面与公共桌面快捷方式（.lnk / .url / .appref-ms / .desklink，兼容桌面路径重定向）
+    nlohmann::json searchLocalShortcuts(
+        std::string_view query,
+        size_t limit = 30,
+        bool allowEmptyQuery = false);
+
     /// 异步预热或后台静默刷新应用索引（永不阻塞搜索主线程）
     void warmupAsync();
 
@@ -107,12 +120,18 @@ private:
 
     void ensureFreshLocked(std::unique_lock<std::mutex>& lock);
     void launchAsyncRefreshLocked(uint64_t expectedVersion, std::vector<std::string> portableDirs);
-    std::vector<InstalledAppEntry> buildFreshEntries(const std::vector<std::string>& portableDirs);
+    void buildFreshEntries(
+        const std::vector<std::string>& portableDirs,
+        std::vector<InstalledAppEntry>& outApps,
+        std::vector<InstalledAppEntry>& outDesktopShortcuts);
     void scanKnownStartMenuFolders(
         std::vector<InstalledAppEntry>& out,
         std::unordered_map<std::string, size_t>& seenPaths,
         std::unordered_map<std::string, size_t>& seenStems,
         std::unordered_map<std::string, size_t>& seenTargets);
+    void scanKnownDesktopFolders(
+        std::vector<InstalledAppEntry>& out,
+        std::unordered_map<std::string, size_t>& seenPaths);
     void scanAppsFolderShell(
         std::vector<InstalledAppEntry>& out,
         std::unordered_map<std::string, size_t>& seenPaths,
@@ -133,6 +152,7 @@ private:
     mutable std::mutex m_mutex;
     std::condition_variable m_refreshCv;
     std::vector<InstalledAppEntry> m_entries;
+    std::vector<InstalledAppEntry> m_desktopShortcuts;
     std::vector<std::string> m_portableDirs;
     uint64_t m_lastRefreshTickMs = 0;
     uint64_t m_configVersion = 0;
@@ -204,15 +224,21 @@ struct FusionOptions {
     int balancedBookmarkScoreThreshold = 72;
     double balancedFrecencyThreshold = 200.0;
     double balancedBookmarkFrecencyThreshold = 100.0;
-    /// 可选自定义结果来源优先级序列（规范集合：app / command / folder / file / bookmark / web）。
+    /// 可选自定义结果来源优先级序列（规范集合：app / command / shortcut / folder / file / bookmark / web）。
     /// 为空时沿用既有 3 档静态 profile 行为，确保完全向后兼容。
     std::vector<std::string> resultTypeOrder;
     /// 可选不参与「全部」综合混排的结果来源类型集合（单分类 Tab 显式查看不受影响）。
     std::unordered_set<std::string> disabledTypes;
 };
 
-/// 返回默认 6 类结果来源优先级顺序：应用 -> 系统设置与命令 -> 文件夹 -> 文件 -> 浏览器书签 -> 网页搜索
+/// 返回默认 7 类结果来源优先级顺序：应用 -> 系统设置与命令 -> 快捷方式 -> 文件夹 -> 文件 -> 浏览器书签 -> 网页搜索
 std::vector<std::string> defaultResultTypeOrder();
+
+/// 返回指定排序档案对应的标准 7 类结果来源顺序（单一事实源，与前端预设 1:1 对齐）：
+/// - BalancedFrecency -> ["app", "command", "shortcut", "folder", "file", "bookmark", "web"]
+/// - FilesFirst       -> ["folder", "file", "shortcut", "app", "command", "bookmark", "web"]
+/// - LauncherFirst    -> ["app", "command", "shortcut", "bookmark", "file", "folder", "web"]
+std::vector<std::string> defaultResultTypeOrderForProfile(RankingProfile profile);
 
 /// 规范化结果来源优先级配置（白名单校验、去重并自动补齐缺失项）
 std::vector<std::string> normalizeResultTypeOrder(const nlohmann::json& raw);
@@ -226,7 +252,8 @@ nlohmann::json fuseSearchResults(
     const nlohmann::json& appsJson,
     const nlohmann::json& commandsJson,
     const nlohmann::json& bookmarksJson,
-    const FusionOptions& options = {});
+    const FusionOptions& options = {},
+    const nlohmann::json& shortcutsJson = nlohmann::json::array());
 
 }  // namespace tools3000::search
 

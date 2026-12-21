@@ -1,4 +1,5 @@
 #include "search/InstalledAppIndex.h"
+#include "search/InstalledAppPinyin.h"
 #include "search/SearchTextMatcher.h"
 
 #include "common/AtomicFile.h"
@@ -255,6 +256,9 @@ int64_t currentEpochMs() noexcept {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+using app_pinyin::PinyinBuildComponents;
+using app_pinyin::buildPinyinComponents;
+
 void pushUniqueAlias(InstalledAppEntry& entry, std::string_view rawAlias) {
     if (entry.aliasesLower.size() >= kMaxAliasesPerApp) return;
     std::string cleaned = stripKnownAppExtensionLower(rawAlias);
@@ -364,11 +368,13 @@ struct CuratedAliasRule {
 
 /// 极精简跨语种/行业习惯简称映射：仅当目标应用真实存在于本机时附加，绝不凭空生成虚拟条目
 void appendCuratedAliasesInternal(InstalledAppEntry& entry) {
-    static constexpr std::array<CuratedAliasRule, 32> kRules = {{
+    static constexpr std::array<CuratedAliasRule, 35> kRules = {{
         {{"visual studio code", "microsoft vs code", "code"}, {"vscode", "vs code", "code"}},
         {{"microsoft edge", "msedge"}, {"edge", "msedge"}},
         {{"google chrome", "chrome"}, {"chrome"}},
         {{"windows terminal", "windowsterminal", "wt"}, {"wt", "terminal", "终端"}},
+        {{"microsoft store", "windowsstore"}, {"微软商店", "应用商店"}},
+        {{"时钟", "闹钟和时钟", "windowsalarms"}, {"clock", "alarm", "时钟", "闹钟"}},
         {{"pwsh"}, {"powershell"}},
         {{"微信", "wechat", "weixin"}, {"wechat", "weixin", "wx", "微信"}},
         {{"企业微信", "wxwork", "wecom"}, {"wecom", "wxwork", "qywx"}},
@@ -396,7 +402,8 @@ void appendCuratedAliasesInternal(InstalledAppEntry& entry) {
         {{"网易云音乐", "cloudmusic"}, {"cloudmusic", "wyy", "netease"}},
         {{"qq音乐", "qqmusic"}, {"qqmusic", "qqyy"}},
         {{"telegram"}, {"tg", "telegram"}},
-        {{"obs studio", "obs64"}, {"obs"}}
+        {{"obs studio", "obs64"}, {"obs"}},
+        {{"日历", "windowscommunicationsapps"}, {"calendar", "日历"}}
     }};
 
     auto entryHasToken = [&](std::string_view needle) -> bool {
@@ -770,6 +777,46 @@ int scoreAliasMatch(
             }
             return (std::max)(0, wbScore - 15);
         }
+        // 支持含中文别名的全拼 / 多音 / 简拼匹配（如 Microsoft Store 别名「微软商店」-> weiruanshangdian）
+        if (!text_match::isPureAscii(aliasLower)) {
+            const auto py = buildPinyinComponents(aliasLower);
+            if (py.hasHanzi) {
+                if (fullCompact.size() >= 2 && py.fullLower == fullCompact) {
+                    outExactAlias = true;
+                    return 910;
+                }
+                for (const auto& altFull : py.altFullLowers) {
+                    if (fullCompact.size() >= 2 && altFull == fullCompact) {
+                        outExactAlias = true;
+                        return 900;
+                    }
+                }
+                if (fullCompact.size() >= 2 && py.acronymLower == fullCompact) {
+                    outExactAlias = true;
+                    return 890;
+                }
+                if (!py.fullLower.empty() && py.fullLower.starts_with(fullCompact)) {
+                    return 805;
+                }
+                for (const auto& altFull : py.altFullLowers) {
+                    if (altFull.starts_with(fullCompact)) {
+                        return 795;
+                    }
+                }
+                if (fullCompact.size() >= 2 && !py.syllablesLower.empty()) {
+                    const auto pyWb = text_match::matchWordBoundaryPrefix(py.syllablesLower, fullCompact);
+                    if (pyWb.matched && pyWb.fromFirstWord && pyWb.contiguous) {
+                        return 800;
+                    }
+                }
+                if (!py.acronymLower.empty() && py.acronymLower.starts_with(fullCompact)) {
+                    return 785;
+                }
+                if (fullCompact.size() >= 3 && py.fullLower.find(fullCompact) != std::string::npos) {
+                    return 695;
+                }
+            }
+        }
     }
     if (aliasLower.starts_with(fullLower) ||
         (!fullCompact.empty() && aliasCompact.starts_with(fullCompact))) {
@@ -799,16 +846,39 @@ ScoredApp evaluateAppEntry(
     };
 
     const std::string stemCompact = compactAlphaNumLower(entry.stemLower);
+    const bool asciiQuery = !fullCompact.empty() && text_match::isPureAscii(fullCompact);
 
-    // 1. 主名称直接匹配（精确 / 首字母缩写 / 有序词边界前缀 DP / 前缀 / 子串）
+    // 1. 主名称直接匹配（排序权重严格递增：原名精确 > 全拼精确 > 简拼精确 > 原名前缀 > 全拼前缀/音节混合 > 简拼前缀 > 原名包含 > 全拼包含 > 简拼包含）
     if (entry.stemLower == fullLower || entry.nameLower == fullLower ||
         (!fullCompact.empty() && stemCompact == fullCompact)) {
         consider(980, true);
-    } else if (!entry.acronymLower.empty() && entry.acronymLower == fullLower) {
-        consider(940, true);
     }
 
-    if (!fullCompact.empty() && text_match::isPureAscii(fullCompact)) {
+    if (asciiQuery && !entry.pinyinFullLower.empty()) {
+        if (fullCompact.size() >= 2 && entry.pinyinFullLower == fullCompact) {
+            consider(955, true);
+        } else {
+            for (const auto& altFull : entry.pinyinAltFullLower) {
+                if (fullCompact.size() >= 2 && altFull == fullCompact) {
+                    consider(945, true);
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!entry.acronymLower.empty() && entry.acronymLower == fullLower) {
+        consider(940, true);
+    } else if (asciiQuery && fullCompact.size() >= 2 && !entry.pinyinAltAcronymsLower.empty()) {
+        for (const auto& altAcr : entry.pinyinAltAcronymsLower) {
+            if (altAcr == fullCompact) {
+                consider(930, true);
+                break;
+            }
+        }
+    }
+
+    if (asciiQuery && entry.pinyinFullLower.empty()) {
         const auto wb = text_match::matchWordBoundaryPrefix(entry.nameWordsLower, fullCompact);
         if (wb.matched) {
             const int wbScore = text_match::scoreWordBoundaryMatch(wb);
@@ -820,15 +890,72 @@ ScoredApp evaluateAppEntry(
 
     if (entry.stemLower.starts_with(fullLower) ||
         (!fullCompact.empty() && stemCompact.starts_with(fullCompact))) {
-        consider(850, false);
+        consider(865, false);
     }
+
+    if (asciiQuery && !entry.pinyinFullLower.empty()) {
+        if (entry.pinyinFullLower.starts_with(fullCompact)) {
+            consider(840, false);
+        } else {
+            for (const auto& altFull : entry.pinyinAltFullLower) {
+                if (altFull.starts_with(fullCompact)) {
+                    consider(830, false);
+                    break;
+                }
+            }
+        }
+
+        // 音节词边界混合匹配：支持全拼 + 首字母混合（如 "shiz" / "shizh" / "szhong" / "winanquan"）
+        // 以及中段连续整词匹配（如 "闹钟和时钟" 命中 "shizhong"）；
+        // 若每词仅消费 1 字符（纯简拼），交由下方简拼梯队 (940/810/670) 计分，严格保证 全拼前缀 (840) > 简拼前缀 (810)。
+        if (fullCompact.size() >= 2 && !entry.pinyinSyllablesLower.empty()) {
+            const auto pyWb = text_match::matchWordBoundaryPrefix(entry.pinyinSyllablesLower, fullCompact);
+            const bool hasMultiCharSyllable = (static_cast<size_t>(pyWb.matchedWords) < fullCompact.size());
+            if (pyWb.matched && hasMultiCharSyllable) {
+                if (pyWb.coversAllWords && pyWb.fullLastWord) {
+                    consider(850, false);
+                } else if (pyWb.fromFirstWord && pyWb.contiguous) {
+                    consider(835, false);
+                } else if (pyWb.contiguous && pyWb.fullLastWord && fullCompact.size() >= 3) {
+                    consider(760, false);
+                } else if (pyWb.contiguous && fullCompact.size() >= 3) {
+                    consider(730, false);
+                } else if (pyWb.fromFirstWord && pyWb.skippedWords == 1 && fullCompact.size() >= 4) {
+                    consider(700, false);
+                }
+            }
+        }
+    }
+
     if (!entry.acronymLower.empty() && entry.acronymLower.starts_with(fullLower)) {
         consider(810, false);
+    } else if (asciiQuery && !entry.pinyinAltAcronymsLower.empty()) {
+        for (const auto& altAcr : entry.pinyinAltAcronymsLower) {
+            if (altAcr.starts_with(fullCompact)) {
+                consider(800, false);
+                break;
+            }
+        }
     }
+
     if (entry.stemLower.find(fullLower) != std::string::npos ||
         (!fullCompact.empty() && stemCompact.find(fullCompact) != std::string::npos)) {
-        consider(720, false);
+        consider(735, false);
     }
+
+    if (asciiQuery && fullCompact.size() >= 3 && !entry.pinyinFullLower.empty()) {
+        if (entry.pinyinFullLower.find(fullCompact) != std::string::npos) {
+            consider(715, false);
+        } else {
+            for (const auto& altFull : entry.pinyinAltFullLower) {
+                if (altFull.find(fullCompact) != std::string::npos) {
+                    consider(705, false);
+                    break;
+                }
+            }
+        }
+    }
+
     if (fullLower.size() >= 2 &&
         !entry.acronymLower.empty() &&
         entry.acronymLower.find(fullLower) != std::string::npos) {
@@ -844,19 +971,30 @@ ScoredApp evaluateAppEntry(
         }
     }
 
-    // 3. 多词查询（如 "vs code"、"visual code"、"微信 电脑"）：每词均可命中主名或任一别名
+    // 3. 多词查询（如 "vs code"、"visual code"、"微信 电脑"、"shi zhong"、"windows anquan"）：每词均可命中主名、全拼或任一别名
     if (tokens.size() > 1) {
         bool allMatched = true;
         int tokenScore = 690;
         for (const auto& tok : tokens) {
             const std::string tokCompact = compactAlphaNumLower(tok);
+            const bool tokAscii = !tokCompact.empty() && text_match::isPureAscii(tokCompact);
             int tokBest = 0;
             if (entry.stemLower.find(tok) != std::string::npos ||
                 (!tokCompact.empty() && stemCompact.find(tokCompact) != std::string::npos)) {
                 tokBest = 45;
+            } else if (tokAscii && !entry.pinyinFullLower.empty() &&
+                       (entry.pinyinFullLower.find(tokCompact) != std::string::npos ||
+                        std::any_of(entry.pinyinAltFullLower.begin(), entry.pinyinAltFullLower.end(),
+                                    [&](const std::string& alt) {
+                                        return alt.find(tokCompact) != std::string::npos;
+                                    }))) {
+                tokBest = 42;
+            } else if (tokAscii && !entry.pinyinSyllablesLower.empty() &&
+                       text_match::matchWordBoundaryPrefix(entry.pinyinSyllablesLower, tokCompact).matched) {
+                tokBest = 40;
             } else if (!entry.acronymLower.empty() && entry.acronymLower.find(tok) != std::string::npos) {
                 tokBest = 35;
-            } else if (!tokCompact.empty() && text_match::isPureAscii(tokCompact) &&
+            } else if (tokAscii &&
                        text_match::matchWordBoundaryPrefix(entry.nameWordsLower, tokCompact).matched) {
                 tokBest = 40;
             } else {
@@ -869,6 +1007,13 @@ ScoredApp evaluateAppEntry(
                     if (!tokCompact.empty() && ac.find(tokCompact) != std::string::npos) {
                         tokBest = 30;
                         break;
+                    }
+                    if (tokAscii && !text_match::isPureAscii(alias)) {
+                        const auto aliasPy = buildPinyinComponents(alias);
+                        if (aliasPy.hasHanzi && aliasPy.fullLower.find(tokCompact) != std::string::npos) {
+                            tokBest = 32;
+                            break;
+                        }
                     }
                 }
             }
@@ -893,21 +1038,6 @@ ScoredApp evaluateAppEntry(
         }
     }
     return best;
-}
-
-bool isServiceAppShadowCandidate(const nlohmann::json& item) {
-    const std::string path = item.value("path", "");
-    if (path.empty()) return false;
-    const std::string lower = normalizePathForDedup(path);
-    if (lower.starts_with("shell:appsfolder")) {
-        return true;
-    }
-    if (lower.ends_with(".lnk") &&
-        (lower.find("\\start menu\\programs\\") != std::string::npos ||
-         lower.find("\\microsoft\\windows\\start menu\\") != std::string::npos)) {
-        return true;
-    }
-    return false;
 }
 
 bool readWholeFileUtf8Wide(const std::filesystem::path& path, std::string& outContent) {
@@ -972,13 +1102,32 @@ const char* rankingProfileToString(RankingProfile profile) noexcept {
 }
 
 std::vector<std::string> defaultResultTypeOrder() {
-    return {"app", "command", "folder", "file", "bookmark", "web"};
+    return {"app", "command", "shortcut", "folder", "file", "bookmark", "web"};
+}
+
+std::vector<std::string> defaultResultTypeOrderForProfile(RankingProfile profile) {
+    switch (profile) {
+        case RankingProfile::FilesFirst:
+            return {"folder", "file", "shortcut", "app", "command", "bookmark", "web"};
+        case RankingProfile::LauncherFirst:
+            return {"app", "command", "shortcut", "bookmark", "file", "folder", "web"};
+        case RankingProfile::BalancedFrecency:
+        default:
+            return defaultResultTypeOrder();
+    }
 }
 
 namespace {
 bool isKnownResultTypeId(std::string_view id) noexcept {
-    return id == "app" || id == "command" || id == "folder" ||
+    return id == "app" || id == "command" || id == "shortcut" || id == "folder" ||
            id == "file" || id == "bookmark" || id == "web";
+}
+
+bool isShortcutExtensionPathLower(std::string_view lowerPathOrName) noexcept {
+    return lowerPathOrName.ends_with(".lnk") ||
+           lowerPathOrName.ends_with(".url") ||
+           lowerPathOrName.ends_with(".appref-ms") ||
+           lowerPathOrName.ends_with(".desklink");
 }
 }  // namespace
 
@@ -1038,7 +1187,15 @@ AppQueryParseResult InstalledAppIndex::parseAppQuery(std::string_view rawQuery) 
 }
 
 std::string InstalledAppIndex::buildInitialsAcronym(std::string_view utf8Name) {
+    const auto py = buildPinyinComponents(utf8Name);
+    if (py.hasHanzi && !py.acronymLower.empty()) {
+        return py.acronymLower;
+    }
     return text_match::buildInitialsAcronym(utf8Name);
+}
+
+std::string InstalledAppIndex::buildFullPinyin(std::string_view utf8Name) {
+    return buildPinyinComponents(utf8Name).fullLower;
 }
 
 InstalledAppEntry InstalledAppIndex::buildEntryForMatching(
@@ -1055,6 +1212,18 @@ InstalledAppEntry InstalledAppIndex::buildEntryForMatching(
     entry.stemLower = stripKnownAppExtensionLower(entry.name);
     entry.nameWordsLower = text_match::extractBoundaryWordsLower(entry.name);
     entry.acronymLower = text_match::buildInitialsAcronymFromWords(entry.nameWordsLower);
+    {
+        auto py = buildPinyinComponents(entry.name);
+        if (py.hasHanzi) {
+            if (!py.acronymLower.empty()) {
+                entry.acronymLower = std::move(py.acronymLower);
+            }
+            entry.pinyinFullLower = std::move(py.fullLower);
+            entry.pinyinSyllablesLower = std::move(py.syllablesLower);
+            entry.pinyinAltFullLower = std::move(py.altFullLowers);
+            entry.pinyinAltAcronymsLower = std::move(py.altAcronymsLower);
+        }
+    }
     entry.pathLower = normalizePathForDedup(entry.path);
     entry.targetPathLower = normalizePathForDedup(targetPath);
 
@@ -1104,6 +1273,8 @@ void InstalledAppIndex::clearCache() {
         }
         m_entries.clear();
         m_entries.shrink_to_fit();
+        m_desktopShortcuts.clear();
+        m_desktopShortcuts.shrink_to_fit();
         m_lastRefreshTickMs = 0;
         m_dirty = true;
     }
@@ -1123,6 +1294,8 @@ void InstalledAppIndex::shutdown() {
         }
         m_entries.clear();
         m_entries.shrink_to_fit();
+        m_desktopShortcuts.clear();
+        m_desktopShortcuts.shrink_to_fit();
         m_lastRefreshTickMs = 0;
         m_dirty = true;
     }
@@ -1136,27 +1309,35 @@ void InstalledAppIndex::shutdown() {
     m_refreshCv.notify_all();
 }
 
-std::vector<InstalledAppEntry> InstalledAppIndex::buildFreshEntries(const std::vector<std::string>& portableDirs) {
+void InstalledAppIndex::buildFreshEntries(
+    const std::vector<std::string>& portableDirs,
+    std::vector<InstalledAppEntry>& outApps,
+    std::vector<InstalledAppEntry>& outDesktopShortcuts) {
     ScopedComInit comGuard;
 
-    std::vector<InstalledAppEntry> fresh;
-    fresh.reserve(320);
+    outApps.clear();
+    outApps.reserve(320);
+    outDesktopShortcuts.clear();
+    outDesktopShortcuts.reserve(128);
     std::unordered_map<std::string, size_t> seenPaths;
     std::unordered_map<std::string, size_t> seenStems;
     std::unordered_map<std::string, size_t> seenTargets;
     seenPaths.reserve(640);
     seenStems.reserve(640);
     seenTargets.reserve(512);
+    std::unordered_map<std::string, size_t> seenDesktopPaths;
+    seenDesktopPaths.reserve(192);
 
-    scanKnownStartMenuFolders(fresh, seenPaths, seenStems, seenTargets);
+    scanKnownStartMenuFolders(outApps, seenPaths, seenStems, seenTargets);
+    scanKnownDesktopFolders(outDesktopShortcuts, seenDesktopPaths);
     if (comGuard.ok()) {
-        scanAppsFolderShell(fresh, seenPaths, seenStems, seenTargets);
+        scanAppsFolderShell(outApps, seenPaths, seenStems, seenTargets);
     }
-    scanAppPathsRegistry(fresh, seenPaths, seenStems, seenTargets);
-    scanPortableDirectories(portableDirs, fresh, seenPaths, seenStems, seenTargets);
+    scanAppPathsRegistry(outApps, seenPaths, seenStems, seenTargets);
+    scanPortableDirectories(portableDirs, outApps, seenPaths, seenStems, seenTargets);
 
-    fresh.shrink_to_fit();
-    return fresh;
+    outApps.shrink_to_fit();
+    outDesktopShortcuts.shrink_to_fit();
 }
 
 void InstalledAppIndex::launchAsyncRefreshLocked(
@@ -1173,23 +1354,28 @@ void InstalledAppIndex::launchAsyncRefreshLocked(
     m_refreshWorker = std::thread([this, expectedVersion, isInitialColdLoad, dirs = std::move(portableDirs)]() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         std::vector<InstalledAppEntry> fresh;
+        std::vector<InstalledAppEntry> freshShortcuts;
         try {
             if (!m_shuttingDown.load(std::memory_order_acquire)) {
                 ScopedComInit comGuard;
                 fresh.reserve(320);
+                freshShortcuts.reserve(128);
                 std::unordered_map<std::string, size_t> seenPaths;
                 std::unordered_map<std::string, size_t> seenStems;
                 std::unordered_map<std::string, size_t> seenTargets;
                 seenPaths.reserve(640);
                 seenStems.reserve(640);
                 seenTargets.reserve(512);
+                std::unordered_map<std::string, size_t> seenDesktopPaths;
+                seenDesktopPaths.reserve(192);
 
-                // Phase 1 (< 25ms)：先扫 Start Menu / App Paths / 便携目录，首次冷加载立即发布快照消灭首字等待
+                // Phase 1 (< 25ms)：先扫 Start Menu / Desktop 快捷方式 / App Paths / 便携目录，首次冷加载立即发布快照
                 scanKnownStartMenuFolders(fresh, seenPaths, seenStems, seenTargets);
+                scanKnownDesktopFolders(freshShortcuts, seenDesktopPaths);
                 scanAppPathsRegistry(fresh, seenPaths, seenStems, seenTargets);
                 scanPortableDirectories(dirs, fresh, seenPaths, seenStems, seenTargets);
 
-                if (isInitialColdLoad && !fresh.empty() &&
+                if (isInitialColdLoad && (!fresh.empty() || !freshShortcuts.empty()) &&
                     !m_shuttingDown.load(std::memory_order_acquire)) {
                     {
                         std::lock_guard<std::mutex> lock(m_mutex);
@@ -1197,6 +1383,7 @@ void InstalledAppIndex::launchAsyncRefreshLocked(
                             m_configVersion == expectedVersion &&
                             m_entries.empty()) {
                             m_entries = fresh;
+                            m_desktopShortcuts = freshShortcuts;
                             m_dirty = false;
                         }
                     }
@@ -1208,9 +1395,11 @@ void InstalledAppIndex::launchAsyncRefreshLocked(
                     scanAppsFolderShell(fresh, seenPaths, seenStems, seenTargets);
                 }
                 fresh.shrink_to_fit();
+                freshShortcuts.shrink_to_fit();
             }
         } catch (...) {
             fresh.clear();
+            freshShortcuts.clear();
         }
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -1218,6 +1407,9 @@ void InstalledAppIndex::launchAsyncRefreshLocked(
                 m_configVersion == expectedVersion) {
                 if (!fresh.empty() || m_entries.empty()) {
                     m_entries = std::move(fresh);
+                }
+                if (!freshShortcuts.empty() || m_desktopShortcuts.empty()) {
+                    m_desktopShortcuts = std::move(freshShortcuts);
                 }
                 m_lastRefreshTickMs = GetTickCount64();
                 m_dirty = false;
@@ -1260,6 +1452,61 @@ void InstalledAppIndex::scanKnownStartMenuFolders(
             scanDirectoryRecursive(
                 dirPath, 0, kMaxStartMenuScanDepth, false,
                 "start_menu", &inspector, out, seenPaths, seenStems, seenTargets);
+        }
+    }
+}
+
+void InstalledAppIndex::scanKnownDesktopFolders(
+    std::vector<InstalledAppEntry>& out,
+    std::unordered_map<std::string, size_t>& seenPaths) {
+    ShortcutInspector inspector;
+    const KNOWNFOLDERID folders[] = {
+        FOLDERID_Desktop,
+        FOLDERID_PublicDesktop
+    };
+    for (const auto& folderId : folders) {
+        PWSTR rawPath = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(folderId, 0, nullptr, &rawPath)) && rawPath) {
+            const std::filesystem::path dirPath(rawPath);
+            CoTaskMemFree(rawPath);
+            std::error_code ec;
+            if (!std::filesystem::exists(dirPath, ec) || !std::filesystem::is_directory(dirPath, ec)) {
+                continue;
+            }
+            std::filesystem::directory_iterator it(
+                dirPath, std::filesystem::directory_options::skip_permission_denied, ec);
+            if (ec) continue;
+            for (const auto& entry : it) {
+                if (out.size() >= 512u) break;
+                std::error_code entryEc;
+                if (entry.is_symlink(entryEc) || !entry.is_regular_file(entryEc)) continue;
+                const std::wstring extLower = tools3000::core::WinUtils::toLower(
+                    entry.path().extension().wstring());
+                if (extLower != L".lnk" && extLower != L".url" &&
+                    extLower != L".appref-ms" && extLower != L".desklink") {
+                    continue;
+                }
+                const std::string utf8Path = tools3000::core::WinUtils::pathToUtf8(entry.path());
+                const std::string pathKey = normalizePathForDedup(utf8Path);
+                if (pathKey.empty() || seenPaths.find(pathKey) != seenPaths.end()) {
+                    continue;
+                }
+                const std::string displayName = tools3000::core::WinUtils::pathToUtf8(entry.path().filename());
+                std::string targetUtf8;
+                std::vector<std::string> extraAliases;
+                const std::string stemName = tools3000::core::WinUtils::pathToUtf8(entry.path().stem());
+                if (!stemName.empty() && stemName != displayName) {
+                    extraAliases.push_back(stemName);
+                }
+                if (extLower == L".lnk") {
+                    inspector.inspect(entry.path(), targetUtf8, extraAliases);
+                }
+                InstalledAppEntry built = InstalledAppIndex::buildEntryForMatching(
+                    displayName, utf8Path, "desktop_shortcut", std::move(targetUtf8), std::move(extraAliases));
+                if (built.name.empty() || built.path.empty()) continue;
+                seenPaths.emplace(pathKey, out.size());
+                out.push_back(std::move(built));
+            }
         }
     }
 }
@@ -1456,10 +1703,13 @@ void InstalledAppIndex::ensureFreshLocked(std::unique_lock<std::mutex>& lock) {
     const uint64_t expectedVersion = m_configVersion;
     const std::vector<std::string> dirsSnapshot = m_portableDirs;
     lock.unlock();
-    auto fresh = buildFreshEntries(dirsSnapshot);
+    std::vector<InstalledAppEntry> freshApps;
+    std::vector<InstalledAppEntry> freshShortcuts;
+    buildFreshEntries(dirsSnapshot, freshApps, freshShortcuts);
     lock.lock();
     if (m_configVersion == expectedVersion) {
-        m_entries = std::move(fresh);
+        m_entries = std::move(freshApps);
+        m_desktopShortcuts = std::move(freshShortcuts);
         m_lastRefreshTickMs = GetTickCount64();
         m_dirty = false;
     }
@@ -1572,6 +1822,28 @@ nlohmann::json InstalledAppIndex::searchLocalApps(
     std::unique_lock<std::mutex> lock(m_mutex);
     ensureFreshLocked(lock);
     return searchEntriesToJson(m_entries, query, limit, allowEmptyQuery);
+}
+
+nlohmann::json InstalledAppIndex::searchLocalShortcuts(
+    std::string_view query,
+    size_t limit,
+    bool allowEmptyQuery) {
+    const std::string trimmed = trimAsciiCopy(query);
+    if (trimmed.empty() && !allowEmptyQuery) {
+        return nlohmann::json::array();
+    }
+
+    std::unique_lock<std::mutex> lock(m_mutex);
+    ensureFreshLocked(lock);
+    auto out = searchEntriesToJson(m_desktopShortcuts, query, limit, allowEmptyQuery);
+    if (out.is_array()) {
+        for (auto& item : out) {
+            if (item.is_object()) {
+                item["resultType"] = "shortcut";
+            }
+        }
+    }
+    return out;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1783,430 +2055,6 @@ void LauncherFrecencyStore::resetForTesting() {
     m_customStoragePath.clear();
     m_loaded = false;
     m_dirty = false;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 3 档可配置结果优先级融合与去重引擎
-// ─────────────────────────────────────────────────────────────────────────────
-
-nlohmann::json fuseSearchResults(
-    const nlohmann::json& filesJson,
-    const nlohmann::json& appsJson,
-    const nlohmann::json& commandsJson,
-    const nlohmann::json& bookmarksJson,
-    const FusionOptions& options) {
-    // 1. 收集并规范化启动项（系统命令 + 本地已安装应用）
-    std::vector<nlohmann::json> launchers;
-    std::unordered_map<std::string, size_t> launcherPathIdx;
-    std::unordered_map<std::string, size_t> appStemIdx;
-
-    auto ingestLaunchers = [&](const nlohmann::json& src, const char* defaultType) {
-        if (!src.is_array()) return;
-        for (const auto& rawItem : src) {
-            if (!rawItem.is_object()) continue;
-            nlohmann::json item = rawItem;
-            if (!item.contains("resultType") || !item["resultType"].is_string()) {
-                item["resultType"] = defaultType;
-            }
-            const std::string pathKey = normalizePathForDedup(item.value("path", ""));
-            if (!pathKey.empty() && launcherPathIdx.find(pathKey) != launcherPathIdx.end()) {
-                continue;
-            }
-            const size_t idx = launchers.size();
-            if (!pathKey.empty()) {
-                launcherPathIdx.emplace(pathKey, idx);
-            }
-            if (item.value("resultType", "") == "app") {
-                std::string stem = item.value("dedupStem", "");
-                if (stem.empty()) {
-                    stem = stripKnownAppExtensionLower(item.value("name", ""));
-                }
-                if (!stem.empty()) {
-                    appStemIdx.try_emplace(stem, idx);
-                }
-            }
-            launchers.push_back(std::move(item));
-        }
-    };
-
-    ingestLaunchers(commandsJson, "command");
-    ingestLaunchers(appsJson, "app");
-
-    // 2. 过滤服务端文件结果中的重复项（严格仅去重同路径或 StartMenu/AppsFolder 应用影子，绝不误删同名文档）
-    std::vector<nlohmann::json> files;
-    std::unordered_set<std::string> seenFilePaths;
-    if (filesJson.is_array()) {
-        files.reserve(filesJson.size());
-        for (const auto& rawFile : filesJson) {
-            if (!rawFile.is_object()) continue;
-            const std::string pathKey = normalizePathForDedup(rawFile.value("path", ""));
-            if (!pathKey.empty()) {
-                auto lpIt = launcherPathIdx.find(pathKey);
-                if (lpIt != launcherPathIdx.end()) {
-                    auto& existing = launchers[lpIt->second];
-                    const uint32_t mergedRuns = (std::max)(
-                        existing.value("runCount", 0u), rawFile.value("runCount", 0u));
-                    const double mergedFrecency = (std::max)(
-                        existing.value("frecencyScore", 0.0), rawFile.value("frecencyScore", 0.0));
-                    existing["runCount"] = mergedRuns;
-                    existing["frecencyScore"] = mergedFrecency;
-                    continue;
-                }
-                if (!seenFilePaths.insert(pathKey).second) {
-                    continue;
-                }
-            }
-            if (isServiceAppShadowCandidate(rawFile)) {
-                const std::string stem = stripKnownAppExtensionLower(rawFile.value("name", ""));
-                auto stemIt = appStemIdx.find(stem);
-                if (stemIt != appStemIdx.end()) {
-                    auto& existing = launchers[stemIt->second];
-                    const uint32_t mergedRuns = (std::max)(
-                        existing.value("runCount", 0u), rawFile.value("runCount", 0u));
-                    const double mergedFrecency = (std::max)(
-                        existing.value("frecencyScore", 0.0), rawFile.value("frecencyScore", 0.0));
-                    existing["runCount"] = mergedRuns;
-                    existing["frecencyScore"] = mergedFrecency;
-                    continue;
-                }
-            }
-            nlohmann::json item = rawFile;
-            if (!item.contains("resultType") || !item["resultType"].is_string()) {
-                item["resultType"] = "file";
-            }
-            files.push_back(std::move(item));
-        }
-    }
-
-    // 3. 收集并去重书签结果
-    std::vector<nlohmann::json> bookmarks;
-    if (bookmarksJson.is_array()) {
-        bookmarks.reserve(bookmarksJson.size());
-        std::unordered_set<std::string> seenUrls;
-        for (const auto& rawBm : bookmarksJson) {
-            if (!rawBm.is_object()) continue;
-            const std::string urlKey = toLowerAsciiAndUtf8(rawBm.value("path", ""));
-            if (!urlKey.empty() && !seenUrls.insert(urlKey).second) {
-                continue;
-            }
-            nlohmann::json item = rawBm;
-            item["resultType"] = "bookmark";
-            bookmarks.push_back(std::move(item));
-        }
-        std::stable_sort(bookmarks.begin(), bookmarks.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
-            const double fa = a.value("frecencyScore", 0.0);
-            const double fb = b.value("frecencyScore", 0.0);
-            if (fa != fb) return fa > fb;
-            return a.value("matchRank", 0) > b.value("matchRank", 0);
-        });
-    }
-
-    // 4. 启动项内部确定性排序（精确别名 -> 综合分 [launcherScore + frecencyScore] -> 命令优先 -> 名称字典序）
-    auto launcherEffectiveScore = [](const nlohmann::json& item) -> double {
-        const double base = static_cast<double>(
-            item.value("launcherScore", item.value("matchRank", 0)));
-        const double frecency = item.value("frecencyScore", 0.0);
-        return base + frecency;
-    };
-
-    std::stable_sort(launchers.begin(), launchers.end(), [&](const nlohmann::json& a, const nlohmann::json& b) {
-        const bool exactA = a.value("exactAliasMatch", false);
-        const bool exactB = b.value("exactAliasMatch", false);
-        if (exactA != exactB) return exactA > exactB;
-        const double sa = launcherEffectiveScore(a);
-        const double sb = launcherEffectiveScore(b);
-        if (sa != sb) return sa > sb;
-        const bool cmdA = a.value("resultType", "") == "command";
-        const bool cmdB = b.value("resultType", "") == "command";
-        if (cmdA != cmdB) return cmdA > cmdB;
-        return toLowerAsciiAndUtf8(a.value("name", "")) < toLowerAsciiAndUtf8(b.value("name", ""));
-    });
-
-    // 5. 若配置了自定义结果来源优先级序列（resultTypeOrder），按用户定义的 6 类精确顺序分桶融合；
-    //    排在首个文件/目录槽位之前的非文件类（app / command / bookmark）标注 topHitPinned 保护，
-    //    排在文件之后的非文件类严格跟在文件后方不抢焦点，且文件夹与文件按两者相对先后精确排布。
-    const size_t limit = options.maxTotalResults == 0 ? 100u : options.maxTotalResults;
-    if (!options.resultTypeOrder.empty()) {
-        const auto normOrder = normalizeResultTypeOrder(nlohmann::json(options.resultTypeOrder));
-        const auto isDisabled = [&](const std::string& typeId) -> bool {
-            return options.disabledTypes.find(typeId) != options.disabledTypes.end();
-        };
-
-        std::vector<nlohmann::json> appsBucket;
-        std::vector<nlohmann::json> commandsBucket;
-        for (auto& item : launchers) {
-            const std::string rt = item.value("resultType", "");
-            if (rt == "command") {
-                if (!isDisabled("command")) commandsBucket.push_back(std::move(item));
-            } else {
-                if (!isDisabled("app")) appsBucket.push_back(std::move(item));
-            }
-        }
-
-        std::vector<nlohmann::json> foldersBucket;
-        std::vector<nlohmann::json> regularFilesBucket;
-        for (auto& f : files) {
-            if (f.value("isDirectory", false)) {
-                if (!isDisabled("folder")) foldersBucket.push_back(std::move(f));
-            } else {
-                if (!isDisabled("file")) regularFilesBucket.push_back(std::move(f));
-            }
-        }
-
-        if (isDisabled("bookmark")) {
-            bookmarks.clear();
-        }
-
-        size_t firstFileSlot = normOrder.size();
-        for (size_t i = 0; i < normOrder.size(); ++i) {
-            if (normOrder[i] == "folder" || normOrder[i] == "file") {
-                firstFileSlot = i;
-                break;
-            }
-        }
-
-        const size_t perLauncherTopCap = (std::max<size_t>)(options.balancedTopLauncherCap, 4u);
-        const size_t perBookmarkTopCap = (std::max<size_t>)(options.balancedTopBookmarkCap, 4u);
-
-        nlohmann::json merged = nlohmann::json::array();
-        auto pushCapped = [&](nlohmann::json&& item) {
-            if (merged.size() < limit) {
-                merged.push_back(std::move(item));
-            }
-        };
-        std::vector<nlohmann::json> weakTail;
-
-        // Tier 0 精确别名直达：对排在文件之前的 app / command，精确别名全匹配（如敲 `env` 命中「编辑系统环境变量」）
-        // 永远优先于同前置梯队中的非精确模糊命中，且同为精确命中时仍按 resultTypeOrder 严格排序。
-        std::vector<nlohmann::json> nonExactApps;
-        std::vector<nlohmann::json> nonExactCommands;
-        size_t pinnedAppsCount = 0;
-        size_t pinnedCmdsCount = 0;
-        for (size_t slot = 0; slot < firstFileSlot; ++slot) {
-            const std::string& tid = normOrder[slot];
-            if (isDisabled(tid)) continue;
-            if (tid == "app") {
-                for (auto& item : appsBucket) {
-                    if (item.value("exactAliasMatch", false) && pinnedAppsCount < perLauncherTopCap) {
-                        item["topHitPinned"] = true;
-                        ++pinnedAppsCount;
-                        pushCapped(std::move(item));
-                    } else {
-                        nonExactApps.push_back(std::move(item));
-                    }
-                }
-                appsBucket = std::move(nonExactApps);
-            } else if (tid == "command") {
-                for (auto& item : commandsBucket) {
-                    if (item.value("exactAliasMatch", false) && pinnedCmdsCount < perLauncherTopCap) {
-                        item["topHitPinned"] = true;
-                        ++pinnedCmdsCount;
-                        pushCapped(std::move(item));
-                    } else {
-                        nonExactCommands.push_back(std::move(item));
-                    }
-                }
-                commandsBucket = std::move(nonExactCommands);
-            }
-        }
-
-        for (size_t slot = 0; slot < normOrder.size(); ++slot) {
-            const std::string& tid = normOrder[slot];
-            if (tid == "web" || isDisabled(tid)) {
-                continue;
-            }
-            const bool beforeFiles = slot < firstFileSlot;
-
-            if (tid == "app" || tid == "command") {
-                auto& src = (tid == "app") ? appsBucket : commandsBucket;
-                if (beforeFiles) {
-                    size_t& pinnedCount = (tid == "app") ? pinnedAppsCount : pinnedCmdsCount;
-                    for (auto& item : src) {
-                        const bool isExact = item.value("exactAliasMatch", false);
-                        const int baseScore = item.value("launcherScore", item.value("matchRank", 0));
-                        const double frecency = item.value("frecencyScore", 0.0);
-                        bool qualifies = false;
-                        if (options.profile == RankingProfile::LauncherFirst) {
-                            qualifies = true;
-                        } else if (options.profile == RankingProfile::FilesFirst) {
-                            qualifies = isExact && pinnedCount < perLauncherTopCap;
-                        } else {
-                            qualifies = (isExact ||
-                                         baseScore >= options.balancedScoreThreshold ||
-                                         frecency >= options.balancedFrecencyThreshold) &&
-                                        pinnedCount < perLauncherTopCap;
-                        }
-                        if (qualifies) {
-                            item["topHitPinned"] = true;
-                            ++pinnedCount;
-                            pushCapped(std::move(item));
-                        } else {
-                            item["topHitPinned"] = false;
-                            weakTail.push_back(std::move(item));
-                        }
-                    }
-                } else {
-                    for (auto& item : src) {
-                        item["topHitPinned"] = false;
-                        pushCapped(std::move(item));
-                    }
-                }
-            } else if (tid == "bookmark") {
-                if (beforeFiles) {
-                    size_t pinnedCount = 0;
-                    for (auto& bm : bookmarks) {
-                        const int bmRank = bm.value("matchRank", 0);
-                        const double bmFrec = bm.value("frecencyScore", 0.0);
-                        bool qualifies = false;
-                        if (options.profile == RankingProfile::LauncherFirst) {
-                            qualifies = (bmRank >= options.balancedBookmarkScoreThreshold ||
-                                         bmFrec >= options.balancedBookmarkFrecencyThreshold);
-                        } else if (options.profile == RankingProfile::BalancedFrecency) {
-                            qualifies = (bmRank >= options.balancedBookmarkScoreThreshold ||
-                                         bmFrec >= options.balancedBookmarkFrecencyThreshold) &&
-                                        pinnedCount < perBookmarkTopCap;
-                        }
-                        if (qualifies) {
-                            bm["topHitPinned"] = true;
-                            ++pinnedCount;
-                            pushCapped(std::move(bm));
-                        } else {
-                            bm["topHitPinned"] = false;
-                            weakTail.push_back(std::move(bm));
-                        }
-                    }
-                } else {
-                    for (auto& bm : bookmarks) {
-                        bm["topHitPinned"] = false;
-                        pushCapped(std::move(bm));
-                    }
-                }
-            } else if (tid == "folder") {
-                for (auto& dirItem : foldersBucket) {
-                    pushCapped(std::move(dirItem));
-                }
-            } else if (tid == "file") {
-                for (auto& fileItem : regularFilesBucket) {
-                    pushCapped(std::move(fileItem));
-                }
-            }
-        }
-
-        for (auto& tailItem : weakTail) {
-            pushCapped(std::move(tailItem));
-        }
-        return merged;
-    }
-
-    // 5 (兼容旧路径). 按 3 档配置切分顶栏与尾部启动项 / 高相关精选书签与弱匹配书签，
-    //    并为顶栏置顶项标注 `topHitPinned=true`，确保前端文件列排序（如按文件名/大小/修改时间）
-    //    绝不将「全部」视图顶部的高置信应用与书签打散沉底（对齐 Raycast / Spotlight / Listary）。
-    std::vector<nlohmann::json> topLaunchers;
-    std::vector<nlohmann::json> tailLaunchers;
-    std::vector<nlohmann::json> topBookmarks;
-    std::vector<nlohmann::json> tailBookmarks;
-
-    if (options.profile == RankingProfile::LauncherFirst) {
-        for (auto& item : launchers) {
-            item["topHitPinned"] = true;
-            topLaunchers.push_back(std::move(item));
-        }
-        for (auto& bm : bookmarks) {
-            const int bmRank = bm.value("matchRank", 0);
-            const double bmFrec = bm.value("frecencyScore", 0.0);
-            if (bmRank >= options.balancedBookmarkScoreThreshold ||
-                bmFrec >= options.balancedBookmarkFrecencyThreshold) {
-                bm["topHitPinned"] = true;
-                topBookmarks.push_back(std::move(bm));
-            } else {
-                tailBookmarks.push_back(std::move(bm));
-            }
-        }
-    } else if (options.profile == RankingProfile::FilesFirst) {
-        for (auto& item : launchers) {
-            const bool isExact = item.value("exactAliasMatch", false);
-            if (isExact && topLaunchers.size() < options.balancedTopLauncherCap) {
-                item["topHitPinned"] = true;
-                topLaunchers.push_back(std::move(item));
-            } else {
-                tailLaunchers.push_back(std::move(item));
-            }
-        }
-        tailBookmarks = std::move(bookmarks);
-    } else {
-        // RankingProfile::BalancedFrecency（默认推荐）：
-        //   高置信应用/命令 (Cap=3) -> 高相关精选书签 (Cap=3) -> 本地文件 -> 其余弱相关书签/应用
-        for (auto& item : launchers) {
-            const bool isExact = item.value("exactAliasMatch", false);
-            const int baseScore = item.value("launcherScore", item.value("matchRank", 0));
-            const double frecency = item.value("frecencyScore", 0.0);
-            const bool qualifiesForTop = isExact ||
-                baseScore >= options.balancedScoreThreshold ||
-                frecency >= options.balancedFrecencyThreshold;
-            if (qualifiesForTop && topLaunchers.size() < options.balancedTopLauncherCap) {
-                item["topHitPinned"] = true;
-                topLaunchers.push_back(std::move(item));
-            } else {
-                tailLaunchers.push_back(std::move(item));
-            }
-        }
-        for (auto& bm : bookmarks) {
-            const int bmRank = bm.value("matchRank", 0);
-            const double bmFrec = bm.value("frecencyScore", 0.0);
-            const bool qualifiesForTop =
-                bmRank >= options.balancedBookmarkScoreThreshold ||
-                bmFrec >= options.balancedBookmarkFrecencyThreshold;
-            if (qualifiesForTop && topBookmarks.size() < options.balancedTopBookmarkCap) {
-                bm["topHitPinned"] = true;
-                topBookmarks.push_back(std::move(bm));
-            } else {
-                tailBookmarks.push_back(std::move(bm));
-            }
-        }
-    }
-
-    // 6. 拼装最终结果（受 maxTotalResults 约束）
-    nlohmann::json merged = nlohmann::json::array();
-    auto pushCapped = [&](nlohmann::json&& item) {
-        if (merged.size() < limit) {
-            merged.push_back(std::move(item));
-        }
-    };
-
-    for (auto& item : topLaunchers) {
-        pushCapped(std::move(item));
-    }
-    for (auto& bm : topBookmarks) {
-        pushCapped(std::move(bm));
-    }
-
-    if (options.profile == RankingProfile::FilesFirst) {
-        for (auto& f : files) {
-            pushCapped(std::move(f));
-        }
-        for (auto& item : tailLaunchers) {
-            pushCapped(std::move(item));
-        }
-        for (auto& bm : tailBookmarks) {
-            pushCapped(std::move(bm));
-        }
-    } else {
-        const size_t leadFiles = (std::min)(files.size(), options.maxLeadFilesBeforeBookmarks);
-        for (size_t i = 0; i < leadFiles; ++i) {
-            pushCapped(std::move(files[i]));
-        }
-        for (auto& bm : tailBookmarks) {
-            pushCapped(std::move(bm));
-        }
-        for (size_t i = leadFiles; i < files.size(); ++i) {
-            pushCapped(std::move(files[i]));
-        }
-        for (auto& item : tailLaunchers) {
-            pushCapped(std::move(item));
-        }
-    }
-
-    return merged;
 }
 
 }  // namespace tools3000::search

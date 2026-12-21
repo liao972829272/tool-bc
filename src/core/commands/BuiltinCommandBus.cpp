@@ -844,6 +844,8 @@ void BuiltinCommandBus::execute(BuiltinCommand cmd, const CommandExecutionContex
             case BuiltinCommand::CaptureRegionTranslate:
             case BuiltinCommand::ExecuteWorkflow:
             case BuiltinCommand::OpenTodo:
+            case BuiltinCommand::ToggleScreenAnnotator:
+            case BuiltinCommand::ConvertChineseScript:
                 dispatchRegisteredHandler(cmd, ctx);
                 break;
         }

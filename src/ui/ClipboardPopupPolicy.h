@@ -25,6 +25,8 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace tools3000::ui {
@@ -32,8 +34,102 @@ namespace tools3000::ui {
 struct ClipboardPopupPolicy {
     static constexpr int MIN_WINDOW_WIDTH_DIP = 380;
     static constexpr int MIN_WINDOW_HEIGHT_DIP = 360;
+    static constexpr int DEFAULT_SINGLE_PANE_WIDTH_DIP = 420;
+    static constexpr int MAX_SINGLE_PANE_WIDTH_DIP = 1200;
+    static constexpr int MIN_SPLIT_PANE_WIDTH_DIP = 560;
+    static constexpr int DEFAULT_SPLIT_PANE_WIDTH_DIP = 760;
     static constexpr uint64_t NATIVE_DRAG_HIDE_GRACE_MS = 1200;
     static constexpr uint64_t PASTE_KEEP_OPEN_GRACE_MS = 1200;
+
+    /// 判断当前配置是否处于单栏（无右侧详情栏）形态（#159）
+    static constexpr bool isEffectiveSinglePaneMode(bool showPreviewPane, bool minimalMode) noexcept {
+        return !showPreviewPane || minimalMode;
+    }
+
+    /// 按单/双栏形态解析生效逻辑宽度 (DIP)（#159）
+    static constexpr int effectiveWidthDipForMode(
+        bool showPreviewPane,
+        bool minimalMode,
+        int singlePaneWidthDip,
+        int splitPaneWidthDip) noexcept {
+        if (isEffectiveSinglePaneMode(showPreviewPane, minimalMode)) {
+            return std::clamp(singlePaneWidthDip, MIN_WINDOW_WIDTH_DIP, MAX_SINGLE_PANE_WIDTH_DIP);
+        }
+        return std::clamp(splitPaneWidthDip, MIN_SPLIT_PANE_WIDTH_DIP, 2400);
+    }
+
+    /// 切换单栏/双栏时的窗口宽度平滑伸缩求解器（#159）：
+    /// - 保持顶边 Y 与物理高度不变；
+    /// - 优先固定左边缘向右伸展/收缩；若展开后右缘超出当前显示器工作区，则优雅向左回退贴齐右缘绝不掉出屏幕。
+    static inline RECT computeModeResizeRect(
+        const RECT& currentRect,
+        const RECT& monitorWorkArea,
+        unsigned dpi,
+        int targetWidthDip) noexcept {
+        const unsigned safeDpi = (dpi >= 72u) ? dpi : 96u;
+        const float scale = tools3000::core::dpi::scaleForDpi(safeDpi);
+        const int minW = tools3000::core::dpi::scaleMetric(MIN_WINDOW_WIDTH_DIP, scale);
+        const int workW = (std::max)(minW, static_cast<int>(monitorWorkArea.right - monitorWorkArea.left));
+        const int desiredDipW = std::clamp(targetWidthDip, MIN_WINDOW_WIDTH_DIP, 2400);
+        const int nextW = std::clamp(tools3000::core::dpi::scaleMetric(desiredDipW, scale), minW, workW);
+        const int curH = (std::max)(
+            tools3000::core::dpi::scaleMetric(MIN_WINDOW_HEIGHT_DIP, scale),
+            static_cast<int>(currentRect.bottom - currentRect.top));
+
+        int nextLeft = currentRect.left;
+        if (nextLeft + nextW > monitorWorkArea.right) {
+            nextLeft = monitorWorkArea.right - nextW;
+        }
+        if (nextLeft < monitorWorkArea.left) {
+            nextLeft = monitorWorkArea.left;
+        }
+        int nextTop = currentRect.top;
+        if (nextTop + curH > monitorWorkArea.bottom) {
+            nextTop = monitorWorkArea.bottom - curH;
+        }
+        if (nextTop < monitorWorkArea.top) {
+            nextTop = monitorWorkArea.top;
+        }
+        return RECT{nextLeft, nextTop, nextLeft + nextW, nextTop + curH};
+    }
+
+    /// 判定在当前模式下是否应启用卡片悬停窗外放大预览 (#160)
+    static inline bool shouldShowHoverPreview(
+        std::string_view hoverPreviewMode,
+        bool showPreviewPane,
+        bool minimalMode) noexcept {
+        if (hoverPreviewMode == "off") {
+            return false;
+        }
+        if (hoverPreviewMode == "always") {
+            return true;
+        }
+        return isEffectiveSinglePaneMode(showPreviewPane, minimalMode);
+    }
+
+    /// 判定双击/打开剪贴板图片时是否应启动内置 Picasa 看图器 (#160 兼容旧调用)
+    static constexpr bool shouldUseBuiltinPicasaViewer(
+        bool picasaPluginEnabled,
+        bool viewerExeExists) noexcept {
+        return picasaPluginEnabled && viewerExeExists;
+    }
+
+    /// 剪贴板图片原图打开策略（按 Windows 系统默认打开方式优先，无默认程序时回退内置 Picasa）
+    enum class ImageOpenStrategy : uint8_t {
+        SystemDefault = 0,
+        BuiltinPicasaFallback = 1,
+    };
+
+    static constexpr ImageOpenStrategy resolveImageOpenStrategy(
+        bool hasSystemDefaultAssoc,
+        bool picasaViewerExists) noexcept {
+        if (hasSystemDefaultAssoc) {
+            return ImageOpenStrategy::SystemDefault;
+        }
+        return picasaViewerExists
+            ? ImageOpenStrategy::BuiltinPicasaFallback
+            : ImageOpenStrategy::SystemDefault;
+    }
 
     /// 纯数学多屏定位描述与求解输入（支持 100% 无 HWND 确定性多屏混合 DPI 单元测试）
     struct MonitorLayoutTarget {
@@ -239,6 +335,172 @@ struct ClipboardPopupPolicy {
     /// 判定异步 windowDeactivated / hideWindow 事件的 showEpoch 是否仍然有效（防止旧关闭态反杀刚重开的新窗口）
     static constexpr bool isPopupActionEpochFresh(uint64_t requestEpoch, uint64_t currentEpoch) noexcept {
         return requestEpoch == 0 || requestEpoch >= currentEpoch;
+    }
+
+    /// 判定底层物理滚轮事件 (WM_MOUSEWHEEL / WM_MOUSEHWHEEL) 是否应由无焦点剪贴板浮窗接管转发：
+    /// - 仅在浮窗可见、有效、未处拖移缩放或原生 OLE 拖拽期间触发；
+    /// - 若浮窗自身已是 Win32 前台活动窗口，直接返回 false 交由系统原生路由（零多事）；
+    /// - 若按下 Ctrl/Alt/Win（如电影放大、WindowKit 调透明度）或按住右/中/侧键（摇杆手势），优先让位；
+    /// - 仅当物理光标落在浮窗矩形内且无更高 Z 序非穿透窗口遮挡时返回 true，彻底绕开系统 MouseWheelRouting=0 限制。
+    static constexpr bool shouldForwardHoverWheelToPopup(
+        bool visible,
+        bool hasValidHwnd,
+        bool inSizeMove,
+        bool inNativeDrag,
+        bool foregroundMatchesSelf,
+        bool pointUnoccludedOnPopup,
+        bool blockedModifierDown,
+        bool mouseGestureButtonDown) noexcept {
+        if (!visible || !hasValidHwnd || inSizeMove || inNativeDrag) {
+            return false;
+        }
+        if (foregroundMatchesSelf) {
+            return false;
+        }
+        if (blockedModifierDown || mouseGestureButtonDown) {
+            return false;
+        }
+        return pointUnoccludedOnPopup;
+    }
+
+    /// 按 Win32 WM_MOUSEWHEEL / WM_MOUSEHWHEEL 契约合成转发 WPARAM：
+    /// 高 16 位原样保留 MSLLHOOKSTRUCT.mouseData 原始滚轮增量（完整兼容高精度触控板与无极滚轮），
+    /// 低 16 位精确填充 Shift / 左键状态（支持 Shift+滚轮横向滚动）。
+    static constexpr WPARAM buildWheelForwardWParam(
+        DWORD mouseData,
+        bool shiftDown,
+        bool leftButtonDown) noexcept {
+        const uint16_t wheelDeltaBits = static_cast<uint16_t>((mouseData >> 16) & 0xFFFFu);
+        uint16_t keyFlags = 0;
+        if (shiftDown) keyFlags |= static_cast<uint16_t>(MK_SHIFT);
+        if (leftButtonDown) keyFlags |= static_cast<uint16_t>(MK_LBUTTON);
+        return static_cast<WPARAM>((static_cast<uint32_t>(wheelDeltaBits) << 16) | static_cast<uint32_t>(keyFlags));
+    }
+
+    /// 按 Win32 WM_MOUSEWHEEL / WM_MOUSEHWHEEL 契约将屏幕物理坐标打包为有符号 16 位 LPARAM（副屏负坐标安全）
+    static constexpr LPARAM buildWheelForwardLParam(POINT screenPt) noexcept {
+        const uint32_t lo = static_cast<uint16_t>(static_cast<int16_t>(screenPt.x));
+        const uint32_t hi = static_cast<uint16_t>(static_cast<int16_t>(screenPt.y));
+        return static_cast<LPARAM>(lo | (hi << 16));
+    }
+
+    /// 按用户全局界面缩放倍率等比换算剪贴板面板逻辑 DIP 尺寸
+    static inline int scaleDipByUiMultiplier(int baseDip, float mult) noexcept {
+        return (std::max)(1, static_cast<int>(std::lround(baseDip * mult)));
+    }
+
+    /// 根据当前剪贴板配置与目标显示器 UI 缩放倍率构造定位求解输入
+    static inline PlacementInput buildScaledPlacementInput(
+        const tools3000::clipboard::ClipboardSettings& cfg,
+        float uiScale) {
+        PlacementInput pin{};
+        pin.mode = cfg.windowPositionMode;
+        pin.widthDip = scaleDipByUiMultiplier(
+            effectiveWidthDipForMode(
+                cfg.showPreviewPane, cfg.minimalMode, cfg.singlePaneWidthDip, cfg.splitPaneWidthDip),
+            uiScale);
+        pin.heightDip = scaleDipByUiMultiplier(cfg.windowHeightDip, uiScale);
+        pin.hasAnchor = cfg.hasFixedAnchor;
+        pin.anchorX = cfg.fixedX;
+        pin.anchorY = cfg.fixedY;
+        pin.anchorRelX = cfg.fixedRelX;
+        pin.anchorRelY = cfg.fixedRelY;
+        pin.anchorMonitorDevice = cfg.fixedMonitorDevice;
+        return pin;
+    }
+
+    /// 按当前生效单/双栏形态独立持久化记忆宽度 (DIP)
+    static inline void persistModeWidthDip(
+        tools3000::clipboard::ClipboardSettings& s,
+        int dipW) noexcept {
+        s.windowWidthDip = dipW;
+        if (isEffectiveSinglePaneMode(s.showPreviewPane, s.minimalMode)) {
+            s.singlePaneWidthDip = std::clamp(dipW, MIN_WINDOW_WIDTH_DIP, MAX_SINGLE_PANE_WIDTH_DIP);
+        } else {
+            s.splitPaneWidthDip = std::clamp(dipW, MIN_SPLIT_PANE_WIDTH_DIP, 2400);
+        }
+    }
+
+    /// 零分配快速提取查询快照 JSON 中的无符号整数字段（用于首屏快路径判断是否需阶段 2 全量补齐）
+    static inline uint64_t extractJsonUnsignedFieldFast(
+        const std::string& raw,
+        std::string_view keyPattern) noexcept {
+        const size_t pos = raw.find(keyPattern);
+        if (pos == std::string::npos) return 0;
+        size_t i = pos + keyPattern.size();
+        while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t')) ++i;
+        uint64_t val = 0;
+        bool any = false;
+        while (i < raw.size() && raw[i] >= '0' && raw[i] <= '9') {
+            any = true;
+            val = val * 10u + static_cast<uint64_t>(raw[i] - '0');
+            ++i;
+        }
+        return any ? val : 0;
+    }
+
+    /// 零反序列化快速扫描快照 JSON 中的去重来源应用进程名列表（用于后台按需增量补齐图标）
+    static inline std::vector<std::string> extractUniqueSourceAppsFast(const std::string& raw) {
+        std::vector<std::string> apps;
+        constexpr std::string_view needle = "\"sourceApp\":\"";
+        std::unordered_set<std::string> seen;
+        size_t pos = 0;
+        while ((pos = raw.find(needle, pos)) != std::string::npos) {
+            pos += needle.size();
+            const size_t end = raw.find('"', pos);
+            if (end == std::string::npos) break;
+            if (end > pos) {
+                std::string app = raw.substr(pos, end - pos);
+                if (seen.insert(app).second) {
+                    apps.push_back(std::move(app));
+                }
+            }
+            pos = end + 1;
+        }
+        return apps;
+    }
+
+    /// 无焦点保护态低级键盘钩子导航指令解析结果
+    struct OverlayNavCommand {
+        const char* navKey = nullptr;
+        int digit = 0;
+        bool needInteractiveFocus = false;
+        bool suppressAltMenu = false;
+
+        constexpr bool valid() const noexcept { return navKey != nullptr; }
+    };
+
+    /// 纯策略解析无焦点悬浮态按键路由指令（含方向键/翻页/回车粘贴/Ctrl+F/Ctrl+P/Alt+1..9 及未钉住快捷操作）
+    static constexpr OverlayNavCommand resolveOverlayNavCommand(
+        DWORD vk,
+        bool ctrl,
+        bool alt,
+        bool shift,
+        bool win,
+        bool pinned) noexcept {
+        if (win) return {};
+        if (!ctrl && !alt && !shift && vk == VK_ESCAPE) return {"Escape", 0, false, false};
+        if (!ctrl && !alt && (vk == VK_UP || vk == VK_DOWN)) {
+            return {vk == VK_UP ? "ArrowUp" : "ArrowDown", 0, false, false};
+        }
+        if (!ctrl && !alt && !shift && (vk == VK_PRIOR || vk == VK_NEXT)) {
+            return {vk == VK_PRIOR ? "PageUp" : "PageDown", 0, false, false};
+        }
+        if (!ctrl && !alt && vk == VK_RETURN) return {"Enter", 0, false, false};
+        if (!ctrl && !alt && !shift && vk == VK_F2) return {"EditNote", 0, true, false};
+        if (ctrl && !alt && !shift && vk == 'F') return {"FocusSearch", 0, true, false};
+        if (ctrl && !alt && !shift && vk == 'P') return {"TogglePin", 0, false, false};
+        if (alt && !ctrl && ((vk >= '1' && vk <= '9') || (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD9))) {
+            const int d = (vk >= '1' && vk <= '9')
+                ? static_cast<int>(vk - '0')
+                : static_cast<int>(vk - VK_NUMPAD0);
+            return {"AltDigit", d, false, true};
+        }
+        if (!pinned && !ctrl && !alt && !shift && vk == VK_HOME) return {"Home", 0, false, false};
+        if (!pinned && !ctrl && !alt && !shift && vk == VK_END) return {"End", 0, false, false};
+        if (!pinned && !ctrl && !alt && !shift && vk == VK_DELETE) return {"Delete", 0, false, false};
+        if (!pinned && ctrl && !alt && !shift && vk == 'A') return {"SelectAll", 0, false, false};
+        return {};
     }
 };
 

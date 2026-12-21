@@ -1,4 +1,5 @@
 #pragma once
+#include "capture/CaptureBindings.h"
 #include "capture/ScrollCapture.h"
 #include "capture/ScrollFilmstripDockPolicy.h"
 #include "capture/CaptureActionShortcutsConfig.h"
@@ -22,12 +23,13 @@
 namespace tools3000::capture {
 
 namespace ScrollCaptureHotkeyIds {
-    inline constexpr int kTogglePause = 0x7A01;
-    inline constexpr int kConfirm     = 0x7A02;
-    inline constexpr int kPin         = 0x7A03;
-    inline constexpr int kSaveAs      = 0x7A04;
-    inline constexpr int kCancel      = 0x7A05;
-    inline constexpr int kCopy        = 0x7A06;
+    inline constexpr int kTogglePause     = 0x7A01;
+    inline constexpr int kConfirm         = 0x7A02;
+    inline constexpr int kPin             = 0x7A03;
+    inline constexpr int kSaveAs          = 0x7A04;
+    inline constexpr int kCancel          = 0x7A05;
+    inline constexpr int kCopy            = 0x7A06;
+    inline constexpr int kUndoLastSegment = 0x7A07;
 } // namespace ScrollCaptureHotkeyIds
 
 struct ScrollHotkeySpec {
@@ -43,11 +45,11 @@ struct ScrollControlBarLayoutSnapshot {
     int barWidth = 0;
     int barHeight = 0;
     float dividerX = 0.0f;
-    std::array<D2D1_RECT_F, 5> buttonRects{};
-    std::array<std::wstring, 5> keycaps{};
-    std::array<std::wstring, 5> labels{};
-    std::array<float, 5> labelMeasuredWidths{};
-    std::array<float, 5> keyPillWidths{};
+    std::array<D2D1_RECT_F, 6> buttonRects{};
+    std::array<std::wstring, 6> keycaps{};
+    std::array<std::wstring, 6> labels{};
+    std::array<float, 6> labelMeasuredWidths{};
+    std::array<float, 6> keyPillWidths{};
     int compactLevel = 0;
 };
 
@@ -75,27 +77,25 @@ public:
     /// 获取当前可交互侧边胶片舱窗口句柄（供单测核验无穿透与硬件捕获排除状态）
     HWND dockWindowHandleForTest() const noexcept { return m_dockHwnd; }
 
+    /// 获取按需创建的 1:1 高清裁切放大带窗口句柄（拖拽裁切线期间才懒创建，平时为 nullptr）
+    HWND cutLoupeWindowHandleForTest() const noexcept { return m_loupeHwnd; }
+
     /// 获取长截图瞬态热键规格（SSOT：贴图热键动态跟随 /capture/shortcutPin，解绑时不注册；暂停态释放 Space）
     static inline std::vector<ScrollHotkeySpec> transientHotkeySpecs(bool autoScrollingActive) {
         using tools3000::core::ModKey;
-        const auto pinShortcut = loadCaptureActionShortcutsFromConfig().pin;
         std::vector<ScrollHotkeySpec> specs;
         specs.reserve(6);
-        if (autoScrollingActive) {
-            specs.push_back({ScrollCaptureHotkeyIds::kTogglePause, static_cast<std::uint32_t>(ModKey::None), VK_SPACE,
-                             "ScrollCapture.TogglePause", ScrollFinishAction::Confirm, true});
-        }
-        specs.push_back({ScrollCaptureHotkeyIds::kConfirm, static_cast<std::uint32_t>(ModKey::None), VK_RETURN,
-                         "ScrollCapture.Confirm", ScrollFinishAction::Confirm, false});
-        if (pinShortcut.isBound() && !pinShortcut.isMouseButton()) {
-            specs.push_back({ScrollCaptureHotkeyIds::kPin, pinShortcut.toWin32ModMask(),
-                             static_cast<UINT>(pinShortcut.vk),
-                             "ScrollCapture.Pin", ScrollFinishAction::Pin, false});
-        }
-        specs.push_back({ScrollCaptureHotkeyIds::kSaveAs, static_cast<std::uint32_t>(ModKey::Ctrl), 'S',
-                         "ScrollCapture.SaveAs", ScrollFinishAction::SaveAs, false});
-        specs.push_back({ScrollCaptureHotkeyIds::kCopy, static_cast<std::uint32_t>(ModKey::Ctrl), 'C',
-                         "ScrollCapture.Copy", ScrollFinishAction::Copy, false});
+        auto add = [&](const char* key,int id,const char* name,ScrollFinishAction action,bool pause=false) {
+            const auto& shortcut = bindings::get(key);
+            if (shortcut.isBound() && !shortcut.isMouseButton())
+                specs.push_back({id,shortcut.toWin32ModMask(),static_cast<UINT>(shortcut.vk),name,action,pause});
+        };
+        if (autoScrollingActive)
+            add("long.pause",ScrollCaptureHotkeyIds::kTogglePause,"ScrollCapture.TogglePause",ScrollFinishAction::Confirm,true);
+        add("long.done",ScrollCaptureHotkeyIds::kConfirm,"ScrollCapture.Confirm",ScrollFinishAction::Confirm);
+        add("long.pin",ScrollCaptureHotkeyIds::kPin,"ScrollCapture.Pin",ScrollFinishAction::Pin);
+        add("long.save",ScrollCaptureHotkeyIds::kSaveAs,"ScrollCapture.SaveAs",ScrollFinishAction::SaveAs);
+        add("long.copy",ScrollCaptureHotkeyIds::kCopy,"ScrollCapture.Copy",ScrollFinishAction::Copy);
         specs.push_back({ScrollCaptureHotkeyIds::kCancel, static_cast<std::uint32_t>(ModKey::None), VK_ESCAPE,
                          "ScrollCapture.Cancel", ScrollFinishAction::Cancelled, false});
         return specs;
@@ -211,6 +211,7 @@ public:
         const float gapIconKey = 6.5f * s;
         const float padR = 8.5f * s;
         const float btnGap = 5.5f * s;
+        float iconPadding = padL;
 
         struct BtnSpec {
             std::wstring label;
@@ -221,15 +222,19 @@ public:
             float totalW = 0.0f;
         };
 
-        const std::wstring pinKeycap = loadCaptureActionShortcutsFromConfig().pin.toWString();
-        std::array<BtnSpec, 5> specs = {{
+        const auto pinShortcut = bindings::get("long.pin");
+        const std::wstring pinKeycap = (pinShortcut.isBound() && !pinShortcut.isMouseButton())
+            ? pinShortcut.toDisplayWString(isChinese)
+            : std::wstring{};
+        std::array<BtnSpec, 6> specs = {{
             {isPausedOrHold ? (tools3000::core::trWCstrFor(isChinese, L"继续", L"Resume")) : (tools3000::core::trWCstrFor(isChinese, L"暂停", L"Pause")),
              isPausedOrHold ? (tools3000::core::trWCstrFor(isChinese, L"暂停", L"Pause")) : (tools3000::core::trWCstrFor(isChinese, L"继续", L"Resume")),
-             isPausedOrHold ? L"" : L"Space"},
+             isPausedOrHold ? L"" : bindings::label("long.pause",isChinese)},
             {tools3000::core::trWCstrFor(isChinese, L"贴图", L"Pin"), L"", pinKeycap},
-            {tools3000::core::trWCstrFor(isChinese, L"保存", L"Save"), L"", L"Ctrl+S"},
+            {tools3000::core::trWCstrFor(isChinese, L"保存", L"Save"), L"", bindings::label("long.save",isChinese)},
             {L"", L"", L"Esc"},
-            {tools3000::core::trWCstrFor(isChinese, L"完成", L"Done"), L"", L"Enter"}
+            {tools3000::core::trWCstrFor(isChinese, L"完成", L"Done"), L"", bindings::label("long.done",isChinese)},
+            {L"", L"", L""}
         }};
 
         auto evaluateSpecs = [&](float curDividerX) -> int {
@@ -249,7 +254,7 @@ public:
                 } else if (!sp.keycap.empty()) {
                     tw = padL + iconSize + gapIconKey + sp.keyW + padR;
                 } else {
-                    tw = padL + iconSize + padL;
+                    tw = 2.f * iconPadding + iconSize;
                 }
                 sp.totalW = std::ceil(tw);
                 sumBtnsW += sp.totalW;
@@ -277,6 +282,9 @@ public:
             // 第二级紧凑降级：若仍超出可用宽度，将贴图 (Pin) 与保存 (SaveAs) 收敛为纯图标紧凑按钮
             if (totalBarW > maxBarWidth) {
                 compactLevel = 2;
+                // Narrow only the horizontal padding of centered icon-only
+                // controls. Text buttons and their hit areas stay aligned.
+                iconPadding = 7.f * s;
                 specs[1].label.clear();
                 specs[1].altLabel.clear();
                 specs[2].label.clear();
@@ -295,17 +303,21 @@ public:
                     totalBarW = evaluateSpecs(dividerX);
                 }
             }
+            if (totalBarW > maxBarWidth) {
+                specs[4].label.clear();
+                totalBarW = evaluateSpecs(dividerX);
+            }
         }
 
         ScrollControlBarLayoutSnapshot snap{};
         snap.barWidth = totalBarW;
-        snap.barHeight = static_cast<int>(std::lround(54.0f * s));
+        snap.barHeight = static_cast<int>(std::lround(46.0f * s));
         snap.dividerX = dividerX;
         snap.compactLevel = compactLevel;
 
         float curX = dividerX + 10.0f * s;
-        const float btnTop = 8.0f * s;
-        const float btnBot = static_cast<float>(snap.barHeight) - 8.0f * s;
+        const float btnTop = 6.0f * s;
+        const float btnBot = static_cast<float>(snap.barHeight) - 6.0f * s;
         for (std::size_t i = 0; i < specs.size(); ++i) {
             snap.buttonRects[i] = D2D1::RectF(curX, btnTop, curX + specs[i].totalW, btnBot);
             snap.keycaps[i] = specs[i].keycap;
@@ -317,6 +329,33 @@ public:
         return snap;
     }
 
+    /// 纯策略判定：长截图全屏主边框分层窗口在 30Hz 定时器周期内是否确实需要重绘与 UpdateLayeredWindow 上传。
+    /// 停稳态（边框色/选区/尺寸未变且 260ms 帧脉冲已彻底清零）返回 false，将全屏合成带宽从 ~900MB/s 归零至 0。
+    static constexpr bool shouldRepaintMainBorderOverlay(
+        bool explicitDirty,
+        bool hasRenderTarget,
+        int curBorderColorId,
+        int lastBorderColorId,
+        int curClientW,
+        int curClientH,
+        int lastClientW,
+        int lastClientH,
+        const RECT& curCaptureRect,
+        const RECT& lastCaptureRect,
+        bool hasFlashNow,
+        bool lastHadFlash) noexcept {
+        if (explicitDirty || !hasRenderTarget) return true;
+        if (curBorderColorId != lastBorderColorId) return true;
+        if (curClientW != lastClientW || curClientH != lastClientH) return true;
+        if (curCaptureRect.left != lastCaptureRect.left ||
+            curCaptureRect.top != lastCaptureRect.top ||
+            curCaptureRect.right != lastCaptureRect.right ||
+            curCaptureRect.bottom != lastCaptureRect.bottom) {
+            return true;
+        }
+        return hasFlashNow || lastHadFlash;
+    }
+
 private:
     enum class ControlButtonId : int {
         None = -1,
@@ -325,6 +364,7 @@ private:
         SaveAs = 2,
         Cancel = 3,
         Confirm = 4,
+        Shortcuts = 5,
         Count = 5
     };
 
@@ -348,6 +388,7 @@ private:
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK controlWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK dockWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK loupeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     bool createResources();
     static bool ensureLayeredDib(HDC screenDc, int width, int height, LayeredDibCache& cache) noexcept;
@@ -355,6 +396,7 @@ private:
     void handleMainTargetDeviceLost() noexcept;
     void handleControlTargetDeviceLost() noexcept;
     void handleDockTargetDeviceLost() noexcept;
+    void handleLoupeTargetDeviceLost() noexcept;
     float measureTextWidth(const std::wstring& text, IDWriteTextFormat* fmt) const;
     ScrollControlBarLayoutSnapshot rebuildLayout(
         int workWidth, const std::wstring& statusText, const std::wstring& metricsStr, bool isPausedOrHold);
@@ -365,6 +407,14 @@ private:
     void renderDock(bool forceRedraw = false);
     void syncFilmstripFromEngine();
     void executeDockAction(ScrollDockHitTarget target);
+    void startDockAutoScrollTimer() noexcept;
+    void stopDockAutoScrollTimer() noexcept;
+    void applyDockCropDragAtY(float clientY);
+    void handleDockAutoScrollTick();
+    bool ensureCutLoupeWindow();
+    void updateAndRenderCutLoupe();
+    void hideCutLoupe() noexcept;
+    void destroyCutLoupe() noexcept;
     ControlButtonId hitTestControlButton(POINT clientPt, float padPx = 0.0f) const;
     void executeControlAction(ControlButtonId id);
     void registerTransientHotkeys();
@@ -377,7 +427,9 @@ private:
     HWND m_hwnd = nullptr;
     HWND m_controlHwnd = nullptr;
     HWND m_dockHwnd = nullptr;
+    HWND m_loupeHwnd = nullptr;
     HHOOK m_wheelHook = nullptr;
+    HHOOK m_navKeyHook = nullptr;
     RECT m_captureRect = {};
     mutable std::mutex m_controlRectMutex;
     RECT m_controlScreenRect = {};
@@ -386,6 +438,8 @@ private:
     bool m_hasThumbRect = false;
     bool m_dockVisible = false;
     bool m_dockCaptureExcluded = false;
+    bool m_loupeVisible = false;
+    bool m_loupeCaptureExcluded = false;
     int m_desiredBarWidth = 0;
     int m_desiredBarHeight = 0;
 
@@ -403,6 +457,11 @@ private:
     float m_dockScrollOffsetPx = 0.0f;
     bool m_dockAutoFollowBottom = true;
     int m_dockDraggingHandle = 0; // 0=none, 1=top, 2=bottom
+    bool m_dockAutoScrollTimerActive = false;
+    float m_dockLastDragClientY = 0.0f;
+    bool m_dockDraggingScroll = false;
+    float m_dockScrollDragStartY = 0.0f;
+    float m_dockScrollDragStartOffset = 0.0f;
     ScrollDockHitTarget m_dockHovered = ScrollDockHitTarget::None;
     ScrollDockHitTarget m_dockPressed = ScrollDockHitTarget::None;
     bool m_dockTrackingMouseLeave = false;
@@ -419,7 +478,7 @@ private:
     ControlButtonId m_pressedBtn = ControlButtonId::None;
     bool m_trackingMouseLeave = false;
     bool m_finishRequested = false;
-    std::array<ControlButtonRect, 5> m_buttonRects{};
+    std::array<ControlButtonRect, 6> m_buttonRects{};
 
     ScrollControlBarLayoutSnapshot m_cachedLayoutSnap{};
     bool m_layoutCacheValid = false;
@@ -439,19 +498,37 @@ private:
     ControlButtonId m_lastRenderedHoveredBtn = ControlButtonId::None;
     ControlButtonId m_lastRenderedPressedBtn = ControlButtonId::None;
 
+    void resetOverlayBorderDirtyState() noexcept {
+        m_overlayBorderDirty = true;
+        m_lastOverlayBorderColorId = -1;
+        m_lastOverlayCaptureRect = {};
+        m_lastOverlayClientW = 0;
+        m_lastOverlayClientH = 0;
+        m_lastOverlayHadFlash = false;
+    }
+
     uint64_t m_lastFlashTime = 0;
+    bool m_overlayBorderDirty = true;
+    int m_lastOverlayBorderColorId = -1;
+    RECT m_lastOverlayCaptureRect = {};
+    int m_lastOverlayClientW = 0;
+    int m_lastOverlayClientH = 0;
+    bool m_lastOverlayHadFlash = false;
 
     Microsoft::WRL::ComPtr<ID2D1Factory> m_d2dFactory;
     Microsoft::WRL::ComPtr<IDWriteFactory> m_dwriteFactory;
     Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> m_renderTarget;
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> m_controlRenderTarget;
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> m_dockRenderTarget;
+    Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> m_loupeRenderTarget;
     bool m_controlCaptureExcluded = false;
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> m_roundStrokeStyle;
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle> m_loupeDashStrokeStyle;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_statusFormat;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_metricsFormat;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_btnLabelFormat;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> m_keycapFormat;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_badgeFormat;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brushFlash;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brushBorder;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_brushBg;
@@ -484,7 +561,13 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_dockBtnHoverBg;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_dockBtnPressBg;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_dockHandleFill;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_dockHatchBrush;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_dockJumpPillBg;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_dockJumpPillHoverBg;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_dockBadgeBg;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_dockScrollTrackBrush;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_dockBitmap;
+    Microsoft::WRL::ComPtr<ID2D1Bitmap> m_loupeSliceBitmap;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> m_d2dBitmap;
     LayeredDibCache m_overlayDibCache{};
     LayeredDibCache m_controlDibCache{};

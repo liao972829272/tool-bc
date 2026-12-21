@@ -1,10 +1,12 @@
 #include "capture/CaptureOverlay.h"
+#include "capture/CaptureOverlayFocusPolicy.h"
 #include "capture/PinBorderChromeWindow.h"
 #include "core/i18n/UiI18n.h"
 #include "capture/AudioCapture.h"
 #include "capture/CaptureBackend.h"
 #include "capture/CursorOverlay.h"
 #include "capture/MarkupBaseHelper.h"
+#include "capture/CaptureModelessPinHelper.h"
 #include "core/logger/Logger.h"
 #include "core/utils/WinUtils.h"
 #include "core/events/EventBus.h"
@@ -29,6 +31,11 @@
 #include "core/utils/ThemeUtils.h"
 
 #include <opencv2/imgproc.hpp>
+#include <dwmapi.h>
+
+#ifndef DWMWA_CLOAKED
+#define DWMWA_CLOAKED 14
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -167,7 +174,10 @@ void CaptureOverlay::shutdown() {
     if (wasActive && m_closedCallback) m_closedCallback();
 }
 
-bool CaptureOverlay::createOverlayWindow(HINSTANCE hInstance, const RECT* customBounds) {
+bool CaptureOverlay::createOverlayWindow(
+    HINSTANCE hInstance,
+    const RECT* customBounds,
+    bool layeredPerPixelAlpha) {
     WNDCLASSEXW wc = {sizeof(wc)};
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = staticWndProc;
@@ -202,10 +212,12 @@ bool CaptureOverlay::createOverlayWindow(HINSTANCE hInstance, const RECT* custom
     // 误判为全屏独占应用而将系统任务栏 (Shell_TrayWnd) 压入 Z 序底层
     SetPropW(m_hwnd, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE));
 
-    // 默认全透明，事件穿透（直到开始截图）
-    SetLayeredWindowAttributes(m_hwnd, 0, 0, LWA_ALPHA);
+    // 分层逐像素 Alpha 模式 (ULW_ALPHA) 严禁调用 SetLayeredWindowAttributes（两者在 Win32 中互斥）
+    if (!layeredPerPixelAlpha) {
+        SetLayeredWindowAttributes(m_hwnd, 0, 0, LWA_ALPHA);
+    }
 
-    if (!m_renderer.initialize(m_hwnd, m_state)) {
+    if (!m_renderer.initialize(m_hwnd, m_state, layeredPerPixelAlpha)) {
         LOG_ERROR("截图覆盖层 Direct2D 初始化失败");
         DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
@@ -236,6 +248,12 @@ bool CaptureOverlay::createOverlayWindow(HINSTANCE hInstance, const RECT* custom
 }
 
 void CaptureOverlay::resetTransientOverlayState() {
+    m_state.modelessPinEdit = false;
+    m_state.pinEditOrigin = {0, 0};
+    m_state.pinEditBaseImage.release();
+    m_state.isDraggingModelessPin = false;
+    m_state.modelessPinDragLast = {0, 0};
+    m_state.collage = {};
     m_state.dragging = false;
     m_state.dragSpacePanActive = false;
     m_state.aspectRatio = AspectRatioPreset::Free;
@@ -275,14 +293,28 @@ void CaptureOverlay::resetTransientOverlayState() {
     m_state.hasCustomToolbarPos = false;
     m_state.hasLockedToolbarAnchor = false;
     m_state.isDraggingToolbar = false;
+    m_state.pressedToolbarButton.reset();
+    m_state.isSelectingText = false;
+    m_state.toolbarCustomizer.resetAll();
     m_state.sizeHudRect = {0, 0, 0, 0};
     m_state.sizeHudAspectBadgeRect = {0, 0, 0, 0};
     m_state.lastSizeHudEdge = -1;
     m_state.isSizeMenuOpen = false;
+    m_state.sizeInlineEdit.reset();
     m_state.openSubmenu = SubmenuType::None;
+    m_state.stylePopover.type = StylePopoverType::None;
+    m_state.stylePopover.isDraggingSlider = false;
+    m_state.stylePopover.sliderTrackRect = {};
     m_state.sliderPopup.type = SliderPopupType::None;
     m_state.sliderPopup.isDragging = false;
     m_state.dropdownMenu.type = DropdownType::None;
+    m_state.isErasingStroke = false;
+    m_state.eraserStartSnapshot = {};
+    m_state.hasEraserSnapshot = false;
+    m_state.eraserMutated = false;
+    m_state.hasLastEraserPt = false;
+    m_state.sourceApp.clear();
+    m_state.sourceWindowTitle.clear();
     m_state.toolbarLayoutValid = false;
     m_state.toolbarLayoutLongImage = false;
     m_state.toolbarLayoutViewport = {};
@@ -328,6 +360,7 @@ void CaptureOverlay::resetTransientOverlayState() {
 
 void CaptureOverlay::refreshMonitorCanvasRects() {
     m_state.monitorCanvasRects.clear();
+    m_state.monitorUiScales.clear();
     int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -352,7 +385,9 @@ void CaptureOverlay::refreshMonitorCanvasRects() {
         float vw = 0.0f;
         float vh = 0.0f;
         std::vector<D2D1_RECT_F>* out = nullptr;
-    } ctx{vx, vy, static_cast<float>(vw), static_cast<float>(vh), &m_state.monitorCanvasRects};
+        std::vector<float>* scales;
+    } ctx{vx, vy, static_cast<float>(vw), static_cast<float>(vh),
+          &m_state.monitorCanvasRects, &m_state.monitorUiScales};
 
     EnumDisplayMonitors(
         nullptr, nullptr,
@@ -368,6 +403,7 @@ void CaptureOverlay::refreshMonitorCanvasRects() {
                 const float b = (std::min)(c->vh, static_cast<float>(mi.rcMonitor.bottom - c->vy));
                 if (r - l >= 64.0f && b - t >= 64.0f) {
                     c->out->push_back(D2D1::RectF(l, t, r, b));
+                    c->scales->push_back(core::WinUtils::getUiScaleForMonitor(hMon));
                 }
             }
             return TRUE;
@@ -428,12 +464,49 @@ void CaptureOverlay::startSelection(
     const auto totalStarted = std::chrono::steady_clock::now();
 
     // 记录截图前的前台窗口及其是否处于窗口化/无边框全屏态：
-    // 若当前前台覆盖整屏（如游戏无边框全屏、播放器/浏览器 F11 全屏），需在创建覆盖层后动态移除 NonRudeHWND，
-    // 防止 Win11 explorer.exe (CRudeAppManager) 在 SetForegroundWindow(m_hwnd) 时退出 Rude Fullscreen 并抬起任务栏。
+    // 1. 严格校验来源前台窗口非本进程、未被 DWM Cloak 隐藏且位于当前虚拟桌面，
+    //    杜绝跨虚拟桌面置顶/高权限远控窗（如 ToDesk）被记录为还焦目标；
+    // 2. 若当前前台覆盖整屏（如游戏无边框全屏、播放器/浏览器 F11 全屏），需在创建覆盖层后动态移除 NonRudeHWND，
+    //    防止 Win11 explorer.exe (CRudeAppManager) 在 SetForegroundWindow(m_hwnd) 时退出 Rude Fullscreen 并抬起任务栏。
     HWND capturedPrevFg = GetForegroundWindow();
     if (m_hwnd && capturedPrevFg == m_hwnd) {
         capturedPrevFg = m_prevForegroundHwnd;
     }
+    auto isCapturedFgValidOnCurrentDesktop = [](HWND hwnd, HWND selfHwnd) noexcept -> bool {
+        if (!hwnd || !IsWindow(hwnd) || hwnd == selfHwnd ||
+            !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+            return false;
+        }
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == GetCurrentProcessId()) {
+            return false;
+        }
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+            return false;
+        }
+        HWND root = GetAncestor(hwnd, GA_ROOT);
+        if (root && root != hwnd && IsWindow(root)) {
+            DWORD rootCloaked = 0;
+            if (SUCCEEDED(DwmGetWindowAttribute(root, DWMWA_CLOAKED, &rootCloaked, sizeof(rootCloaked))) && rootCloaked != 0) {
+                return false;
+            }
+        }
+        if (!tools3000::core::WinUtils::isWindowVisibleOnCurrentDesktop(hwnd)) {
+            return false;
+        }
+        // 排除 Windows Shell 瞬态沉浸式浮层（开始菜单 / 任务栏搜索 / 通知中心），避免截屏结束后将焦点交回已收起菜单
+        const std::wstring cls = tools3000::core::WinUtils::getWindowClassName(hwnd);
+        const std::string exeName = tools3000::core::WinUtils::getProcessNameFromWindow(hwnd);
+        return CaptureOverlayFocusPolicy::shouldRecordAsPreviousForeground(cls, exeName);
+    };
+    if (!isCapturedFgValidOnCurrentDesktop(capturedPrevFg, m_hwnd)) {
+        capturedPrevFg = nullptr;
+    }
+
+    // 在覆盖层接管前台与冻屏前采集真实来源前台窗口进程名与标题（自动跳过 Tools3000 自身窗口）
+    const ForegroundWindowMeta capturedSourceMeta = queryCaptureSourceWindowMeta(capturedPrevFg);
 
     // 防御性安全重置：若上次截图/录屏覆盖层未正常清理，先执行全量复位
     if (m_hwnd || m_state.state.load() != OverlayState::Idle) {
@@ -472,6 +545,9 @@ void CaptureOverlay::startSelection(
     m_editPinnedCallback = nullptr;
     m_editLongImageCallback = nullptr;
     resetTransientOverlayState();
+    m_state.collage.enabled = mode == OverlayMode::Screenshot;
+    m_state.sourceApp = capturedSourceMeta.appName;
+    m_state.sourceWindowTitle = capturedSourceMeta.windowTitle;
     CaptureRegionHistory::instance().resetCursor();
     m_state.state = OverlayState::Selecting;
     m_state.dragStart = {0, 0};
@@ -637,31 +713,23 @@ void CaptureOverlay::startSelection(
         m_input.endDetectionSession();
     }
 
-    SetWindowPos(m_hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_SHOWWINDOW);
-    refreshMonitorCanvasRects();
-    setOverlayInputIsolation(true);
-
-    SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA);
-    if (options.showShortcutHints) {
-        const LONG pad = static_cast<LONG>(std::lround(52.0f * (m_state.dpiScale > 0.0f ? m_state.dpiScale : 1.0f)));
-        std::vector<RECT> initialAvoid = {
-            RECT{cursorScreen.x - pad, cursorScreen.y - pad, cursorScreen.x + pad, cursorScreen.y + pad}
-        };
-        ShortcutHintOverlay::instance().show(
-            mode == OverlayMode::RecordRegion
-                ? ShortcutHintContext::RecordSelecting
-                : ShortcutHintContext::CaptureSelecting,
-            cursorScreen,
-            initialAvoid);
-    } else {
-        ShortcutHintOverlay::instance().hide();
-    }
-    RedrawWindow(m_hwnd, nullptr, nullptr,
-                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
-    SetCapture(m_hwnd);
-    SetForegroundWindow(m_hwnd);
-    SetActiveWindow(m_hwnd);
-    SetFocus(m_hwnd);
+    const RECT overlayBounds{vx, vy, vx + vw, vy + vh};
+    presentAndActivateOverlay(overlayBounds, /*refreshMonitors=*/true, [&]() {
+        if (options.showShortcutHints) {
+            const LONG pad = static_cast<LONG>(std::lround(52.0f * (m_state.dpiScale > 0.0f ? m_state.dpiScale : 1.0f)));
+            std::vector<RECT> initialAvoid = {
+                RECT{cursorScreen.x - pad, cursorScreen.y - pad, cursorScreen.x + pad, cursorScreen.y + pad}
+            };
+            ShortcutHintOverlay::instance().show(
+                mode == OverlayMode::RecordRegion
+                    ? ShortcutHintContext::RecordSelecting
+                    : ShortcutHintContext::CaptureSelecting,
+                cursorScreen,
+                initialAvoid);
+        } else {
+            ShortcutHintOverlay::instance().hide();
+        }
+    });
     CaptureInput::ensureCursorVisible();
     m_input.updateHoverCursor(m_state.currentCursor);
     if (mode == OverlayMode::Screenshot) {
@@ -799,28 +867,18 @@ void CaptureOverlay::startEditPinned(const cv::Mat& image, const CaptureRegion& 
     m_renderer.invalidate();
     m_input.endDetectionSession();
 
-    SetWindowPos(m_hwnd, HWND_TOPMOST,
-                 GetSystemMetrics(SM_XVIRTUALSCREEN),
-                 GetSystemMetrics(SM_YVIRTUALSCREEN),
-                 GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                 GetSystemMetrics(SM_CYVIRTUALSCREEN),
-                 SWP_SHOWWINDOW);
-    refreshMonitorCanvasRects();
-    setOverlayInputIsolation(true);
-
-    if (m_state.options.showShortcutHints) {
-        ShortcutHintOverlay::instance().show(ShortcutHintContext::CaptureSelected, cursorScreen, {});
-    } else {
-        ShortcutHintOverlay::instance().hide();
-    }
-
-    SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA);
-    RedrawWindow(m_hwnd, nullptr, nullptr,
-                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
-    SetCapture(m_hwnd);
-    SetForegroundWindow(m_hwnd);
-    SetActiveWindow(m_hwnd);
-    SetFocus(m_hwnd);
+    const RECT pinnedEditBounds{
+        GetSystemMetrics(SM_XVIRTUALSCREEN),
+        GetSystemMetrics(SM_YVIRTUALSCREEN),
+        GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+        GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+    presentAndActivateOverlay(pinnedEditBounds, /*refreshMonitors=*/true, [&]() {
+        if (m_state.options.showShortcutHints) {
+            ShortcutHintOverlay::instance().show(ShortcutHintContext::CaptureSelected, cursorScreen, {});
+        } else {
+            ShortcutHintOverlay::instance().hide();
+        }
+    });
     CaptureInput::ensureCursorVisible();
     m_input.updateHoverCursor(m_state.currentCursor);
     tools3000::core::accessibility::announceOverlay(
@@ -844,15 +902,17 @@ void CaptureOverlay::startEditPinnedMarkup(
         realCancel();
     }
 
-    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     const int imgW = cleanBaseImage.cols;
     const int imgH = cleanBaseImage.rows;
+    const int pinCenterX = pinScreenRect.x + pinScreenRect.width / 2;
+    const int pinCenterY = pinScreenRect.y + pinScreenRect.height / 2;
+    HMONITOR hMon = nullptr;
+    const RECT overlayBounds = modeless_pin_helper::computeModelessOverlayBounds(pinScreenRect, hMon);
+    const int monW = static_cast<int>(overlayBounds.right - overlayBounds.left);
+    const int monH = static_cast<int>(overlayBounds.bottom - overlayBounds.top);
 
-    // 超出虚拟桌面尺寸的贴图（如 0.35x 缩小的超长截图）自动切入 1:1 长画布精修工作台，彻底避免下采样糊化
-    if (vw > 0 && vh > 0 && (imgW > vw || imgH > vh)) {
+    // 超出单屏物理尺寸的贴图（如 0.35x 缩小的超长截图）自动切入 1:1 长画布精修工作台，同样 100% 复用 F1 工具栏
+    if (imgW > monW || imgH > monH) {
         if (!startEditLongImage(cleanBaseImage, 1, nullptr)) {
             if (onFinished) onFinished(false, {}, {}, {});
             return;
@@ -873,14 +933,14 @@ void CaptureOverlay::startEditPinnedMarkup(
     GetCursorPos(&cursorScreen);
     m_state.options = {};
     m_state.options.autoDetectWindow = false;
-    m_state.options.showShortcutHints = tools3000::core::ConfigManager::instance().get<bool>(
-        "/capture/showShortcutHints", true);
+    m_state.options.showShortcutHints = false;
     m_state.mode = OverlayMode::Screenshot;
-    m_state.dpiScale = dpiScaleAt(cursorScreen);
-    m_state.currentCursor = {cursorScreen.x - vx, cursorScreen.y - vy};
+    m_state.dpiScale = tools3000::core::WinUtils::getUiScaleForMonitor(hMon);
+    m_state.currentCursor = {cursorScreen.x - overlayBounds.left, cursorScreen.y - overlayBounds.top};
 
-    if (!m_hwnd && (!m_hInstance || !createOverlayWindow(m_hInstance))) {
-        LOG_ERROR("Failed to initialize overlay window for pinned markup editing");
+    HINSTANCE hInst = m_hInstance ? m_hInstance : GetModuleHandleW(nullptr);
+    if (!createOverlayWindow(hInst, &overlayBounds, /*layeredPerPixelAlpha=*/true)) {
+        LOG_ERROR("Failed to initialize transparent modeless overlay window for pinned markup editing");
         if (onFinished) onFinished(false, {}, {}, {});
         return;
     }
@@ -889,68 +949,35 @@ void CaptureOverlay::startEditPinnedMarkup(
     m_editPinnedMarkupCallback = std::move(onFinished);
     m_editPinnedOriginalCleanBase = cleanBaseImage.clone();
     m_editLongImageCallback = nullptr;
+    m_lastEditPinnedScreenRect = pinScreenRect;
     resetTransientOverlayState();
+    m_state.modelessPinEdit = true;
+    m_state.pinEditBaseImage = cleanBaseImage.clone();
     m_state.state = OverlayState::Selected;
     m_state.overlayShowTick = GetTickCount();
     loadUserMarkupPreferences(false);
+    // 直接展开完整 F1 标注工具栏 + 次级属性栏，开箱即画
+    m_state.isMarkupToolActive = true;
 
-    // 以贴图中心为锚点在 1:1 原始物理像素空间展开编辑选区，严禁按 m_scale 对底图做任何有损缩放
-    const int pinCenterX = pinScreenRect.x + pinScreenRect.width / 2;
-    const int pinCenterY = pinScreenRect.y + pinScreenRect.height / 2;
-    POINT anchorPt{pinCenterX, pinCenterY};
-    HMONITOR hMon = MonitorFromPoint(anchorPt, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{};
-    mi.cbSize = sizeof(mi);
-    int screenLeft = pinCenterX - imgW / 2;
-    int screenTop = pinCenterY - imgH / 2;
-    if (hMon && GetMonitorInfoW(hMon, &mi)) {
-        const int monW = mi.rcMonitor.right - mi.rcMonitor.left;
-        const int monH = mi.rcMonitor.bottom - mi.rcMonitor.top;
-        if (imgW <= monW && imgH <= monH) {
-            screenLeft = std::clamp(screenLeft, static_cast<int>(mi.rcMonitor.left), static_cast<int>(mi.rcMonitor.right - imgW));
-            screenTop = std::clamp(screenTop, static_cast<int>(mi.rcMonitor.top), static_cast<int>(mi.rcMonitor.bottom - imgH));
-        }
-    }
-    screenLeft = std::clamp(screenLeft, vx, vx + (std::max)(0, vw - imgW));
-    screenTop = std::clamp(screenTop, vy, vy + (std::max)(0, vh - imgH));
+    // 尽量保持在贴图原屏幕左上角 1:1 展开（仅在缩放过或贴边溢出时平滑锚回屏幕内），零桌面冻结
+    int screenLeft = (pinScreenRect.width == imgW && pinScreenRect.height == imgH)
+        ? pinScreenRect.x
+        : (pinCenterX - imgW / 2);
+    int screenTop = (pinScreenRect.width == imgW && pinScreenRect.height == imgH)
+        ? pinScreenRect.y
+        : (pinCenterY - imgH / 2);
+    screenLeft = std::clamp(screenLeft, static_cast<int>(overlayBounds.left), static_cast<int>(overlayBounds.right - imgW));
+    screenTop = std::clamp(screenTop, static_cast<int>(overlayBounds.top), static_cast<int>(overlayBounds.bottom - imgH));
 
-    m_state.dragStart = {screenLeft - vx, screenTop - vy};
+    m_state.dragStart = {screenLeft - overlayBounds.left, screenTop - overlayBounds.top};
     m_state.dragEnd = {m_state.dragStart.x + imgW, m_state.dragStart.y + imgH};
+    m_state.pinEditOrigin = m_state.dragStart;
+    m_editPinnedInitialRect = cv::Rect(m_state.dragStart.x, m_state.dragStart.y, imgW, imgH);
 
-    if (!freezeScreen()) {
-        LOG_ERROR("Failed to freeze screen for pinned markup editing");
-        realCancel();
-        return;
-    }
-
-    const cv::Rect roi(m_state.dragStart.x, m_state.dragStart.y, imgW, imgH);
-    const cv::Rect clippedRoi = roi & cv::Rect(0, 0, m_state.frozenScreen.cols, m_state.frozenScreen.rows);
-    m_editPinnedInitialRect = clippedRoi;
-    if (clippedRoi.width == imgW && clippedRoi.height == imgH && !m_state.frozenScreen.empty()) {
-        try {
-            cv::Mat targetImage = cleanBaseImage;
-            const int targetChannels = m_state.frozenScreen.channels();
-            if (targetChannels == 4 && targetImage.channels() == 3) {
-                cv::cvtColor(targetImage, targetImage, cv::COLOR_BGR2BGRA);
-            } else if (targetChannels == 3 && targetImage.channels() == 4) {
-                cv::cvtColor(targetImage, targetImage, cv::COLOR_BGRA2BGR);
-            } else if (targetChannels == 1 && targetImage.channels() != 1) {
-                cv::cvtColor(targetImage, targetImage, cv::COLOR_BGR2GRAY);
-            }
-            if (targetImage.type() == m_state.frozenScreen.type()) {
-                targetImage.copyTo(m_state.frozenScreen(clippedRoi));
-            } else {
-                targetImage.convertTo(targetImage, m_state.frozenScreen.type());
-                targetImage.copyTo(m_state.frozenScreen(clippedRoi));
-            }
-        } catch (const std::exception& ex) {
-            LOG_ERROR("Pinned markup clean base copy failed: {}", ex.what());
-        }
-    }
-
-    syncMarkupBase(
-        m_state.frozenScreen,
-        clippedRoi,
+    syncOffsetMarkupBase(
+        m_state.pinEditBaseImage,
+        m_state.pinEditOrigin,
+        m_editPinnedInitialRect,
         m_state.markupBaseReady,
         m_state.markupBaseRect,
         m_state.markup);
@@ -959,36 +986,30 @@ void CaptureOverlay::startEditPinnedMarkup(
     }
     m_renderer.markMarkupDirty();
 
-    if (!m_renderer.updateScreenBitmap(m_state.frozenScreen)) {
-        LOG_ERROR("Failed to upload frozen screen bitmap for pinned markup editing");
+    if (!m_renderer.updateScreenBitmap(m_state.pinEditBaseImage)) {
+        LOG_ERROR("Failed to upload pin clean base bitmap for modeless markup editing");
         realCancel();
         return;
     }
 
-    m_renderer.invalidate();
+    const bool isZh = tools3000::core::isUiLanguageChinese();
+    m_state.loupeToastMessage = tools3000::core::trWCstrFor(
+        isZh,
+        L"非模态二次标注 · 点击外部照常操作其他窗口 · Alt+拖移贴图",
+        L"Modeless Annotate · Click outside to work freely · Alt+Drag to move");
+    m_state.loupeToastUntil = GetTickCount() + 2200;
 
-    SetWindowPos(m_hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_SHOWWINDOW);
-    refreshMonitorCanvasRects();
-    setOverlayInputIsolation(true);
-
-    if (m_state.options.showShortcutHints) {
-        ShortcutHintOverlay::instance().show(ShortcutHintContext::CaptureSelected, cursorScreen, {});
-    } else {
+    presentAndActivateOverlay(overlayBounds, /*refreshMonitors=*/false, [&]() {
         ShortcutHintOverlay::instance().hide();
+    });
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        SetTimer(m_hwnd, 1, 16, nullptr);
     }
-
-    SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA);
-    RedrawWindow(m_hwnd, nullptr, nullptr,
-                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
-    SetCapture(m_hwnd);
-    SetForegroundWindow(m_hwnd);
-    SetActiveWindow(m_hwnd);
-    SetFocus(m_hwnd);
     CaptureInput::ensureCursorVisible();
     m_input.updateHoverCursor(m_state.currentCursor);
     tools3000::core::accessibility::announceOverlay(
         m_hwnd,
-        tools3000::core::trWCstr(L"截图标注。使用工具栏完成标注；Enter 确认；Esc 取消。", L"Capture annotation. Use the toolbar to annotate; Enter to confirm; Esc to cancel.")
+        tools3000::core::trWCstr(L"贴图非模态标注。使用完整截屏工具栏标注；Enter 确认；Esc 取消。", L"Modeless pin annotation. Use full capture toolbar to annotate; Enter to confirm; Esc to cancel.")
     );
 }
 
@@ -1107,27 +1128,13 @@ bool CaptureOverlay::startEditLongImage(
 
     m_renderer.invalidate();
 
-    SetWindowPos(m_hwnd, HWND_TOPMOST,
-                 winBounds.left,
-                 winBounds.top,
-                 winBounds.right - winBounds.left,
-                 winBounds.bottom - winBounds.top,
-                 SWP_SHOWWINDOW);
-    setOverlayInputIsolation(true);
-
-    if (m_state.options.showShortcutHints) {
-        ShortcutHintOverlay::instance().show(ShortcutHintContext::CaptureSelected, cursorScreen, {});
-    } else {
-        ShortcutHintOverlay::instance().hide();
-    }
-
-    SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA);
-    RedrawWindow(m_hwnd, nullptr, nullptr,
-                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
-    SetCapture(m_hwnd);
-    SetForegroundWindow(m_hwnd);
-    SetActiveWindow(m_hwnd);
-    SetFocus(m_hwnd);
+    presentAndActivateOverlay(winBounds, /*refreshMonitors=*/false, [&]() {
+        if (m_state.options.showShortcutHints) {
+            ShortcutHintOverlay::instance().show(ShortcutHintContext::CaptureSelected, cursorScreen, {});
+        } else {
+            ShortcutHintOverlay::instance().hide();
+        }
+    });
     CaptureInput::ensureCursorVisible();
     m_input.updateHoverCursor(m_state.currentCursor);
     tools3000::core::accessibility::announceOverlay(
@@ -1136,6 +1143,185 @@ bool CaptureOverlay::startEditLongImage(
     );
     LOG_INFO("长截图精修工作台已打开: 尺寸={}x{}, 拼接帧数={}",
              m_state.frozenScreen.cols, m_state.frozenScreen.rows, m_state.longCanvas.frameCount);
+    return true;
+}
+
+bool CaptureOverlay::startEditHistoryImage(
+    const cv::Mat& image,
+    const CaptureRegion& region,
+    const std::string& sourceApp,
+    const std::string& windowTitle) {
+    tools3000::core::TraceId::Scope scope;
+    if (image.empty() || image.cols <= 0 || image.rows <= 0) {
+        return false;
+    }
+
+    if (m_hwnd || m_state.state.load() != OverlayState::Idle) {
+        realCancel();
+    }
+
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    const int imgW = image.cols;
+    const int imgH = image.rows;
+
+    auto buildHistoryEditOptions = []() {
+        auto& cfg = tools3000::core::ConfigManager::instance();
+        CaptureOptions opts;
+        const std::string fmt = cfg.get<std::string>("/capture/format", "png");
+        if (fmt == "jpg" || fmt == "jpeg") opts.format = ImageFormat::JPEG;
+        else if (fmt == "webp") opts.format = ImageFormat::WebP;
+        else if (fmt == "bmp") opts.format = ImageFormat::BMP;
+        else opts.format = ImageFormat::PNG;
+        opts.quality = std::clamp(cfg.get<int>("/capture/quality", 95), 1, 100);
+        opts.copyToClipboard = cfg.get<bool>("/capture/copyToClipboard", true);
+        opts.saveToFile = cfg.get<bool>("/capture/saveToFile", false);
+        opts.savePath.clear();
+        opts.autoDetectWindow = false;
+        opts.showShortcutHints = cfg.get<bool>("/capture/showShortcutHints", true);
+        opts.recordHistory = true;
+        opts.filenameTemplate = cfg.get<std::string>("/capture/filenameTemplate", "Tools3000_{datetime}");
+        return opts;
+    };
+
+    // 若历史图像超出当前虚拟桌面尺寸（如历史中的长截图），自动无缝切入长画布模式，同时保持标准截图交付管线
+    if (vw > 0 && vh > 0 && (imgW > vw || imgH > vh)) {
+        if (!startEditLongImage(image, 1, nullptr)) {
+            return false;
+        }
+        m_editLongImageCallback = nullptr;
+        m_state.options = buildHistoryEditOptions();
+        m_state.sourceApp = sourceApp;
+        m_state.sourceWindowTitle = windowTitle;
+        return true;
+    }
+
+    POINT cursorScreen{};
+    GetCursorPos(&cursorScreen);
+    m_state.options = buildHistoryEditOptions();
+    m_state.mode = OverlayMode::Screenshot;
+    m_state.dpiScale = dpiScaleAt(cursorScreen);
+    m_state.currentCursor = {cursorScreen.x - vx, cursorScreen.y - vy};
+
+    HINSTANCE hInst = m_hInstance ? m_hInstance : GetModuleHandleW(nullptr);
+    if (!m_hwnd && (!hInst || !createOverlayWindow(hInst))) {
+        LOG_ERROR("Failed to initialize overlay window for history image editing");
+        return false;
+    }
+
+    m_editPinnedCallback = nullptr;
+    m_editPinnedMarkupCallback = nullptr;
+    m_editPinnedOriginalCleanBase.release();
+    m_editPinnedInitialRect = {};
+    m_editLongImageCallback = nullptr;
+    resetTransientOverlayState();
+    m_state.sourceApp = sourceApp;
+    m_state.sourceWindowTitle = windowTitle;
+    m_state.state = OverlayState::Selected;
+    m_state.overlayShowTick = GetTickCount();
+    loadUserMarkupPreferences(false);
+
+    // 优先尝试在当前光标所在显示器工作区居中 1:1 展开，若原选区完全位于当前工作区内也可自然复用原位置
+    HMONITOR hMon = MonitorFromPoint(cursorScreen, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT workRect{vx, vy, vx + vw, vy + vh};
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        workRect = mi.rcWork;
+    }
+    const int workW = (std::max)(1, static_cast<int>(workRect.right - workRect.left));
+    const int workH = (std::max)(1, static_cast<int>(workRect.bottom - workRect.top));
+
+    int screenLeft = workRect.left + (workW - imgW) / 2;
+    int screenTop = workRect.top + (workH - imgH) / 2;
+    const bool regionFitsVirtually =
+        region.isValid() &&
+        region.width == imgW &&
+        region.height == imgH &&
+        region.x >= vx &&
+        region.y >= vy &&
+        region.x + imgW <= vx + vw &&
+        region.y + imgH <= vy + vh;
+    if (regionFitsVirtually) {
+        screenLeft = region.x;
+        screenTop = region.y;
+    } else if (imgW <= workW && imgH <= workH) {
+        screenLeft = std::clamp(screenLeft, static_cast<int>(workRect.left), static_cast<int>(workRect.right - imgW));
+        screenTop = std::clamp(screenTop, static_cast<int>(workRect.top), static_cast<int>(workRect.bottom - imgH));
+    }
+    screenLeft = std::clamp(screenLeft, vx, vx + (std::max)(0, vw - imgW));
+    screenTop = std::clamp(screenTop, vy, vy + (std::max)(0, vh - imgH));
+
+    m_state.dragStart = {screenLeft - vx, screenTop - vy};
+    m_state.dragEnd = {m_state.dragStart.x + imgW, m_state.dragStart.y + imgH};
+
+    if (!freezeScreen()) {
+        LOG_ERROR("Failed to freeze screen for history image editing");
+        realCancel();
+        return false;
+    }
+
+    const cv::Rect roi(m_state.dragStart.x, m_state.dragStart.y, imgW, imgH);
+    const cv::Rect clippedRoi = roi & cv::Rect(0, 0, m_state.frozenScreen.cols, m_state.frozenScreen.rows);
+    if (clippedRoi.width > 0 && clippedRoi.height > 0 && !m_state.frozenScreen.empty()) {
+        try {
+            cv::Mat targetImage = image;
+            if (targetImage.cols != clippedRoi.width || targetImage.rows != clippedRoi.height) {
+                cv::resize(targetImage, targetImage, clippedRoi.size(), 0, 0, cv::INTER_AREA);
+            }
+            const int targetChannels = m_state.frozenScreen.channels();
+            if (targetChannels == 4 && targetImage.channels() == 3) {
+                cv::cvtColor(targetImage, targetImage, cv::COLOR_BGR2BGRA);
+            } else if (targetChannels == 3 && targetImage.channels() == 4) {
+                cv::cvtColor(targetImage, targetImage, cv::COLOR_BGRA2BGR);
+            } else if (targetChannels == 1 && targetImage.channels() != 1) {
+                cv::cvtColor(targetImage, targetImage, cv::COLOR_BGR2GRAY);
+            }
+            if (targetImage.type() == m_state.frozenScreen.type()) {
+                targetImage.copyTo(m_state.frozenScreen(clippedRoi));
+            } else {
+                targetImage.convertTo(targetImage, m_state.frozenScreen.type());
+                targetImage.copyTo(m_state.frozenScreen(clippedRoi));
+            }
+        } catch (const std::exception& ex) {
+            LOG_ERROR("History image base copy failed: {}", ex.what());
+        }
+    }
+
+    syncMarkupBase(
+        m_state.frozenScreen,
+        clippedRoi,
+        m_state.markupBaseReady,
+        m_state.markupBaseRect,
+        m_state.markup);
+    m_renderer.markMarkupDirty();
+
+    if (!m_renderer.updateScreenBitmap(m_state.frozenScreen)) {
+        LOG_ERROR("Failed to upload frozen screen bitmap for history image editing");
+        realCancel();
+        return false;
+    }
+
+    m_renderer.invalidate();
+    m_input.endDetectionSession();
+
+    const RECT historyBounds{vx, vy, vx + vw, vy + vh};
+    presentAndActivateOverlay(historyBounds, /*refreshMonitors=*/true, [&]() {
+        if (m_state.options.showShortcutHints) {
+            ShortcutHintOverlay::instance().show(ShortcutHintContext::CaptureSelected, cursorScreen, {});
+        } else {
+            ShortcutHintOverlay::instance().hide();
+        }
+    });
+    CaptureInput::ensureCursorVisible();
+    m_input.updateHoverCursor(m_state.currentCursor);
+    tools3000::core::accessibility::announceOverlay(
+        m_hwnd,
+        tools3000::core::trWCstr(L"截图标注。使用工具栏完成标注；Enter 确认；Esc 取消。", L"Capture annotation. Use the toolbar to annotate; Enter to confirm; Esc to cancel.")
+    );
+    LOG_INFO("History image annotation opened: {}x{}, sourceApp={}", imgW, imgH, sourceApp);
     return true;
 }
 
@@ -1191,6 +1377,8 @@ bool CaptureOverlay::freezeScreen() {
         copied = BitBlt(hdcMem, 0, 0, w, h, hdcScreen, x, y, SRCCOPY);
     }
     if (copied && pixels != nullptr) {
+        // 完成 GDI 对 DIB 的写入，再由 CPU 将 HDR 区域合成到同一块内存。
+        GdiFlush();
         // #221 混合多屏 HDR 按屏精确覆盖：非 HDR 显示器 0 开销，HDR 显示器经 FP16 + Filmic Tone Mapping 还原真实色彩
         (void)captureHdrDisplaysIntoVirtualBgra(
             static_cast<std::uint8_t*>(pixels), w, h, w * 4, x, y, 120u);
@@ -1273,8 +1461,22 @@ void CaptureOverlay::setShortcutHintsEnabled(bool enabled) {
 }
 
 void CaptureOverlay::cleanupAfterDelivery(bool trimMemory) {
+    stopFocusRetryTimer();
+    m_shellDismissEscapeSent = false;
+    m_suppressSyntheticEscUntilTick = 0;
     setOverlayInputIsolation(false);
     m_state.dragging = false;
+    m_state.dragSpacePanActive = false;
+    m_state.pressedToolbarButton.reset();
+    m_state.isSelectingText = false;
+    m_state.isDraggingToolbar = false;
+    m_state.isErasingStroke = false;
+    m_state.stylePopover.type = StylePopoverType::None;
+    m_state.stylePopover.isDraggingSlider = false;
+    m_state.sliderPopup.type = SliderPopupType::None;
+    m_state.sliderPopup.isDragging = false;
+    m_state.dropdownMenu.type = DropdownType::None;
+    m_state.toolbarCustomizer.resetAll();
     m_state.isMarking = false;
     m_state.isManipulating = false;
     m_state.hasManipulateStartElement = false;
@@ -1289,6 +1491,11 @@ void CaptureOverlay::cleanupAfterDelivery(bool trimMemory) {
     m_state.animVelocity = {};
     m_state.longCanvas.reset();
     m_state.toolbarLayoutLongImage = false;
+    m_state.modelessPinEdit = false;
+    m_state.pinEditOrigin = {0, 0};
+    m_state.pinEditBaseImage.release();
+    m_state.isDraggingModelessPin = false;
+    m_state.modelessPinDragLast = {0, 0};
     if (m_hwnd) {
         KillTimer(m_hwnd, 1);
         KillTimer(m_hwnd, kTimerLongCanvasAutoScrollId);
@@ -1314,9 +1521,144 @@ void CaptureOverlay::cleanupAfterDelivery(bool trimMemory) {
     }
 }
 
+namespace {
+
+enum class ForegroundRestoreAction : int {
+    KeepCurrent = 0,
+    RestorePrevTarget = 1,
+    FallbackCurrentDesktop = 2,
+};
+
+ForegroundRestoreAction evaluateForegroundRestoreAction(
+    bool hasValidPrevFg,
+    bool prevFgIsSelfProcess,
+    bool prevFgVisibleOnCurrentDesktop,
+    bool prevWasFullscreen,
+    bool curFgIsNull,
+    bool curFgIsSelfOverlay,
+    bool curFgIsSelfOtherWindow,
+    bool curFgVisibleOnCurrentDesktop,
+    bool switchingToSelfDialog) noexcept {
+    // 若正在切入本进程其他弹窗（OCR/贴图/演播室/另存为）或前台已落至本进程其他可见窗口，绝不抢焦
+    if (switchingToSelfDialog || curFgIsSelfOtherWindow) {
+        return ForegroundRestoreAction::KeepCurrent;
+    }
+
+    const bool canRestorePrev =
+        hasValidPrevFg && !prevFgIsSelfProcess && prevFgVisibleOnCurrentDesktop;
+    const bool currentFgUnsafe = curFgIsNull || !curFgVisibleOnCurrentDesktop;
+
+    if (canRestorePrev) {
+        if (prevWasFullscreen || curFgIsSelfOverlay || currentFgUnsafe) {
+            return ForegroundRestoreAction::RestorePrevTarget;
+        }
+        return ForegroundRestoreAction::KeepCurrent;
+    }
+
+    if (currentFgUnsafe && !curFgIsSelfOverlay) {
+        return ForegroundRestoreAction::FallbackCurrentDesktop;
+    }
+    return ForegroundRestoreAction::KeepCurrent;
+}
+
+bool isHwndCloaked(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return true;
+    }
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (root && root != hwnd && IsWindow(root)) {
+        DWORD rootCloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(root, DWMWA_CLOAKED, &rootCloaked, sizeof(rootCloaked))) && rootCloaked != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isSelfProcessWindow(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+HWND findCurrentDesktopFallbackForeground(HWND excludeHwnd) noexcept {
+    struct EnumCtx {
+        HWND exclude = nullptr;
+        DWORD selfPid = 0;
+        HWND found = nullptr;
+    } ctx{excludeHwnd, GetCurrentProcessId(), nullptr};
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lParam) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lParam);
+            if (!c || !hwnd || hwnd == c->exclude || !IsWindow(hwnd)) {
+                return TRUE;
+            }
+            if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+                return TRUE;
+            }
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid == c->selfPid) {
+                return TRUE;
+            }
+            const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if ((exStyle & WS_EX_TOOLWINDOW) != 0 || (exStyle & WS_EX_NOACTIVATE) != 0) {
+                return TRUE;
+            }
+            if (isHwndCloaked(hwnd) ||
+                !tools3000::core::WinUtils::isWindowVisibleOnCurrentDesktop(hwnd)) {
+                return TRUE;
+            }
+            RECT rc{};
+            if (!GetWindowRect(hwnd, &rc) || (rc.right - rc.left) < 32 || (rc.bottom - rc.top) < 32) {
+                return TRUE;
+            }
+            c->found = hwnd;
+            return FALSE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+
+    if (ctx.found && IsWindow(ctx.found)) {
+        return ctx.found;
+    }
+    HWND shellWnd = GetShellWindow();
+    if (shellWnd && IsWindow(shellWnd) && !isHwndCloaked(shellWnd)) {
+        return shellWnd;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+extern "C" __declspec(dllexport) int Tools3000CaptureEvalForegroundRestoreDecision(
+    bool hasValidPrevFg,
+    bool prevFgIsSelfProcess,
+    bool prevFgVisibleOnCurrentDesktop,
+    bool prevWasFullscreen,
+    bool curFgIsNull,
+    bool curFgIsSelfOverlay,
+    bool curFgIsSelfOtherWindow,
+    bool curFgVisibleOnCurrentDesktop,
+    bool switchingToSelfDialog) noexcept {
+    return static_cast<int>(evaluateForegroundRestoreAction(
+        hasValidPrevFg,
+        prevFgIsSelfProcess,
+        prevFgVisibleOnCurrentDesktop,
+        prevWasFullscreen,
+        curFgIsNull,
+        curFgIsSelfOverlay,
+        curFgIsSelfOtherWindow,
+        curFgVisibleOnCurrentDesktop,
+        switchingToSelfDialog));
+}
+
 bool CaptureOverlay::isWindowedFullscreenForeground(HWND fgHwnd, HWND selfHwnd) noexcept {
     if (!fgHwnd || !IsWindow(fgHwnd) || fgHwnd == selfHwnd ||
-        !IsWindowVisible(fgHwnd) || IsIconic(fgHwnd)) {
+        !IsWindowVisible(fgHwnd) || IsIconic(fgHwnd) || isHwndCloaked(fgHwnd)) {
         return false;
     }
     if (fgHwnd == GetDesktopWindow() || fgHwnd == GetShellWindow()) {
@@ -1382,19 +1724,259 @@ void CaptureOverlay::syncNonRudeWindowProp() noexcept {
 }
 
 void CaptureOverlay::restoreFullscreenForeground(HWND prevFg, bool wasFullscreen) noexcept {
-    if (!wasFullscreen || !prevFg || !IsWindow(prevFg) ||
-        !IsWindowVisible(prevFg) || IsIconic(prevFg)) {
+    HWND curFg = GetForegroundWindow();
+    const bool curFgIsNull = (curFg == nullptr || !IsWindow(curFg));
+    const bool curFgIsSelfOverlay = (!curFgIsNull && m_hwnd != nullptr && curFg == m_hwnd);
+    const bool curFgVisibleOnCurrent =
+        (!curFgIsNull && !isHwndCloaked(curFg) &&
+         tools3000::core::WinUtils::isWindowVisibleOnCurrentDesktop(curFg));
+    const bool curFgIsSelfOther =
+        (!curFgIsNull && !curFgIsSelfOverlay && isSelfProcessWindow(curFg) && curFgVisibleOnCurrent);
+
+    const bool hasValidPrev =
+        (prevFg != nullptr && IsWindow(prevFg) && prevFg != m_hwnd &&
+         IsWindowVisible(prevFg) && !IsIconic(prevFg));
+    const bool prevIsSelf = hasValidPrev && isSelfProcessWindow(prevFg);
+    const bool prevVisibleOnCurrent =
+        hasValidPrev && !isHwndCloaked(prevFg) &&
+        tools3000::core::WinUtils::isWindowVisibleOnCurrentDesktop(prevFg);
+
+    const ForegroundRestoreAction action = evaluateForegroundRestoreAction(
+        hasValidPrev,
+        prevIsSelf,
+        prevVisibleOnCurrent,
+        wasFullscreen,
+        curFgIsNull,
+        curFgIsSelfOverlay,
+        curFgIsSelfOther,
+        curFgVisibleOnCurrent,
+        /*switchingToSelfDialog=*/false);
+
+    if (action == ForegroundRestoreAction::RestorePrevTarget) {
+        if (curFg != prevFg) {
+            SetForegroundWindow(prevFg);
+        }
+    } else if (action == ForegroundRestoreAction::FallbackCurrentDesktop) {
+        if (HWND fallbackHwnd = findCurrentDesktopFallbackForeground(m_hwnd)) {
+            SetForegroundWindow(fallbackHwnd);
+        }
+    }
+}
+
+void CaptureOverlay::stopFocusRetryTimer() noexcept {
+    m_focusRetryCount = 0;
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        KillTimer(m_hwnd, CaptureOverlayFocusPolicy::kFocusRetryTimerId);
+    }
+}
+
+bool CaptureOverlay::claimOverlayForeground(bool allowShellDismissBoost) noexcept {
+    if (!m_hwnd || !IsWindow(m_hwnd)) {
+        return false;
+    }
+    auto isOverlayForeground = [hwnd = m_hwnd]() noexcept -> bool {
+        const HWND fg = GetForegroundWindow();
+        return fg == hwnd || (fg != nullptr && IsChild(hwnd, fg) != FALSE);
+    };
+    auto tryRaiseAndFocus = [hwnd = m_hwnd]() noexcept {
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+    };
+
+    auto isWindowShellTransient = [](HWND candidate) noexcept -> bool {
+        if (!candidate || !IsWindow(candidate)) return false;
+        const HWND root = GetAncestor(candidate, GA_ROOT);
+        const HWND target = (root && IsWindow(root)) ? root : candidate;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(target, &pid);
+        if (pid == 0 || pid == GetCurrentProcessId()) return false;
+        return CaptureOverlayFocusPolicy::isShellTransientOverlayWindow(
+            tools3000::core::WinUtils::getWindowClassName(target),
+            tools3000::core::WinUtils::getProcessNameFromWindow(target));
+    };
+
+    const HWND initialFg = GetForegroundWindow();
+    const bool initialFgShellTransient = isWindowShellTransient(initialFg);
+    POINT cursorPt{};
+    const bool cursorOverShellTransient =
+        (GetCursorPos(&cursorPt) != FALSE) && isWindowShellTransient(WindowFromPoint(cursorPt));
+
+    // Issue #370 终极破带：Win11 开始菜单 / 任务栏搜索位于高于 ZBID_DESKTOP 的 ZBID_IMMERSIVE_START，
+    // 只要未真正收起就会死死盖在冻屏覆盖层之上并截走区域内全部鼠标事件（WM_CANCELMODE 对 XAML 开始菜单无效）。
+    // 此时冻屏底图已 100% 锁定开始菜单像素并展示于底层，发送一次带保护窗的合成 Escape 促其优雅退出 Immersive Band，
+    // 0 闪烁无缝交棒给截屏覆盖层。
+    if (CaptureOverlayFocusPolicy::shouldDismissShellOverlayWithEscape(
+            allowShellDismissBoost,
+            initialFgShellTransient,
+            cursorOverShellTransient,
+            m_shellDismissEscapeSent)) {
+        m_shellDismissEscapeSent = true;
+        m_suppressSyntheticEscUntilTick =
+            GetTickCount64() + CaptureOverlayFocusPolicy::kSyntheticEscSuppressWindowMs;
+        if (initialFg && IsWindow(initialFg) && initialFgShellTransient) {
+            PostMessageW(initialFg, WM_CANCELMODE, 0, 0);
+        }
+        INPUT escInputs[2]{};
+        escInputs[0].type = INPUT_KEYBOARD;
+        escInputs[0].ki.wVk = VK_ESCAPE;
+        escInputs[0].ki.dwExtraInfo = CaptureOverlayFocusPolicy::kInternalKeyboardExtraTag;
+        escInputs[1].type = INPUT_KEYBOARD;
+        escInputs[1].ki.wVk = VK_ESCAPE;
+        escInputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        escInputs[1].ki.dwExtraInfo = CaptureOverlayFocusPolicy::kInternalKeyboardExtraTag;
+        SendInput(2, escInputs, sizeof(INPUT));
+        Sleep(12);
+    }
+
+    AllowSetForegroundWindow(ASFW_ANY);
+    AllowSetForegroundWindow(GetCurrentProcessId());
+    LockSetForegroundWindow(LSFW_UNLOCK);
+
+    auto isOverlayForegroundAndUncovered = [&]() noexcept -> bool {
+        if (!isOverlayForeground()) return false;
+        POINT pt{};
+        if (GetCursorPos(&pt) != FALSE && isWindowShellTransient(WindowFromPoint(pt))) {
+            return false;
+        }
+        return true;
+    };
+
+    // Tier 1: 直接合法置顶与前台激活
+    tryRaiseAndFocus();
+    if (isOverlayForegroundAndUncovered()) {
+        return true;
+    }
+
+    // Tier 2: 无副作用按键破锁（严禁调用 SwitchToThisWindow(hwnd, TRUE)，避免 Win11 26100+ 触发 ForegroundStaging 保护带）
+    const bool physAltDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+    const auto pulseKind = CaptureOverlayFocusPolicy::selectUnlockPulse(physAltDown);
+    if (pulseKind == CaptureOverlayFocusPolicy::UnlockPulseKind::MaskedLeftAlt) {
+        INPUT inputs[4]{};
+        for (auto& inp : inputs) {
+            inp.type = INPUT_KEYBOARD;
+            inp.ki.dwExtraInfo = CaptureOverlayFocusPolicy::kInternalKeyboardExtraTag;
+        }
+        inputs[0].ki.wVk = VK_LMENU;
+        inputs[0].ki.wScan = CaptureOverlayFocusPolicy::kLeftAltScanCode;
+        inputs[1].ki.wVk = CaptureOverlayFocusPolicy::kAltSuppressMaskVk;
+        inputs[2].ki.wVk = CaptureOverlayFocusPolicy::kAltSuppressMaskVk;
+        inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+        inputs[3].ki.wVk = VK_LMENU;
+        inputs[3].ki.wScan = CaptureOverlayFocusPolicy::kLeftAltScanCode;
+        inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(4, inputs, sizeof(INPUT));
+    } else {
+        INPUT inputs[2]{};
+        inputs[0].type = INPUT_KEYBOARD;
+        inputs[0].ki.wVk = VK_F24;
+        inputs[0].ki.dwExtraInfo = CaptureOverlayFocusPolicy::kInternalKeyboardExtraTag;
+        inputs[1].type = INPUT_KEYBOARD;
+        inputs[1].ki.wVk = VK_F24;
+        inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        inputs[1].ki.dwExtraInfo = CaptureOverlayFocusPolicy::kInternalKeyboardExtraTag;
+        SendInput(2, inputs, sizeof(INPUT));
+    }
+    Sleep(1);
+    tryRaiseAndFocus();
+    if (isOverlayForegroundAndUncovered()) {
+        return true;
+    }
+
+    // Tier 3: 若前台线程未假死，短时 AttachThreadInput 共享输入状态直夺前台（覆盖 Win11 StartMenuExperienceHost）
+    const HWND fg = GetForegroundWindow();
+    const DWORD curTid = GetCurrentThreadId();
+    DWORD fgPid = 0;
+    const DWORD fgTid = (fg && IsWindow(fg)) ? GetWindowThreadProcessId(fg, &fgPid) : 0;
+    const bool fgIsShellTransient = (fg && fgPid != 0 && fgPid != GetCurrentProcessId())
+        ? CaptureOverlayFocusPolicy::isShellTransientOverlayWindow(
+              tools3000::core::WinUtils::getWindowClassName(fg),
+              tools3000::core::WinUtils::getProcessNameFromWindow(fg))
+        : false;
+
+    if (fgTid != 0 && fgTid != curTid && !IsHungAppWindow(fg)) {
+        const bool attached = (AttachThreadInput(curTid, fgTid, TRUE) != FALSE);
+        tryRaiseAndFocus();
+        if (attached) {
+            AttachThreadInput(curTid, fgTid, FALSE);
+        }
+        if (isOverlayForegroundAndUncovered()) {
+            return true;
+        }
+    }
+
+    // Tier 4（仅在冻屏完成后且前台明确为开始菜单/任务栏搜索等 Shell 瞬态高 Band 窗时）:
+    // 异步投递 WM_CANCELMODE 促使其退出 Immersive Z-Order Band，再立即抬升本覆盖层获焦。
+    if (allowShellDismissBoost && fgIsShellTransient && fg && IsWindow(fg)) {
+        PostMessageW(fg, WM_CANCELMODE, 0, 0);
+        Sleep(2);
+        tryRaiseAndFocus();
+    }
+
+    return isOverlayForegroundAndUncovered();
+}
+
+void CaptureOverlay::presentAndActivateOverlay(
+    const RECT& bounds,
+    bool refreshMonitors,
+    const std::function<void()>& updateHints) {
+    if (!m_hwnd || !IsWindow(m_hwnd)) {
         return;
     }
-    SetForegroundWindow(prevFg);
+    stopFocusRetryTimer();
+    m_shellDismissEscapeSent = false;
+    m_suppressSyntheticEscUntilTick = 0;
+    const int width = (std::max)(1, static_cast<int>(bounds.right - bounds.left));
+    const int height = (std::max)(1, static_cast<int>(bounds.bottom - bounds.top));
+
+    if (m_renderer.isLayeredPerPixelAlpha()) {
+        SetWindowPos(m_hwnd, HWND_TOPMOST, bounds.left, bounds.top, width, height, SWP_NOACTIVATE);
+        if (refreshMonitors) refreshMonitorCanvasRects();
+        setOverlayInputIsolation(true);
+        if (updateHints) updateHints();
+        m_renderer.render(m_state);
+        SetWindowPos(m_hwnd, HWND_TOPMOST, bounds.left, bounds.top, width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    } else {
+        SetLayeredWindowAttributes(m_hwnd, 0, 255, LWA_ALPHA);
+        SetWindowPos(m_hwnd, HWND_TOPMOST, bounds.left, bounds.top, width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        if (refreshMonitors) refreshMonitorCanvasRects();
+        setOverlayInputIsolation(true);
+        if (updateHints) updateHints();
+        RedrawWindow(m_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    }
+
+    // 必须先成功夺取前台焦点（促使 Win11 开始菜单退出 Immersive Band），再执行 SetActiveWindow / SetFocus；
+    // 严禁在用户尚未按下鼠标左键前盲目预占 SetCapture，避免拖拽选区时与系统捕获状态打架。
+    const bool claimed = claimOverlayForeground(/*allowShellDismissBoost=*/true);
+    SetActiveWindow(m_hwnd);
+    SetFocus(m_hwnd);
+
+    if (!claimed) {
+        m_focusRetryCount = 0;
+        const HWND currentFg = GetForegroundWindow();
+        DWORD fgPid = 0;
+        if (currentFg) GetWindowThreadProcessId(currentFg, &fgPid);
+        LOG_WARN(
+            "CaptureOverlay initial foreground claim deferred (fgClass={}, fgPid={}); scheduling short focus retry",
+            currentFg ? tools3000::core::WinUtils::wstringToUtf8(tools3000::core::WinUtils::getWindowClassName(currentFg)) : "none",
+            fgPid);
+        SetTimer(
+            m_hwnd,
+            CaptureOverlayFocusPolicy::kFocusRetryTimerId,
+            CaptureOverlayFocusPolicy::kFocusRetryIntervalMs,
+            nullptr);
+    }
 }
 
 void CaptureOverlay::realCancel() {
+    stopFocusRetryTimer();
+    m_shellDismissEscapeSent = false;
+    m_suppressSyntheticEscUntilTick = 0;
     HWND prevFg = std::exchange(m_prevForegroundHwnd, nullptr);
     const bool prevWasFullscreen = std::exchange(m_prevForegroundWasFullscreen, false);
 
     if (m_state.state.load() != OverlayState::Idle &&
-        !m_state.frozenScreen.empty() &&
+        m_state.hasActiveBaseImage() &&
         m_state.mode != OverlayMode::RecordRegion) {
         saveUserMarkupPreferences(m_state);
     }
@@ -1412,6 +1994,17 @@ void CaptureOverlay::realCancel() {
 
     m_state.state = OverlayState::Idle;
     m_state.dragging = false;
+    m_state.dragSpacePanActive = false;
+    m_state.pressedToolbarButton.reset();
+    m_state.isSelectingText = false;
+    m_state.isDraggingToolbar = false;
+    m_state.isErasingStroke = false;
+    m_state.stylePopover.type = StylePopoverType::None;
+    m_state.stylePopover.isDraggingSlider = false;
+    m_state.sliderPopup.type = SliderPopupType::None;
+    m_state.sliderPopup.isDragging = false;
+    m_state.dropdownMenu.type = DropdownType::None;
+    m_state.toolbarCustomizer.resetAll();
     m_state.isMarking = false;
     m_state.isManipulating = false;
     m_state.hasManipulateStartElement = false;
@@ -1422,11 +2015,18 @@ void CaptureOverlay::realCancel() {
     ReleaseCapture();
     SetCursor(LoadCursor(nullptr, IDC_ARROW));
 
+    const bool shouldRestoreForeground = (!editPinnedCb && !editPinnedMarkupCb && !editLongCb);
+    if (shouldRestoreForeground) {
+        // 阶段 1（隐藏前持锁直交）：覆盖层仍处前台时主动将 Foreground Lock 移交给当前虚拟桌面原窗口，
+        // 从根源阻止 ShowWindow(SW_HIDE) 触发全局 Z-Order 搜索而落到另一虚拟桌面的置顶/高权限远控窗。
+        restoreFullscreenForeground(prevFg, prevWasFullscreen);
+    }
     if (m_hwnd) {
         tools3000::core::accessibility::hideOverlay(m_hwnd);
         ShowWindow(m_hwnd, SW_HIDE);
     }
-    if (!editPinnedCb && !editPinnedMarkupCb && !editLongCb) {
+    if (shouldRestoreForeground) {
+        // 阶段 2（隐藏后防穿透复核）：若隐藏后前台悬空或飘移至跨桌面 Cloaked 窗口，立即拉回当前桌面。
         restoreFullscreenForeground(prevFg, prevWasFullscreen);
     }
     cleanupAfterDelivery();
@@ -1471,9 +2071,26 @@ void CaptureOverlay::confirmSelection(CaptureCompletion completion) {
     cv::Mat cropped;
     cv::Mat cleanBaseDelivered;
     std::vector<MarkupElement> updatedElements;
-    if (m_state.mode != OverlayMode::RecordRegion) {
+    const bool collage = m_state.collage.active();
+    if (collage) {
+        if (m_state.collage.dragging) return;
+        try {
+            cropped = m_state.collage.compose(m_state.frozenScreen);
+        } catch (const std::exception& ex) {
+            LOG_WARN("Capture collage failed: {}", ex.what());
+        }
+        if (cropped.empty()) {
+            m_state.collage.rejected = true;
+            m_renderer.invalidate();
+            return;
+        }
+        w = cropped.cols;
+        h = cropped.rows;
+    } else if (m_state.mode != OverlayMode::RecordRegion) {
         cv::Rect targetRect(x1, y1, w, h);
-        syncMarkupBase(m_state.frozenScreen, targetRect, m_state.markupBaseReady, m_state.markupBaseRect, m_state.markup);
+        const cv::Mat& activeBase = m_state.activeBaseImage();
+        const POINT activeOrigin = m_state.activeBaseOrigin();
+        syncOffsetMarkupBase(activeBase, activeOrigin, targetRect, m_state.markupBaseReady, m_state.markupBaseRect, m_state.markup);
         if (m_state.markup.elementCount() > 0) {
             if (m_state.markup.hasInpaintElements() &&
                 InpaintAsyncRefiner::instance().waitForPendingAi(800)) {
@@ -1481,14 +2098,20 @@ void CaptureOverlay::confirmSelection(CaptureCompletion completion) {
             }
             cropped = m_state.markup.getCompositeImage();
         } else {
-            cropped = cropMarkupBase(m_state.frozenScreen, targetRect);
+            cropped = cropOffsetMarkupBase(activeBase, activeOrigin, targetRect);
         }
 
         if (m_editPinnedMarkupCallback) {
-            if (targetRect == m_editPinnedInitialRect && !m_editPinnedOriginalCleanBase.empty()) {
+            const bool unchangedCrop = m_state.modelessPinEdit
+                ? (targetRect.x == m_state.pinEditOrigin.x &&
+                   targetRect.y == m_state.pinEditOrigin.y &&
+                   targetRect.width == m_editPinnedOriginalCleanBase.cols &&
+                   targetRect.height == m_editPinnedOriginalCleanBase.rows)
+                : (targetRect == m_editPinnedInitialRect);
+            if (unchangedCrop && !m_editPinnedOriginalCleanBase.empty()) {
                 cleanBaseDelivered = m_editPinnedOriginalCleanBase.clone();
             } else {
-                cleanBaseDelivered = cropMarkupBase(m_state.frozenScreen, targetRect);
+                cleanBaseDelivered = cropOffsetMarkupBase(activeBase, activeOrigin, targetRect);
             }
             updatedElements = m_state.markup.exportElements();
         }
@@ -1513,7 +2136,16 @@ void CaptureOverlay::confirmSelection(CaptureCompletion completion) {
         offsetX = winRc.left;
         offsetY = winRc.top;
     }
-    CaptureRegion region{x1 + offsetX, y1 + offsetY, w, h, m_state.cornerRadius};
+    CaptureRegion region{x1 + offsetX, y1 + offsetY, w, h, collage ? 0.0f : m_state.cornerRadius};
+    if (m_editPinnedMarkupCallback) {
+        m_lastEditPinnedScreenRect = region;
+    }
+    if (completion.sourceApp.empty()) {
+        completion.sourceApp = m_state.sourceApp;
+    }
+    if (completion.windowTitle.empty()) {
+        completion.windowTitle = m_state.sourceWindowTitle;
+    }
 
     auto editPinnedCb = std::move(m_editPinnedCallback);
     m_editPinnedCallback = nullptr;
@@ -1528,7 +2160,7 @@ void CaptureOverlay::confirmSelection(CaptureCompletion completion) {
     auto rcb = m_state.recordCallback;
     auto mode = m_state.mode;
 
-    if (!editPinnedCb && !editPinnedMarkupCb && !editLongCb) {
+    if (!collage && !editPinnedCb && !editPinnedMarkupCb && !editLongCb) {
         auto& regionHistory = CaptureRegionHistory::instance();
         if (regionHistory.record(RECT{
                 region.x,
@@ -1567,6 +2199,17 @@ void CaptureOverlay::confirmSelection(CaptureCompletion completion) {
     ShortcutHintOverlay::instance().hide();
     m_state.state = OverlayState::Idle;
     m_state.dragging = false;
+    m_state.dragSpacePanActive = false;
+    m_state.pressedToolbarButton.reset();
+    m_state.isSelectingText = false;
+    m_state.isDraggingToolbar = false;
+    m_state.isErasingStroke = false;
+    m_state.stylePopover.type = StylePopoverType::None;
+    m_state.stylePopover.isDraggingSlider = false;
+    m_state.sliderPopup.type = SliderPopupType::None;
+    m_state.sliderPopup.isDragging = false;
+    m_state.dropdownMenu.type = DropdownType::None;
+    m_state.toolbarCustomizer.resetAll();
     m_state.isMarking = false;
     m_state.isManipulating = false;
     m_state.hasManipulateStartElement = false;
@@ -1580,23 +2223,46 @@ void CaptureOverlay::confirmSelection(CaptureCompletion completion) {
     HWND prevFg = std::exchange(m_prevForegroundHwnd, nullptr);
     const bool prevWasFullscreen = std::exchange(m_prevForegroundWasFullscreen, false);
 
-    if (m_hwnd) {
-        tools3000::core::accessibility::hideOverlay(m_hwnd);
-        ShowWindow(m_hwnd, SW_HIDE);
-    }
-
-    const bool shouldRestoreFullscreenFg =
-        prevWasFullscreen &&
+    const bool shouldRestoreForeground =
         !editPinnedCb && !editPinnedMarkupCb && !editLongCb &&
         completion.action != CaptureCompletionAction::SaveAs &&
         completion.action != CaptureCompletionAction::Pin;
-    if (shouldRestoreFullscreenFg) {
-        restoreFullscreenForeground(prevFg, prevWasFullscreen);
+
+    auto visualReleased = std::make_shared<bool>(false);
+    auto releaseVisualAndFocus = [this, visualReleased, shouldRestoreForeground, prevFg, prevWasFullscreen]() {
+        if (*visualReleased) return;
+        *visualReleased = true;
+        if (shouldRestoreForeground) {
+            restoreFullscreenForeground(prevFg, prevWasFullscreen);
+        }
+        if (m_hwnd) {
+            tools3000::core::accessibility::hideOverlay(m_hwnd);
+            ShowWindow(m_hwnd, SW_HIDE);
+        }
+        if (shouldRestoreForeground) {
+            restoreFullscreenForeground(prevFg, prevWasFullscreen);
+        }
+    };
+
+    // 常规确认/复制/快捷保存（非录屏/另存为/贴图/二次编辑）将「藏窗还焦点」回调交给交付管线：
+    // 交付管线优先在归还前台焦点前毫秒级完成剪贴板写入，随后立即隐藏覆盖层并还焦点，最后再落盘与记历史，
+    // 物理消除「遮罩刚消失用户立刻 Ctrl+V 却还没写入剪贴板」的时间窗竞态！
+    const bool deferHideUntilClipboardReady =
+        (mode != OverlayMode::RecordRegion) &&
+        !editPinnedCb && !editPinnedMarkupCb && !editLongCb &&
+        static_cast<bool>(cb) &&
+        completion.action != CaptureCompletionAction::SaveAs &&
+        completion.action != CaptureCompletionAction::Pin;
+
+    if (deferHideUntilClipboardReady) {
+        completion.onReadyToHideOverlay = releaseVisualAndFocus;
+    } else {
+        releaseVisualAndFocus();
     }
 
     // 阶段 2 & 3 (资源清理与业务交付):
     // - 录屏选区模式：先销毁选区覆盖层并跳过 trimWorkingSet（防止热启动瞬间缺页抖动吞噬倒计时动画），随后立即启动录屏与 60FPS 倒计时圆盘；
-    // - 常规截图模式：同步执行剪贴板/落盘交付后，在冷路径销毁覆盖层并主动修剪物理工作集。
+    // - 常规截图模式：先写剪贴板 -> 立即藏窗还焦点 -> 落盘与记历史 -> 销毁覆盖层并修剪工作集。
     if (mode == OverlayMode::RecordRegion) {
         const RecordSetupOptions recordSetupSnapshot = m_state.recordSetup;
         cropped.release();
@@ -1607,6 +2273,8 @@ void CaptureOverlay::confirmSelection(CaptureCompletion completion) {
         if (!editPinnedCb && !editPinnedMarkupCb && !editLongCb) {
             if (cb) cb(region, cropped, completion);
         }
+        // 幂等兜底：无论交付回调走了哪条分支，确保覆盖层与焦点必已释放
+        releaseVisualAndFocus();
         if (editPinnedCb && !cropped.empty()) {
             editPinnedCb(cropped);
         }
@@ -1679,13 +2347,57 @@ LRESULT CALLBACK CaptureOverlay::staticWndProc(HWND hwnd, UINT msg, WPARAM wPara
 
     if (self) {
         try {
+            if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP) &&
+                wParam == VK_ESCAPE &&
+                CaptureOverlayFocusPolicy::shouldSuppressSyntheticEscape(
+                    GetTickCount64(), self->m_suppressSyntheticEscUntilTick)) {
+                return 0;
+            }
             if (msg == WM_MOUSEACTIVATE) {
                 if (self->m_state.hoverMenu.modalDialogActive) {
                     return MA_NOACTIVATEANDEAT;
                 }
-                SetForegroundWindow(hwnd);
+                self->claimOverlayForeground(/*allowShellDismissBoost=*/false);
                 SetFocus(hwnd);
                 return MA_ACTIVATE;
+            }
+            if (msg == WM_ACTIVATE) {
+                if (self->m_state.state.load() != OverlayState::Idle) {
+                    if (LOWORD(wParam) != WA_INACTIVE) {
+                        self->stopFocusRetryTimer();
+                        if (self->m_state.modelessPinEdit) {
+                            self->setOverlayInputIsolation(true);
+                        }
+                        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    } else if (self->m_state.modelessPinEdit) {
+                        // 非模态贴图编辑态：点击背后任意窗口时绝不关闭，仅自动释放输入隔离让外部应用照常使用快捷键
+                        self->setOverlayInputIsolation(false);
+                    }
+                }
+            }
+            if (msg == CaptureRenderer::kLayeredPresentMsg) {
+                self->m_renderer.clearLayeredPresentPosted();
+                if (self->m_state.state.load() != OverlayState::Idle && self->m_renderer.isLayeredPerPixelAlpha()) {
+                    self->m_renderer.render(self->m_state);
+                }
+                return 0;
+            }
+            if (msg == WM_TIMER && wParam == CaptureOverlayFocusPolicy::kFocusRetryTimerId) {
+                if (self->m_state.state.load() == OverlayState::Idle) {
+                    self->stopFocusRetryTimer();
+                    return 0;
+                }
+                ++self->m_focusRetryCount;
+                const bool claimed = self->claimOverlayForeground(/*allowShellDismissBoost=*/true);
+                if (claimed) {
+                    SetActiveWindow(hwnd);
+                    SetFocus(hwnd);
+                    self->stopFocusRetryTimer();
+                } else if (!CaptureOverlayFocusPolicy::shouldScheduleFocusRetry(claimed, self->m_focusRetryCount)) {
+                    self->stopFocusRetryTimer();
+                    LOG_WARN("CaptureOverlay foreground claim did not settle after retries");
+                }
+                return 0;
             }
             if (msg == WM_CLOSE) {
                 self->realCancel();
@@ -1712,6 +2424,7 @@ LRESULT CALLBACK CaptureOverlay::staticWndProc(HWND hwnd, UINT msg, WPARAM wPara
                      toolbarUiaActions(hwnd, self->m_state));
             }
             if (msg == WM_NCDESTROY) {
+                self->stopFocusRetryTimer();
                 self->m_input.resetImeState();
                 if (self->m_hwnd == hwnd) {
                     self->m_hwnd = nullptr;
@@ -1723,12 +2436,18 @@ LRESULT CALLBACK CaptureOverlay::staticWndProc(HWND hwnd, UINT msg, WPARAM wPara
                 }
                 tools3000::core::accessibility::disconnectOverlayUiaProvider(hwnd);
             }
-            if (msg == WM_DISPLAYCHANGE) {
+            if (msg == kCapturePaletteReady) {
+                self->m_renderer.invalidate();
+                return 0;
+            }
+            if (msg == WM_THEMECHANGED) self->m_renderer.invalidateDisplayPalette();
+            if (msg == WM_DISPLAYCHANGE || msg == WM_SETTINGCHANGE || msg == WM_DPICHANGED) {
+                self->m_renderer.invalidateDisplayPalette();
+                self->m_state.toolbarCustomizer.resetAll();
                 self->refreshMonitorCanvasRects();
                 self->m_state.hasLockedToolbarAnchor = false;
                 self->m_state.toolbarLayoutValid = false;
-                self->m_renderer.invalidate();
-                return 0;
+                if (msg == WM_DISPLAYCHANGE) return 0;
             }
             if (msg == WM_PAINT) {
                 if (self->m_state.state.load() != OverlayState::Idle) {

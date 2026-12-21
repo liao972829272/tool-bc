@@ -91,6 +91,10 @@ void PinGroupBarOverlay::shutdown() {
     }
     m_dcTarget.Reset();
     m_textFormat.Reset();
+    // 必须在插件卸载/进程退出前显式释放 D2D/DWrite 工厂，严禁拖到 DLL_PROCESS_DETACH (Loader Lock) 析构引发死锁
+    m_dwriteFactory.Reset();
+    m_d2dFactory.Reset();
+    m_cachedFontScale = 0.0f;
     m_chips.clear();
     m_createdGroups.fill(false);
     m_lastGroupClickTick = 0;
@@ -560,7 +564,7 @@ void PinGroupBarOverlay::rebuildAndRender(int retryDepth) {
         mon = MonitorFromPoint(fallbackPt, MONITOR_DEFAULTTOPRIMARY);
     }
     const RECT work = tools3000::core::dpi::workArea(mon);
-    const float scale = std::clamp(tools3000::core::dpi::scaleForMonitor(mon), 1.0f, 4.0f);
+    const float scale = std::clamp(tools3000::core::WinUtils::getUiScaleForMonitor(mon), 1.0f, 4.0f);
     m_dpiScale = scale;
 
     if (!ensureResources(scale)) return;

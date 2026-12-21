@@ -22,7 +22,10 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
+
+static NEXT_SQLITE_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const SQLITE_MAGIC_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
@@ -732,6 +735,8 @@ fn commit_parsed_batch_with_groups(
                         id: next_unique_id("step"),
                         title: step.title.trim().to_string(),
                         completed: step.completed,
+                        status: if step.completed { crate::model::StepStatus::Done } else { crate::model::StepStatus::Todo },
+                        ..Default::default()
                     });
                     summary.steps_imported += 1;
                 }
@@ -872,6 +877,8 @@ fn commit_parsed_batch_with_groups(
                 id: next_unique_id("step"),
                 title: st.to_string(),
                 completed: step.completed,
+                status: if step.completed { crate::model::StepStatus::Done } else { crate::model::StepStatus::Todo },
+                ..Default::default()
             });
             summary.steps_imported += 1;
         }
@@ -911,6 +918,11 @@ fn commit_parsed_batch_with_groups(
             completed_at,
             position: parsed.position,
             attachments,
+            work_state: if parsed.completed { crate::model::WorkState::Done } else { crate::model::WorkState::Todo },
+            ledger: Vec::new(),
+            last_report_summary: String::new(),
+            last_report_actor: String::new(),
+            last_report_at: 0,
         };
 
         let new_idx = db.tasks.len();
@@ -2343,10 +2355,13 @@ pub fn import_from_microsoft_todo_sqlite(
     #[cfg(windows)]
     {
         // 1. 将目标库连同 -wal/-shm 拷贝至独立只读临时快照目录，彻底避免与正在运行的 Microsoft To Do 锁冲突
+        //    使用进程内单调递增原子序号防止同进程多线程在同一毫秒并发导入时发生快照目录碰撞
+        let snap_seq = NEXT_SQLITE_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
         let temp_dir = std::env::temp_dir().join(format!(
-            "tools3000_mstodo_import_{}_{}",
+            "tools3000_mstodo_import_{}_{}_{}",
             std::process::id(),
-            crate::model::now_unix_ms()
+            crate::model::now_unix_ms(),
+            snap_seq
         ));
         fs::create_dir_all(&temp_dir).map_err(|e| format!("create temp dir failed: {e}"))?;
         let _guard = TempDirGuard(temp_dir.clone());
@@ -3055,10 +3070,12 @@ mod tests {
     use crate::store::QuickAddParams;
 
     fn temp_import_dir(tag: &str) -> PathBuf {
+        let seq = NEXT_SQLITE_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "tools3000_todo_ie_{tag}_{}_{}",
+            "tools3000_todo_ie_{tag}_{}_{}_{}",
             std::process::id(),
-            now_unix_ms()
+            now_unix_ms(),
+            seq
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir temp test dir");
@@ -3275,10 +3292,10 @@ mod tests {
             recurrence_weekdays: Vec::new(),
             assignee: String::new(),
             steps: vec![
-                TodoStep { id: "s_a".into(), title: "无排序尾步".into(), completed: false },
-                TodoStep { id: "s_b".into(), title: "第三步".into(), completed: false },
-                TodoStep { id: "s_c".into(), title: "第二步".into(), completed: false },
-                TodoStep { id: "s_d".into(), title: "第一步".into(), completed: true },
+                TodoStep { id: "s_a".into(), title: "无排序尾步".into(), completed: false, ..Default::default() },
+                TodoStep { id: "s_b".into(), title: "第三步".into(), completed: false, ..Default::default() },
+                TodoStep { id: "s_c".into(), title: "第二步".into(), completed: false, ..Default::default() },
+                TodoStep { id: "s_d".into(), title: "第一步".into(), completed: true, ..Default::default() },
             ],
             tags: Vec::new(),
             attached_path: String::new(),
@@ -3288,6 +3305,11 @@ mod tests {
             completed_at: None,
             position: String::new(),
             attachments: Vec::new(),
+            work_state: crate::model::WorkState::Todo,
+            ledger: Vec::new(),
+            last_report_summary: String::new(),
+            last_report_actor: String::new(),
+            last_report_at: 0,
         });
         legacy_db.tasks.push(TodoTask {
             id: next_unique_id("task"),
@@ -3314,6 +3336,11 @@ mod tests {
             completed_at: None,
             position: String::new(),
             attachments: Vec::new(),
+            work_state: crate::model::WorkState::Todo,
+            ledger: Vec::new(),
+            last_report_summary: String::new(),
+            last_report_actor: String::new(),
+            last_report_at: 0,
         });
         store.replace_all_and_compact(legacy_db).unwrap();
 

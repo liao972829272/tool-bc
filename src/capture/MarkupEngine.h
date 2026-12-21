@@ -53,6 +53,7 @@ enum class MarkupTool {
     Inpaint,     // 智能消除（背景重建）
     Blur,        // 平滑高斯模糊
     TextReplace, // 原位无痕改字（背景擦除 + 6 维视觉 DNA 克隆 + DirectWrite 渲染）
+    Eraser,      // 全标注智能橡皮擦（自由路径像素级局部劈断 + 几何/对象标注命中整元移除，完全支持 Ctrl+Z 撤销）
 };
 
 /// 文字多行水平对齐方式
@@ -94,7 +95,8 @@ enum class ArrowStyle {
     Tech = 2,             // 圆润科技/流线机翼型箭头 (Modern Swept Aerodynamic Wing)
     DoubleEnded = 3,      // 双向对称箭头 (Double-ended Arrow)
     SweepFade = 4,        // 弧形渐隐扫掠箭头 (Quadratic Bezier Sweep-Fade Arrow，宽尾渐窄渐隐 + 单柄弧度)
-    CubicRibbon = 5       // S 形双柄丝带燕尾箭头 (Cubic Bezier Ribbon Swallowtail Arrow，双绿柄防自交丝带)
+    CubicRibbon = 5,      // S 形双柄丝带燕尾箭头 (Cubic Bezier Ribbon Swallowtail Arrow，双绿柄防自交丝带)
+    HollowTapered = 6     // PixPin 同款空心渐变锥形尖尾箭头 (6 顶点尖尾渐宽倒钩闭合描边，内部 100% 镂空透明)
 };
 
 /// 局部放大镜引出线样式（对标 Nature / CVPR / ISO 工程图谱四大经典范式）
@@ -263,8 +265,10 @@ struct MarkupElement {
     // 序列号值与缩放
     int numberValue = 0;
     float dpiScale = 1.0f;
+    float numberSizeScale = 0.0f; // >0 时覆盖旧整数 thickness 映射，支持 0.20x~3.00x 精细小点
     NumberBadgeShape numberShape = NumberBadgeShape::Circle;
     NumberFormat numberFormat = NumberFormat::Arabic;
+    bool hideNumberLabel = false; // 是否隐藏编号文字（仅显示徽章圆点/圆角方点）
     bool hasLeaderArrow = false; // 是否带有引出指向箭头 (Numbered Step Callout)
 
     // 马赛克块大小
@@ -297,6 +301,9 @@ struct MarkupElement {
     // 智能消除（Inpaint）参数
     int inpaintRadius = 5;            // 修复半径
 
+    // 自由画笔涂抹掩码模式（适用于 Mosaic / Blur / Inpaint；false=传统矩形框，true=沿 penPoints + thickness 生成笔刷掩码）
+    bool isFreehandMask = false;
+
     // 原位无痕改字（TextReplace）无损图元参数
     std::string replaceOriginalText;
     cv::Rect replaceSourceRect{0, 0, 0, 0};
@@ -324,15 +331,16 @@ struct MarkupElement {
         switch (tool) {
             case MarkupTool::Rectangle:
             case MarkupTool::Ellipse:
+            case MarkupTool::Spotlight:
+                return true;
             case MarkupTool::Mosaic:
             case MarkupTool::Blur:
-            case MarkupTool::Spotlight:
             case MarkupTool::Inpaint:
-                return true;
+                return !isFreehandMask;
             case MarkupTool::Text:
                 return !isCurvedText;
             case MarkupTool::Highlight:
-                return textSpans.empty();
+                return textSpans.empty() && !isFreehandMask;
             default:
                 return false;
         }
@@ -414,6 +422,17 @@ public:
                                         bool textStyleHandles = false,
                                         bool isTextEditing = false);
 
+    /// 圆形/椭圆类图元专属激活态轮廓：贴合椭圆微晶虚线环 + 4 象限圆柄（+ 可选旋转棒棒糖），告别外切蓝方框
+    static void renderEllipseHandles(cv::Mat& canvas, const cv::Rect& localBox, float rotationDeg,
+                                     const cv::Scalar& activeColor = cv::Scalar(246, 130, 59),
+                                     int handleHalfSize = 5, float dpiScale = 1.0f,
+                                     bool enableRotateHandle = true);
+
+    /// 自由路径类图元（画笔/荧光笔/自由马赛克·模糊·消除）专属激活态轮廓：贴合路径微光虚线 + 两端圆锚点，0 矩形框
+    static void renderFreehandPathHandles(cv::Mat& canvas, const std::vector<cv::Point>& pts,
+                                          const cv::Scalar& activeColor = cv::Scalar(246, 130, 59),
+                                          int handleHalfSize = 5, float dpiScale = 1.0f);
+
     /// 计算 8 方向手柄拖拽后的包围盒几何，保证尺寸不低于 minW / minH
     static cv::Rect computeResizedRect(const cv::Rect& originalRect, int dx, int dy, HitArea handle,
                                        int minW = kDefaultMinBoxSize, int minH = kDefaultMinBoxSize);
@@ -428,6 +447,7 @@ public:
 /// 通用包围盒标注工具基类 (Default Bounding Box Tool Handler Base)
 class DefaultBoxHandler : public IMarkupToolHandler {
 public:
+    using IMarkupToolHandler::hitTest;
     cv::Rect getBoundingBox(const MarkupElement& element) const override;
     HitArea hitTest(const MarkupElement& element, cv::Point pt, int padding) const override;
     void resize(MarkupElement& element, int dx, int dy, HitArea handle) const override;
@@ -601,6 +621,9 @@ public:
     /// 高亮（半透明矩形）
     MarkupElement* drawHighlight(cv::Point p1, cv::Point p2, MarkupColor color);
 
+    /// 自由手绘荧光笔（平滑正片叠底色带，告别生硬矩形块）
+    MarkupElement* drawFreehandHighlight(const std::vector<cv::Point>& points, MarkupColor color, float thickness = 16.0f);
+
     /// 选中文字多行跨度荧光笔（原子图元，单次 Ctrl+Z 整段撤销）
     MarkupElement* drawTextHighlightSpans(const std::vector<cv::Rect>& spans, MarkupColor color);
 
@@ -616,8 +639,14 @@ public:
     /// 马赛克区域
     MarkupElement* applyMosaic(cv::Point p1, cv::Point p2, int blockSize = 12);
 
+    /// 自由画笔涂抹马赛克（沿路径笔刷掩码复合）
+    MarkupElement* applyFreehandMosaic(const std::vector<cv::Point>& points, float brushWidth, int blockSize = 12);
+
     /// 平滑高斯模糊区域
     MarkupElement* applyBlur(cv::Point p1, cv::Point p2, int kernelSize = 15);
+
+    /// 自由画笔涂抹高斯模糊（沿路径笔刷掩码复合）
+    MarkupElement* applyFreehandBlur(const std::vector<cv::Point>& points, float brushWidth, int kernelSize = 15);
 
     /// 添加文本
     MarkupElement* addText(cv::Point position, const std::string& text, MarkupColor color, float fontSize = 16.0f,
@@ -626,12 +655,14 @@ public:
     /// 添加序列号标记 (返回元素指针)
     MarkupElement* drawNumberMark(cv::Point position, MarkupColor color, float dpiScale = 1.0f,
                                   NumberBadgeShape shape = NumberBadgeShape::Circle,
-                                  NumberFormat format = NumberFormat::Arabic);
+                                  NumberFormat format = NumberFormat::Arabic,
+                                  bool hideLabel = false);
 
     /// 添加序列号标记 (返回序号数值，保持向后兼容)
     int addNumberMark(cv::Point position, MarkupColor color, float dpiScale = 1.0f,
                       NumberBadgeShape shape = NumberBadgeShape::Circle,
-                      NumberFormat format = NumberFormat::Arabic);
+                      NumberFormat format = NumberFormat::Arabic,
+                      bool hideLabel = false);
 
     /// 添加放大镜
     MarkupElement* addMagnifier(cv::Point center, float scale = 2.0f, int radius = 60);
@@ -644,6 +675,16 @@ public:
 
     /// 智能消除（利用 cv::inpaint 重建选区背景）
     MarkupElement* applyInpaint(cv::Point p1, cv::Point p2, int radius = 5);
+
+    /// 自由画笔涂抹智能消除（直接将笔刷掩码送入 MarkupInpaintPipeline）
+    MarkupElement* applyFreehandInpaint(const std::vector<cv::Point>& points, float brushWidth, int radius = 5);
+
+    /// 全标注智能橡皮擦：
+    ///   - 自由路径（画笔 / 自由高亮 / 自由涂抹马赛克·模糊·智能消除）：像素级局部无损劈断为独立子路径；
+    ///   - 几何与对象标注（矩形 / 椭圆 / 直线 / 箭头 / 文字 / 序号 / 放大镜 / 聚光灯 / 水印 / 矩形滤镜 / 原位改字）：命中即整元移除（空心框仅命中边框，中心不误删）。
+    /// @param recordUndo true=自动压入单次撤销快照；false=由外部拖动结束后合并单次 commitUndoSnapshot
+    /// @return 是否产生了路径拆分或图元移除
+    bool eraseAtPoint(cv::Point2f pt, float radius, bool recordUndo = true);
 
     /// 获取指定制式的当前待标序列号（5 种制式各自维护完全独立的递增序列）
     int currentNumber(NumberFormat format = NumberFormat::Arabic) const noexcept;
@@ -670,6 +711,10 @@ private:
         int channels = 0;
         uint64_t inputChecksum = 0;
         uint8_t qualityTier = 1;
+        bool isFreehandMask = false;
+        size_t pointCount = 0;
+        uint64_t pointsHash = 0;
+        float brushThickness = 0.0f;
         cv::Mat resultPatch;
     };
 

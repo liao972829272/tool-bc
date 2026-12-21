@@ -12,10 +12,13 @@
 #include "ui/PasteQueueOverlay.h"
 #include "ui/CinemaZoomEngine.h"
 #include "ui/SpotlightOverlay.h"
+#include "ui/ScreenAnnotatorTypes.h"
+#include "ui/ScreenAnnotatorOverlay.h"
 #include "ui/QuickLookNavigation.h"
 #include "ui/QuickLookLayout.h"
 #include "ui/QuickLookPreviewHost.h"
 #include "ui/QuickTranslatePopupWindow.h"
+#include "ui/QuickTranslateZhConvertHelper.h"
 #include "ui/InPlaceTextReplacer.h"
 #include "ui/NativeSuperPanelHost.h"
 #include "ui/NativeUiHostClient.h"
@@ -74,6 +77,8 @@
 
 #include "test_uia_helpers.h"
 #include "test_ui_lifecycle.inc"
+#include "test_screen_annotator.inc"
+#include "test_zh_convert_ui.inc"
 
 TEST(UiThreadJoinTest, PumpsCrossThreadSentMessagesDuringShutdown) {
     HWND window = CreateWindowExW(

@@ -25,19 +25,53 @@ $IsPreRelease = -not [string]::IsNullOrEmpty($Matches[4])
 $ExpectedQuadComma = "$Major,$Minor,$Patch,0"
 $ExpectedQuadDot = "$NumericCore.0"
 
-# 1. 校验 Rust Picasa 看图器 Cargo.toml
-$ViewerCargoToml = Join-Path $ProjectRoot "src\viewer\Cargo.toml"
-if (-not (Test-Path -LiteralPath $ViewerCargoToml)) {
-    throw "缺少 Rust 看图器清单文件: $ViewerCargoToml"
+function Assert-WorkspaceOrExplicitCargoVersion {
+    param(
+        [Parameter(Mandatory = $true)][string]$CargoTomlPath,
+        [Parameter(Mandatory = $true)][string]$DisplayRelPath,
+        [Parameter(Mandatory = $true)][string]$ExpectedVersion
+    )
+    if (-not (Test-Path -LiteralPath $CargoTomlPath)) {
+        throw "缺少 Rust 清单文件: $CargoTomlPath"
+    }
+    $raw = [System.IO.File]::ReadAllText($CargoTomlPath, [System.Text.Encoding]::UTF8)
+    $pkgSectionMatch = [regex]::Match($raw, '(?ms)^\[package\][^\[]*')
+    if (-not $pkgSectionMatch.Success) {
+        throw "无法在 $DisplayRelPath 中定位 [package] 区块"
+    }
+    $pkgSection = $pkgSectionMatch.Value
+    if ($pkgSection -match '(?m)^version\.workspace\s*=\s*true\b') {
+        return
+    }
+    $verMatch = [regex]::Match($pkgSection, '(?m)^version\s*=\s*"([^"]+)"')
+    if (-not $verMatch.Success) {
+        throw "无法从 $DisplayRelPath 读取 [package] version 或 version.workspace = true"
+    }
+    if ($verMatch.Groups[1].Value -ne $ExpectedVersion) {
+        throw "$DisplayRelPath 版本号 ($($verMatch.Groups[1].Value)) 与根目录 VERSION ($ExpectedVersion) 不一致"
+    }
 }
-$CargoRaw = [System.IO.File]::ReadAllText($ViewerCargoToml, [System.Text.Encoding]::UTF8)
-$CargoMatch = [regex]::Match($CargoRaw, '(?ms)^\[package\][^\[]*?^version\s*=\s*"([^"]+)"')
-if (-not $CargoMatch.Success) {
-    throw "无法从 src/viewer/Cargo.toml 读取 [package] version 字段"
+
+# 1. 校验仓库根统一 Rust Workspace Cargo.toml ([workspace.package] version)
+$RootCargoToml = Join-Path $ProjectRoot "Cargo.toml"
+if (-not (Test-Path -LiteralPath $RootCargoToml)) {
+    throw "缺少仓库根统一 Rust Workspace 清单: $RootCargoToml"
 }
-if ($CargoMatch.Groups[1].Value -ne $Version) {
-    throw "src/viewer/Cargo.toml 版本号 ($($CargoMatch.Groups[1].Value)) 与根目录 VERSION ($Version) 不一致"
+$RootCargoRaw = [System.IO.File]::ReadAllText($RootCargoToml, [System.Text.Encoding]::UTF8)
+$RootVerMatch = [regex]::Match($RootCargoRaw, '(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"')
+if (-not $RootVerMatch.Success) {
+    throw "无法从根目录 Cargo.toml 读取 [workspace.package] version 字段"
 }
+if ($RootVerMatch.Groups[1].Value -ne $Version) {
+    throw "根目录 Cargo.toml [workspace.package] 版本号 ($($RootVerMatch.Groups[1].Value)) 与根目录 VERSION ($Version) 不一致"
+}
+
+# 2. 校验各应用/共享成员 Cargo.toml 继承自根 Workspace 或与 VERSION 严格一致
+Assert-WorkspaceOrExplicitCargoVersion -CargoTomlPath (Join-Path $ProjectRoot "src\viewer\Cargo.toml") -DisplayRelPath "src/viewer/Cargo.toml" -ExpectedVersion $Version
+Assert-WorkspaceOrExplicitCargoVersion -CargoTomlPath (Join-Path $ProjectRoot "src\window_kit\Cargo.toml") -DisplayRelPath "src/window_kit/Cargo.toml" -ExpectedVersion $Version
+Assert-WorkspaceOrExplicitCargoVersion -CargoTomlPath (Join-Path $ProjectRoot "src\clipboard_ui\Cargo.toml") -DisplayRelPath "src/clipboard_ui/Cargo.toml" -ExpectedVersion $Version
+Assert-WorkspaceOrExplicitCargoVersion -CargoTomlPath (Join-Path $ProjectRoot "src\ui_gpui\gpui_host\Cargo.toml") -DisplayRelPath "src/ui_gpui/gpui_host/Cargo.toml" -ExpectedVersion $Version
+Assert-WorkspaceOrExplicitCargoVersion -CargoTomlPath (Join-Path $ProjectRoot "src\cli\Cargo.toml") -DisplayRelPath "src/cli/Cargo.toml" -ExpectedVersion $Version
 
 # 3. 校验 Rust Picasa 看图器 Windows 资源文件 viewer.rc
 $ViewerRc = Join-Path $ProjectRoot "src\viewer\viewer.rc"
@@ -106,15 +140,7 @@ if (Test-Path -LiteralPath $ViewerExePath) {
     Write-Output "[INFO] 未检测到预构建二进制 ($ViewerExePath)，已完成全部源码版本单一事实源校验。"
 }
 
-# 7. 校验 Rust WindowKit 源码与产物版本一致性
-$WindowKitCargoToml = Join-Path $ProjectRoot "src\window_kit\Cargo.toml"
-if (Test-Path -LiteralPath $WindowKitCargoToml) {
-    $WkCargoRaw = [System.IO.File]::ReadAllText($WindowKitCargoToml, [System.Text.Encoding]::UTF8)
-    $WkCargoMatch = [regex]::Match($WkCargoRaw, '(?ms)^\[package\][^\[]*?^version\s*=\s*"([^"]+)"')
-    if (-not $WkCargoMatch.Success -or $WkCargoMatch.Groups[1].Value -ne $Version) {
-        throw "src/window_kit/Cargo.toml 版本号与根目录 VERSION ($Version) 不一致"
-    }
-}
+# 7. 校验 Rust WindowKit 产物版本一致性
 $WindowKitExePath = Join-Path $ResolvedBinaryDir "Tools3000_WindowKit.exe"
 if (Test-Path -LiteralPath $WindowKitExePath) {
     $WkVerInfo = (Get-Item -LiteralPath $WindowKitExePath).VersionInfo
@@ -128,15 +154,7 @@ if (Test-Path -LiteralPath $WindowKitExePath) {
     throw "已启用 -RequireBinary，但找不到待校验二进制: $WindowKitExePath"
 }
 
-# 8. 校验 Rust/Slint 剪贴板 UI 动态库源码与产物版本一致性
-$ClipboardUiCargoToml = Join-Path $ProjectRoot "src\clipboard_ui\Cargo.toml"
-if (Test-Path -LiteralPath $ClipboardUiCargoToml) {
-    $ClipCargoRaw = [System.IO.File]::ReadAllText($ClipboardUiCargoToml, [System.Text.Encoding]::UTF8)
-    $ClipCargoMatch = [regex]::Match($ClipCargoRaw, '(?ms)^\[package\][^\[]*?^version\s*=\s*"([^"]+)"')
-    if (-not $ClipCargoMatch.Success -or $ClipCargoMatch.Groups[1].Value -ne $Version) {
-        throw "src/clipboard_ui/Cargo.toml 版本号与根目录 VERSION ($Version) 不一致"
-    }
-}
+# 8. 校验 Rust/Slint 剪贴板 UI 动态库资源与产物版本一致性
 $ClipboardUiRc = Join-Path $ProjectRoot "src\clipboard_ui\clipboard_ui.rc"
 if (Test-Path -LiteralPath $ClipboardUiRc) {
     $ClipRcRaw = [System.IO.File]::ReadAllText($ClipboardUiRc, [System.Text.Encoding]::UTF8)
@@ -163,4 +181,31 @@ if (Test-Path -LiteralPath $ClipboardUiDllPath) {
     throw "已启用 -RequireBinary，但找不到待校验二进制: $ClipboardUiDllPath"
 }
 
-Write-Output "[OK] Tools3000 product version verified across VERSION and Rust native manifests: $Version"
+# 9. 校验 Rust GPUI 原生桌面宿主资源与产物版本一致性
+$GpuiHostRc = Join-Path $ProjectRoot "src\ui_gpui\gpui_host\gpui_host.rc"
+if (Test-Path -LiteralPath $GpuiHostRc) {
+    $GpuiRcRaw = [System.IO.File]::ReadAllText($GpuiHostRc, [System.Text.Encoding]::UTF8)
+    foreach ($Chk in $RcChecks) {
+        $m = [regex]::Match($GpuiRcRaw, $Chk.Pattern)
+        if (-not $m.Success) {
+            throw "无法从 src/ui_gpui/gpui_host/gpui_host.rc 解析 $($Chk.Name) 字段"
+        }
+        if ($m.Groups[1].Value -ne $Chk.Expected) {
+            throw "src/ui_gpui/gpui_host/gpui_host.rc $($Chk.Name) ($($m.Groups[1].Value)) 与根目录 VERSION ($($Chk.Expected)) 不一致"
+        }
+    }
+}
+$GpuiHostExePath = Join-Path $ResolvedBinaryDir "Tools3000_GpuiHost.exe"
+if (Test-Path -LiteralPath $GpuiHostExePath) {
+    $GpuiVerInfo = (Get-Item -LiteralPath $GpuiHostExePath).VersionInfo
+    $GpuiProdVer = [string]$GpuiVerInfo.ProductVersion
+    $GpuiSemVer = "$($GpuiVerInfo.ProductMajorPart).$($GpuiVerInfo.ProductMinorPart).$($GpuiVerInfo.ProductBuildPart)"
+    if ($GpuiProdVer -ne $Version -and ($IsPreRelease -or $GpuiSemVer -ne $Version)) {
+        throw "$GpuiHostExePath 的 ProductVersion ($GpuiProdVer / $GpuiSemVer) 与根目录 VERSION ($Version) 不一致"
+    }
+    Write-Output "[OK] Tools3000_GpuiHost.exe ProductVersion verified: $GpuiProdVer"
+} elseif ($RequireBinary) {
+    throw "已启用 -RequireBinary，但找不到待校验二进制: $GpuiHostExePath"
+}
+
+Write-Output "[OK] Tools3000 product version verified across VERSION and unified Rust workspace manifests: $Version"
